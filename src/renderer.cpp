@@ -1,15 +1,5 @@
 // ============================================================================
-// renderer.cpp —— 帧的拼装
-// ----------------------------------------------------------------------------
-// 整个渲染只有一个性能上的讲究：**颜色转义序列只在颜色真的变化时才写**。
-//
-// 40×19 的视口 = 760 格。每格都写一遍 "\x1b[90m" + 内容 + "\x1b[0m"
-// 是 760 × 约 11 字节 ≈ 8.4 KB/帧，30 FPS 就是 250 KB/s 往终端灌。
-// 而实际上相邻格子颜色大量重复（一整行地面都是同一个颜色），
-// 所以只记"当前颜色是什么"，变了才写。实测能省掉 80% 以上的输出量。
-//
-// 这个优化没让它变难读：全部封装在 FrameBuilder::color() 里，
-// 调用方写起来还是"这一格要用什么颜色"。
+// renderer.cpp —— 把世界和它的脑子画出来
 // ============================================================================
 #include "renderer.h"
 
@@ -17,34 +7,39 @@
 #include <cstdio>
 #include <string_view>
 
-#include "item.h"
+#include "decision.h"
+#include "group.h"
+#include "kingdom.h"
 #include "map.h"
-#include "npc.h"
-#include "player.h"
+#include "resident.h"
+#include "resource.h"
 #include "terminal.h"
 
 namespace tk {
 namespace {
 
-constexpr int kCellWidth = 2;  // 每格占几个字符列
-constexpr int kMinViewW = 10;  // 视口下限，再小就没法玩了
+constexpr int kCellWidth = 2;
+constexpr int kMinViewW = 10;
 constexpr int kMinViewH = 6;
-constexpr int kMinColumns = 26;  // 终端比这还小就直接显示提示，不硬画
-constexpr int kMinRows = 14;
+constexpr int kMinColumns = 30;
+constexpr int kMinRows = 18;
 
 // ---------------------------------------------------------------------------
 // 逐行拼装的缓冲
 //
 // 它同时维护两份长度：
 //   buf_.size()  —— 真实字节数（含转义序列）
-//   visible_     —— 观众实际看到的字符数（不含转义序列）
-// 排版时永远用 visible_：否则算出来的宽度会把 "\x1b[90m" 这 5 个字节也算进去。
-// 这个区分是终端 UI 里最容易写错的地方之一。
+//   visible_     —— 观众实际看到的**列数**（不含转义序列，中文算 2 列）
+//
+// ⚠ 排版时永远用 visible_，而 visible_ 必须用 terminal::displayWidth() 算，
+//   不能用 text.size()。这两个数在纯 ASCII 下相等，一有中文就分道扬镳 ——
+//   而分道扬镳的后果是"右边框整排往左缩"，且**不报错**。
+//   本项目真的踩过：三层面板一加中文，方框立刻变成梯形。
 // ---------------------------------------------------------------------------
 class FrameBuilder {
 public:
     FrameBuilder(bool useColor, std::size_t reserve) : useColor_(useColor) {
-        buf_.reserve(reserve);  // 预留够大，避免边拼边扩容
+        buf_.reserve(reserve);
     }
 
     // 切换颜色。相同颜色直接跳过（见文件头的说明）。
@@ -54,11 +49,9 @@ public:
         current_ = c;
     }
 
-    // std::string_view：只借用字符串、不拷贝、不持有。
-    // 传字符串字面量时零开销（不会构造 std::string）。
     void put(std::string_view text) {
         buf_ += text;
-        visible_ += static_cast<int>(text.size());
+        visible_ += terminal::displayWidth(text);  // ← 不是 text.size()
     }
 
     void put(char c) {
@@ -66,27 +59,24 @@ public:
         ++visible_;
     }
 
-    // 画一格：字符 + 一个空格，凑满两列
     void putCell(char glyph) {
         buf_ += glyph;
         buf_ += ' ';
         visible_ += kCellWidth;
     }
 
-    // 有些格子本身就要占满两列（比如墙是 "##"）
     void putCell(std::string_view glyphs) {
         buf_ += glyphs;
         visible_ += static_cast<int>(glyphs.size());
     }
 
     void newline() {
-        // 行尾补一个 reset：否则颜色会渗到下一行（尤其是消息行被截断时）
         if (useColor_ && current_ != Color::Default) {
             buf_ += ansiReset();
             current_ = Color::Default;
         }
         buf_ += '\n';
-        visible_ = 0;  // 新的一行，重新计数
+        visible_ = 0;
     }
 
     void padTo(int width) {
@@ -97,7 +87,7 @@ public:
     }
 
     int visible() const { return visible_; }
-    std::string take() { return std::move(buf_); }  // move 出去，不拷贝
+    std::string take() { return std::move(buf_); }
 
 private:
     std::string buf_;
@@ -107,97 +97,95 @@ private:
 };
 
 std::string repeat(char c, int count) {
-    // std::string 的"填充构造函数"：n 个 c
     return count > 0 ? std::string(static_cast<std::size_t>(count), c) : std::string();
 }
 
-// 毫秒 → "12.3s" 或 "1m02s"
-std::string formatDuration(long long ms) {
-    if (ms < 0) ms = 0;
-    const long long totalSeconds = ms / 1000;
-    const long long minutes = totalSeconds / 60;
-    const long long seconds = totalSeconds % 60;
+// 一个 "标签 值" 的小片段
+struct Segment {
+    std::string_view label;
+    std::string value;
+    Color color;
+};
 
-    char buffer[32];  // snprintf 比 ostringstream 快得多，也不会带 locale 开销
-    if (minutes > 0) {
-        std::snprintf(buffer, sizeof(buffer), "%lldm%02llds", minutes, seconds);
-    } else {
-        std::snprintf(buffer, sizeof(buffer), "%lld.%llds", totalSeconds, (ms % 1000) / 100);
+// 把若干片段拼成一行，超出宽度就自动丢掉后面的
+void appendSegments(FrameBuilder& fb, const std::vector<Segment>& segments, int limit) {
+    for (const Segment& seg : segments) {
+        const int need = terminal::displayWidth(seg.label) + terminal::displayWidth(seg.value) + 2;
+        if (fb.visible() + need > limit) break;
+        fb.color(Color::BrightBlack);
+        fb.put(seg.label);
+        fb.color(seg.color);
+        fb.put(seg.value);
+        fb.put("  ");
     }
+}
+
+// "0.800" 这种三位小数的分数
+std::string formatScore(double value) {
+    // 顺手清掉"负零"：0.0 * -0.0 得到的是 -0.0，printf 会打成 "-0.000"。
+    // 而 -0.0 == 0.0 在 IEEE 754 里是 true，所以这一句能把它换成正零。
+    // 面板上出现 -0.000 会让人以为哪儿算错了，浪费你十分钟。
+    if (value == 0.0) value = 0.0;
+
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.3f", value);
     return std::string(buffer);
 }
 
-// 血量条："########--"
-std::string formatHpBar(int hp, int maxHp, int cells) {
-    if (maxHp <= 0) maxHp = 1;
-    // 向上取整：只要还有一滴血，就至少亮一格。
-    // 用 (hp*cells + maxHp - 1) / maxHp 而不是整数除法 —— 后者会把 1/100 血显示成空格。
-    int filled = (hp * cells + maxHp - 1) / maxHp;
+// 进度条
+std::string formatBar(int value, int maxValue, int cells, char filledChar, char emptyChar) {
+    if (maxValue <= 0) maxValue = 1;
+    int filled = (value * cells + maxValue - 1) / maxValue;
     filled = std::max(0, std::min(cells, filled));
-    return repeat('#', filled) + repeat('-', cells - filled);
-}
-
-Color hpColor(int hp, int maxHp) {
-    if (maxHp <= 0) return Color::BrightRed;
-    const int percent = hp * 100 / maxHp;
-    if (percent > 60) return Color::BrightGreen;
-    if (percent > 30) return Color::BrightYellow;
-    return Color::BrightRed;
+    return repeat(filledChar, filled) + repeat(emptyChar, cells - filled);
 }
 
 // ---------------------------------------------------------------------------
-// 画一格。**优先级从高到低**，这就是"谁盖住谁"的规则，只写在这一处：
-//     玩家 > NPC > 物品 > 地形
-// 玩家排最前是因为：NPC 踩在你身上的时候，你看不见自己会更慌。
+// 画一格
+//
+// 优先级从高到低，**只写在这一处**：
+//     居民 > 资源 > 地形
+// 居民排最前是因为：树长在你身上的时候，你看不见自己会更糊涂。
 // ---------------------------------------------------------------------------
 void appendCell(FrameBuilder& fb, const RenderState& state, const Vec2& p) {
     const GameMap& map = *state.map;
 
-    // 视口比地图大时（小地图 + 大窗口），边缘会露出地图外，画成空白
-    if (!map.inBounds(p)) {
+    if (!map.inBounds(p)) {  // 视口比地图大时露出来的留白
         fb.color(Color::Default);
         fb.put("  ");
         return;
     }
 
-    if (state.player != nullptr && state.player->position() == p) {
-        fb.color(Color::BrightGreen);
-        fb.putCell('@');
+    if (state.resident != nullptr && state.resident->position() == p) {
+        fb.color(residentStateColor(state.resident->state()));
+        fb.putCell(*residentStateGlyph(state.resident->state()));
         return;
     }
 
-    if (state.npc != nullptr && state.npc->position() == p) {
-        fb.color(state.npc->color());   // 颜色 = 它的状态，红的就是在追你
-        fb.putCell(state.npc->glyph()); // 字符 = 它的朝向
-        return;
-    }
-
-    if (state.items != nullptr) {
-        for (const Item& item : *state.items) {  // 物品最多两三个，线性找完全够
-            if (item.position == p) {
-                const ItemInfo& info = itemInfo(item.type);
-                fb.color(info.color);
-                fb.putCell(info.glyph);
-                return;
-            }
+    if (state.resources != nullptr) {
+        const Resource* r = state.resources->at(p);
+        if (r != nullptr) {
+            const ResourceInfo& info = resourceInfo(r->type);
+            fb.color(info.color);
+            fb.putCell(info.glyph);
+            return;
         }
     }
 
     if (map.at(p) == Tile::Wall) {
         fb.color(Color::White);
-        fb.putCell("##");  // 墙占满两列，看起来才像墙
+        fb.putCell("##");
     } else {
         fb.color(Color::BrightBlack);
-        fb.putCell(". ");  // 地面用暗点，不抢眼
+        fb.putCell(". ");
     }
 }
 
-// HUD 里的一个片段：标签用青色，数值用指定颜色
-struct HudSegment {
-    std::string_view label;
-    std::string value;
-    Color valueColor;
-};
+int pressureColorIndex(int pressure) {
+    if (pressure >= 80) return 0;
+    if (pressure >= 40) return 1;
+    return 2;
+}
 
 }  // namespace
 
@@ -209,28 +197,15 @@ Renderer::Renderer(const ViewConfig& preferred, bool useColor)
 
 void Renderer::resize(int termColumns, int termRows) {
     tooSmall_ = termColumns < kMinColumns || termRows < kMinRows;
-    if (tooSmall_) return;  // 保持上一次的视口，先显示提示
+    if (tooSmall_) return;
 
-    // 每格 2 列，左右各 1 个边框字符，右边再留 1 列 ——
-    // 不留这一列的话，正好写到最后一列时很多终端会自动换行，整个版面就散了。
     const int maxViewW = (termColumns - 3) / kCellWidth;
+    const int maxViewH = termRows - 13;  // 框 12 行 + 余量 1 行
 
-    // 纵向：顶边框 1 + 视口 N + 分隔线 1 + HUD 1 + 底边框 1 + 消息 1 + 提示 1
-    const int maxViewH = termRows - 7;
-
-    // clamp 是"先取小、再夹到区间内"：std::min 保证不超过终端，
-    // clamp 保证不低于可用下限。
     viewW_ = std::clamp(std::min(preferred_.width, maxViewW), kMinViewW, 400);
     viewH_ = std::clamp(std::min(preferred_.height, maxViewH), kMinViewH, 400);
 }
 
-// ---------------------------------------------------------------------------
-// 视口左上角在地图里的坐标
-//
-// 两种情况：
-//   * 地图比视口大：以 focus 为中心，但**贴边**（clamp 到 [0, mapW - viewW]）
-//   * 地图比视口小：居中，origin 是负数，左右留白
-// ---------------------------------------------------------------------------
 Vec2 Renderer::computeOrigin(const RenderState& state) const {
     const int mapW = state.map != nullptr ? state.map->width() : viewW_;
     const int mapH = state.map != nullptr ? state.map->height() : viewH_;
@@ -250,11 +225,11 @@ Vec2 Renderer::computeOrigin(const RenderState& state) const {
 }
 
 std::string Renderer::composeSmallTerminal() const {
-    FrameBuilder fb(useColor_, 128);
+    FrameBuilder fb(useColor_, 160);
     fb.color(Color::BrightRed);
-    fb.put("终端窗口太小，画面放不下\n");
+    fb.put("终端窗口太小，鱼缸放不下\n");
     fb.color(Color::BrightWhite);
-    fb.put("请把窗口拉到至少 26 列 x 14 行\n");
+    fb.put("请把窗口拉到至少 30 列 x 18 行\n");
     fb.color(Color::BrightBlack);
     fb.put("拉大后画面会自动恢复");
     return fb.take();
@@ -263,30 +238,31 @@ std::string Renderer::composeSmallTerminal() const {
 std::string Renderer::compose(const RenderState& state) const {
     if (tooSmall_) return composeSmallTerminal();
 
-    const int inner = viewW_ * kCellWidth;  // 方框内部的字符宽度
-    const int frameWidth = inner + 2;       // 加上左右边框
+    const int inner = viewW_ * kCellWidth;
+    const int frameWidth = inner + 2;
 
-    FrameBuilder fb(useColor_, static_cast<std::size_t>(frameWidth * frameHeight() + 256));
+    FrameBuilder fb(useColor_, static_cast<std::size_t>(frameWidth * frameHeight() + 512));
 
-    // ---------------- 顶部边框（兼标题栏）----------------
-    std::string title = state.title;
-    const std::size_t maxTitle = static_cast<std::size_t>(std::max(0, inner - 4));
-    if (title.size() > maxTitle) title.resize(maxTitle);  // 太长就截断
+    // ---------------- 顶部：标题 + tick + 倍速 ----------------
+    {
+        char head[96];
+        std::snprintf(head, sizeof(head), " --- TICK %llu --- SPEED %dx",
+                      static_cast<unsigned long long>(state.tick), state.speedMultiplier);
+        std::string title = state.title + head;
 
-    // 算下来这一行正好 frameWidth 个可见字符：
-    //   "+- "(3) + title(T) + " "(1) + '-'×D + "+"(1) = inner + 2
-    //   => D = inner - 3 - T
-    const int titlePad = inner - 3 - static_cast<int>(title.size());
+        const std::size_t maxTitle = static_cast<std::size_t>(std::max(0, inner - 4));
+        if (title.size() > maxTitle) title.resize(maxTitle);
 
-    fb.color(Color::BrightCyan);
-    fb.put("+- ");
-    fb.put(title);
-    fb.put(' ');
-    fb.color(Color::BrightBlack);
-    fb.put(repeat('-', std::max(0, titlePad)));
-    fb.color(Color::BrightCyan);
-    fb.put("+");
-    fb.newline();
+        fb.color(Color::BrightCyan);
+        fb.put("+- ");
+        fb.put(title);
+        fb.put(' ');
+        fb.color(Color::BrightBlack);
+        fb.put(repeat('-', std::max(0, inner - 3 - static_cast<int>(title.size()))));
+        fb.color(Color::BrightCyan);
+        fb.put('+');
+        fb.newline();
+    }
 
     // ---------------- 地图视口 ----------------
     const Vec2 origin = computeOrigin(state);
@@ -303,84 +279,158 @@ std::string Renderer::compose(const RenderState& state) const {
     }
 
     // ---------------- 分隔线 ----------------
-    fb.color(Color::BrightBlack);
-    fb.put('+');
-    fb.put(repeat('-', inner));
-    fb.put('+');
-    fb.newline();
+    auto separator = [&]() {
+        fb.color(Color::BrightBlack);
+        fb.put('+');
+        fb.put(repeat('-', inner));
+        fb.put('+');
+        fb.newline();
+    };
+    separator();
 
-    // ---------------- HUD ----------------
-    // 片段按重要性排序。窗口窄的时候从后往前丢（见下面 break 那句），
-    // 保证"血量"永远可见，"指纹"最先被牺牲。
-    const int maxHp = state.player != nullptr ? state.player->maxHp() : 1;
-    const int hp = state.player != nullptr ? state.player->hp() : 0;
-    const int score = state.player != nullptr ? state.player->score() : 0;
+    // ---------------- 状态行 ----------------
+    {
+        fb.color(Color::BrightBlack);
+        fb.put('|');
+        fb.color(Color::Default);
 
-    std::vector<HudSegment> segments;
-    segments.push_back({"HP ", formatHpBar(hp, maxHp, 10) + " " + std::to_string(hp) + "/" +
-                                 std::to_string(maxHp),
-                        hpColor(hp, maxHp)});
-    segments.push_back({"SCORE ", std::to_string(score), Color::BrightWhite});
-    segments.push_back({"LOOT ", std::to_string(state.totalItems - state.remainingItems) + "/" +
-                                     std::to_string(state.totalItems),
-                        state.remainingItems == 0 ? Color::BrightGreen : Color::BrightYellow});
-    segments.push_back({"TIME ", formatDuration(state.elapsedMs), Color::BrightWhite});
-    if (state.npc != nullptr) {
-        segments.push_back({"NPC ", state.npc->statusText(), state.npc->color()});
-    }
-    if (state.paused) {
-        segments.push_back({"", "-- PAUSED --", Color::BrightMagenta});
-    }
-    if (!state.fingerprint.empty()) {
-        // 状态指纹：调试用。同一个种子 + 同一串按键，这个值必须每次都一样。
-        segments.push_back({"HASH ", state.fingerprint, Color::BrightBlack});
+        std::vector<Segment> segments;
+        segments.push_back({"木材 ", std::to_string(state.wood), Color::BrightGreen});
+
+        if (state.demand != nullptr) {
+            const int p = state.demand->woodPressure;
+            const Color barColor = pressureColorIndex(p) == 0   ? Color::BrightRed
+                                   : pressureColorIndex(p) == 1 ? Color::BrightYellow
+                                                                : Color::BrightBlack;
+            segments.push_back({"木头压力 [" + formatBar(p, 100, 10, '#', '-') + "] " +
+                                    std::to_string(p),
+                                "", barColor});
+        }
+
+        if (state.resident != nullptr) {
+            segments.push_back({"树 ", std::to_string(state.resources != nullptr
+                                                          ? state.resources->count()
+                                                          : 0),
+                                Color::BrightGreen});
+            segments.push_back({"居民 ", residentStateName(state.resident->state()),
+                                residentStateColor(state.resident->state())});
+            if (state.resident->hasTarget()) {
+                char tgt[48];
+                std::snprintf(tgt, sizeof(tgt), "(%d,%d) %d/%d",
+                              state.resident->target().x, state.resident->target().y,
+                              state.resident->progress(), state.resident->neededTicks());
+                segments.push_back({"目标 ", tgt, Color::BrightWhite});
+            }
+        }
+
+        if (state.paused) segments.push_back({"", "-- 暂停 --", Color::BrightMagenta});
+        if (!state.fingerprint.empty()) {
+            segments.push_back({"HASH ", state.fingerprint, Color::BrightBlack});
+        }
+
+        appendSegments(fb, segments, inner + 1);
+        fb.padTo(inner + 1);
+        fb.color(Color::BrightBlack);
+        fb.put('|');
+        fb.newline();
     }
 
-    fb.color(Color::BrightBlack);
-    fb.put('|');
-    fb.color(Color::Default);
-    for (const HudSegment& seg : segments) {
-        const int need = static_cast<int>(seg.label.size() + seg.value.size() + 2);
-        if (fb.visible() + need > inner - 1) break;  // 放不下就丢掉后面所有片段
-        fb.color(Color::BrightCyan);
-        fb.put(seg.label);
-        fb.color(seg.valueColor);
-        fb.put(seg.value);
-        fb.put("  ");
-    }
-    // 左边框已经占了 1 列，所以内容要补到 inner 列，总共 inner + 1 列。
+    separator();
+
+    // ---------------- 三层决策面板（这个项目最值钱的一屏）----------------
     //
-    // ⚠ 这里踩过坑：写成 padTo(inner) 会导致整行少 1 个字符，
-    // 右边框比别的行往左偏一格，画面看起来是斜的。
-    // tools/verify.cpp 里有一条自检专门检查"方框所有行等宽"，就是为了防这个。
-    fb.padTo(inner + 1);
-    fb.color(Color::BrightBlack);
-    fb.put('|');
-    fb.newline();
+    // ⚠ 面板里的符号全部用 ASCII：
+    //     用 "->" 不用 "→"，用 "beta" 不用 "β"，用 "|" 不用 "·"
+    //   因为这些字符在 Unicode 里是 **Ambiguous（歧义宽度）** ——
+    //   西文终端算 1 列、CJK 语系终端可能算 2 列，代码里没法两边都对。
+    //   中文标签是 Wide（宽度确定 = 2），可以放心用；歧义的必须换掉。
+    auto panelRow = [&](const std::string& text, Color color) {
+        fb.color(Color::BrightBlack);
+        fb.put('|');
+        fb.color(color);
+        fb.put(text);
+        fb.padTo(inner + 1);
+        fb.color(Color::BrightBlack);
+        fb.put('|');
+        fb.newline();
+    };
 
-    // ---------------- 底部边框 ----------------
-    fb.color(Color::BrightBlack);
-    fb.put('+');
-    fb.put(repeat('-', inner));
-    fb.put('+');
-    fb.newline();
-
-    // ---------------- 事件消息 ----------------
-    if (state.gameOver) {
-        const std::string banner =
-            state.won ? "*** 你搜刮完了全部物资，WIN！按 R 再来一局，Q 退出 ***"
-                      : "*** 你被 NPC 放倒了，GAME OVER。按 R 再来一局，Q 退出 ***";
-        fb.color(state.won ? Color::BrightGreen : Color::BrightRed);
-        fb.put(banner);
-    } else {
-        fb.color(state.paused ? Color::BrightMagenta : Color::BrightWhite);
-        // 三目里两个分支类型必须一致，所以都显式写成 std::string_view
-        fb.put(state.message.empty() ? std::string_view("...")
-                                     : std::string_view(state.message));
+    {
+        // 第一层：王国
+        std::string line = "王国 -> 群体  ";
+        if (state.demand != nullptr) {
+            line += "木头压力 = " + std::to_string(state.demand->woodPressure);
+        }
+        line += "     ";
+        line += state.kingdomNote != nullptr ? state.kingdomNote : "";
+        panelRow(line, Color::BrightBlue);
     }
+
+    {
+        // 第二层：群体
+        std::string line = "群体 -> 个体  ";
+        if (state.order != nullptr) {
+            line += groupTaskName(state.order->task);
+            line += "   beta = " + formatScore(state.order->weight);
+        }
+        line += "     ";
+        line += state.groupNote != nullptr ? state.groupNote : "";
+        panelRow(line, Color::BrightCyan);
+    }
+
+    if (state.resident != nullptr && state.resident->lastDecision().has_value()) {
+        const DecisionRecord& rec = *state.resident->lastDecision();
+
+        // 第三层：个体 —— 选了谁、为什么
+        {
+            std::string line = "个体决策      ";
+            line += residentStateName(rec.to);
+            if (!rec.top.empty()) {
+                line += "  " + formatScore(rec.top.front().total());
+                line += rec.switched ? "  [换]" : "  [保持]";
+            }
+            line += "     ";
+            line += rec.reason;
+            panelRow(line, Color::BrightYellow);
+        }
+
+        // 分数分解 —— 调参时你全靠这一行
+        if (!rec.top.empty()) {
+            const Candidate& chosen = rec.top.front();
+            std::string line = "              自身 ";
+            line += formatScore(chosen.terms.self);
+            line += "  |  群体 " + formatScore(chosen.terms.group);
+            line += "  |  环境 " + formatScore(chosen.terms.env);
+            line += "  |  代价 " + formatScore(chosen.terms.cost);
+            panelRow(line, Color::BrightBlack);
+        }
+
+        // 候选排行 —— 前三名各自的分数
+        {
+            std::string line = "候选排行      ";
+            for (std::size_t i = 0; i < rec.top.size(); ++i) {
+                const Candidate& c = rec.top[i];
+                line += "#" + std::to_string(i + 1) + " ";
+                line += residentStateName(c.state);
+                line += " " + formatScore(c.total());
+                if (!c.feasible) line += "[不可行]";
+                line += "   ";
+            }
+            panelRow(line, Color::BrightBlack);
+        }
+    } else {
+        panelRow("个体决策      [还没开始决策]", Color::BrightBlack);
+        panelRow("", Color::BrightBlack);
+        panelRow("", Color::BrightBlack);
+    }
+
+    separator();
+
+    // ---------------- 底部：事件消息 + 操作提示 ----------------
+    fb.color(state.message.empty() ? Color::BrightBlack : Color::BrightWhite);
+    fb.put(state.message.empty() ? std::string_view("...") : std::string_view(state.message));
     fb.newline();
 
-    // ---------------- 操作提示 ----------------
     fb.color(Color::BrightBlack);
     fb.put(state.hint);
     fb.newline();
@@ -390,7 +440,7 @@ std::string Renderer::compose(const RenderState& state) const {
 
 void Renderer::reset() {
     if (appendMode_) {
-        terminal::write("\n===== new game =====\n");
+        terminal::write("\n===== 新的一局 =====\n");
         return;
     }
     terminal::clearScreen();
@@ -400,12 +450,11 @@ void Renderer::draw(const RenderState& state) {
     std::string frame = compose(state);
 
     if (appendMode_) {
-        terminal::write(frame);  // 顺序追加，方便重定向到文件
+        terminal::write(frame);
         return;
     }
 
-    // 光标回左上角覆盖上一帧，比"清屏再画"稳定得多 ——
-    // 清屏会产生一次全黑瞬间，30 FPS 下就是明显闪烁。
+    // 光标回左上角覆盖上一帧，比"清屏再画"稳定得多 —— 清屏会闪。
     // 末尾的 \x1b[J 清掉本帧没覆盖到的残留（比如窗口从大变小之后）。
     std::string out;
     out.reserve(frame.size() + 8);

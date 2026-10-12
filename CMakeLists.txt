@@ -27,9 +27,11 @@ endif()
 add_executable(tank_kingdom
     main.cpp
     src/map.cpp
-    src/item.cpp
-    src/player.cpp
-    src/npc.cpp
+    src/resource.cpp
+    src/decision.cpp
+    src/kingdom.cpp
+    src/group.cpp
+    src/resident.cpp
     src/fingerprint.cpp
     src/input.cpp
     src/renderer.cpp
@@ -55,9 +57,11 @@ set_target_properties(tank_kingdom PROPERTIES
 add_executable(verify EXCLUDE_FROM_ALL
     tools/verify.cpp
     src/map.cpp
-    src/item.cpp
-    src/player.cpp
-    src/npc.cpp
+    src/resource.cpp
+    src/decision.cpp
+    src/kingdom.cpp
+    src/group.cpp
+    src/resident.cpp
     src/fingerprint.cpp
     src/renderer.cpp
     src/terminal.cpp
