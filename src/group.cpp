@@ -3,42 +3,43 @@
 // ============================================================================
 #include "group.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+
+#include "decision.h"
 
 namespace tk {
 namespace {
 
 // ---------------------------------------------------------------------------
-// ★ 契合度表 —— 这个文件唯一真正的内容
+// ★ 契合度表 —— 群体 -> 个体契约的具体内容
 //
-// 它回答的问题是：「当群体说"我在要 X"的时候，某个状态有多值得做？」
+// 行 = 群体任务（GroupTask 顺序 Standby, Harvest）
+// 列 = 个体状态（ResidentState 顺序 Idle, Work, Return, Rest）
 //
-// 行 = 群体任务，列 = 个体状态（顺序必须和 ResidentState 一致）
+//   Standby: Idle .70 | Work .00 | Return 1.00 | Rest .40
+//   Harvest: Idle .20 | Work .85 | Return 1.00 | Rest .00
 //
-//              Idle   Work   Rest
-//   Standby    1.00   0.00   0.60    ← 没活干：待命最好，休息次之，别乱跑
-//   Harvest    0.20   1.00   0.00    ← 要木头：干活最高；待命留一点分，
-//                                      是为了"暂时没树可砍"时站着等，
-//                                      而不是就地躺下（0 分的话会输给 Rest）
+// 待命时 Return 最高：只要 Return 可行（人在野外 / 身上有木），就先把人
+// 和货带回据点。处在野外还拿着旧 Harvest 令的个体不会因为新令 Standby
+// 立刻改分——它根本没同步到新令；等它回据点同步后才会看到 Standby 表。
 //
-// 【为什么用表而不是 if-else】
-// 加一种任务 = 加一行。加一种状态 = 加一列。
-// 写成 if-else 的话，每次加东西都要改一个又长又容易漏的分支。
+// Harvest 时 Return 也略高于 Work：背着木材（或已满载）的个体优先交货。
+// 当前 carryCapacity=1，砍到一根就满载，Work 不可行，Return 自然接管。
 //
-// 【为什么群体不直接说"你去 Work"】
-// 因为那样个体就得自己写一张"任务 → 状态"的翻译表，
-// 契约就漏进实现里了。传"每个状态的契合度"，个体只管算分，
-// 完全不需要知道任务有几种 —— 加任务的时候个体层一行都不用改。
-//
-// ⚠ 这些数字是**契约的内容**，不是随手填的。
-//    改动它们等于改动三层之间的语义，要同步更新 verify 里的断言。
+// 数字是契约内容，改动必须同步 verify 的断言。
 // ---------------------------------------------------------------------------
 using FitRow = std::array<double, kResidentStateCount>;
 
+static_assert(static_cast<int>(ResidentState::Idle) == 0, "fit 表列顺序：Idle");
+static_assert(static_cast<int>(ResidentState::Work) == 1, "fit 表列顺序：Work");
+static_assert(static_cast<int>(ResidentState::Return) == 2, "fit 表列顺序：Return");
+static_assert(static_cast<int>(ResidentState::Rest) == 3, "fit 表列顺序：Rest");
+
 constexpr std::array<FitRow, 2> kFitTable = {{
-    /* Standby */ FitRow{1.00, 0.00, 0.60},
-    /* Harvest */ FitRow{0.20, 1.00, 0.00},
+    /* Standby */ FitRow{0.70, 0.00, 1.00, 0.40},
+    /* Harvest */ FitRow{0.20, 0.85, 1.00, 0.00},
 }};
 
 std::size_t taskIndex(GroupTask task) { return static_cast<std::size_t>(task); }
@@ -65,20 +66,20 @@ void WoodcutterGroup::reset() { reason_ = ""; }
 
 GroupOrder WoodcutterGroup::buildOrder(const KingdomDemand& demand, const GroupConfig& cfg) const {
     GroupOrder order;
+    const int pressure = std::clamp(demand.woodPressure, 0, 100);
 
-    // ---- 全部逻辑：一条 if ----
-    // 压力够高就派伐木，否则让大家待命。
-    if (demand.woodPressure >= cfg.harvestPressureThreshold) {
+    if (pressure > 0 && pressure >= cfg.harvestPressureThreshold) {
         order.task = GroupTask::Harvest;
-        reason_ = "木头压力高于阈值，派伐木";
+        // beta 随缺口比例动态变化：压力 100 -> 1.000，80 -> 0.800 ... 1 -> 0.010。
+        order.weight = clamp01(static_cast<double>(pressure) / 100.0);
+        reason_ = "有木头缺口，按压力比例派伐木";
     } else {
         order.task = GroupTask::Standby;
-        reason_ = "木头压力不足，不派活";
+        // 没压力时权重固定 1.0：既让据点内外都用同一张 Standby 表，
+        // 也避免旧的 beta 把 Return 分压低而回不了家。
+        order.weight = 1.0;
+        reason_ = "无木头缺口，全员待命并返回据点";
     }
-
-    // β。现在是常数 1.0：群体说话就是全部。
-    // 将来它可以随压力变化 —— 压力越高越"急"，个体越不敢抗命。
-    order.weight = cfg.taskWeight;
     return order;
 }
 

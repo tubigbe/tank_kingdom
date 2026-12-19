@@ -49,8 +49,8 @@ namespace tk {
 //      * 压力：群体自己看情况决定派不派人 —— 群体层是"活"的
 //      * 任务：群体只是个转发器 —— 群体层退化成常数，你就测不到它了
 //
-// v1 里这些值是我们手按键盘注入的。将来它会由王国自己算出来
-// （看库存、看人口、看威胁），接口不用动。
+// 玩家在缸外按 1/2 只注入"这批要多少木头"的目标；压力由 Kingdom 按
+// 剩余缺口比例自己算出来。以后接上人口/威胁时，接口不用动。
 struct KingdomDemand {
     int woodPressure = 0;  // 0..100，越高越缺木头
 };
@@ -65,17 +65,19 @@ struct KingdomDemand {
 //
 // 【加一个新状态要改几处？】
 //   1. 这里加一个枚举值
-//   2. resident.cpp 的 kStateTable 加一行（符号、颜色、出口条件）
-//   3. resident.cpp 的 actXxx() 加一个执行函数
+//   2. resident.cpp 的 kStateTable 加一行（符号、颜色）
+//   3. resident.cpp 的 actXxx() 加一个执行函数与可行性规则
 //   4. group.cpp 的契合度表加一列
 // 四处。第 4 处是"契约"的代价 —— 加状态就是改契约，本来就该显式。
 enum class ResidentState {
-    Idle,  // 待命：站着不动
-    Work,  // 工作：去砍树
-    Rest,  // 休息：站着恢复（v1 饱食度挂常量，所以还没有可恢复的量）
+    Idle,    // 待命：在据点内站着不动
+    Work,    // 工作：外出伐木（河里半速）
+    Return,  // 返回：回 3x3 据点，踏入范围时交货
+    Rest,    // 休息：保留给后续 α 阶梯（当前不参与最优选择）
 };
 
-constexpr int kResidentStateCount = 3;
+// 顺序必须与群体层 kFitTable 的列顺序一致：Idle, Work, Return, Rest。
+constexpr int kResidentStateCount = 4;
 
 const char* residentStateName(ResidentState state);
 
@@ -123,8 +125,8 @@ struct GroupOrder {
 // 就有了第二个副本 —— 而两个副本迟早会不一致。
 // 一个事实，一个权威副本。
 struct ActionResult {
-    int woodGained = 0;    // 这一 tick 采到了多少产出
-    bool treeFell = false; // 有没有砍倒一棵（渲染和日志要用）
+    int woodGained = 0;    // 这一 tick 交回据点、申报入库的木材（砍倒时仍为 0）
+    bool treeFell = false; // 有没有砍倒一棵（砍倒只增加背负；日志/面板用）
 };
 
 }  // namespace tk

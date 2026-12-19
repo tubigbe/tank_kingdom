@@ -10,110 +10,147 @@
 // 而不是"多跳一步" —— 这是"同一颗种子 + 同一串输入必得同一结果"的前提。
 //
 // 【权重全 0 是什么意思】
-// 第四节的 DecisionConfig 是那个效用公式的四个权重：
+// DecisionConfig 是效用公式的四个权重：
 //     行为分 = α·自身需求 + β·群体任务 + γ·环境 − δ·代价
-// 现在只有 β = 1.0，其余全 0。这不是占位，是**故意的隔离实验**：
-// 只剩 β 时，β 会在比大小的时候自己约掉（公因子），
-// 于是个体 100% 服从群体 —— 管道通不通，一眼就能看出来。
-// 把 α 打开的那一刻，个体才会第一次"拒绝"群体。见 docs 里的测试阶梯。
+// 当前只有 β = 1.0，其余全 0。这是故意的隔离实验：
+// 只开 β 时，个体 100% 服从群体给出的契合度表；α/γ/δ 的开关留给后续阶梯。
+// 群体下发的 β 有效值 = DecisionConfig::beta * GroupOrder::weight，
+// 后者随王国缺口比例实时变化。
 // ============================================================================
 #pragma once
+
+#include <array>
+#include <cstddef>
 
 namespace tk {
 
 // ---------------------------------------------------------------------------
 // 地图生成参数
+//
+// 生成管线（顺序是规格）：封边 -> 元胞自动机聚团山体 -> 惯性河流 ->
+// 据点/出生区保护 -> 山体边缘矿脉 -> 洪水填充剪枝。
+// wallDensityPercent == 0 时不长山（元胞自动机不介入），保证空地图可控。
+// oreClusters / orePerCluster 是矿脉数量与每簇格数；它们只替换山体边缘，
+// 不会把可通行格堵死。generateRiver 为 false 时可得到纯陆地的测试地图。
 // ---------------------------------------------------------------------------
 struct MapConfig {
     int width = 50;
     int height = 50;
-    int wallDensityPercent = 10;  // 鱼缸不需要迷宫，比之前调低一点
-    int spawnClearRadius = 3;
-    unsigned seed = 0;            // 0 = 每次随机
+    int wallDensityPercent = 10;      // 初始撒墙密度，随后做聚团平滑
+    int wallSmoothingIterations = 3;  // 元胞自动机轮数，建议 2~3
+    bool generateRiver = true;        // 是否生成惯性随机河流
+    int oreClusters = 3;              // 矿脉簇数
+    int orePerCluster = 2;            // 每簇矿脉格数
+    int spawnClearRadius = 3;         // 出生点周围强制留成普通平地的半径
+    unsigned seed = 0;                // 0 = 每次随机
 };
 
 // ---------------------------------------------------------------------------
-// 资源（现在只有树）
+// 世界生态（ResourceField）
 //
-// treeCount 是"要几棵"，minSpacing 是"树之间尽量隔多远"。
-// 注意措辞：数量是**约束**（必须满足），间距是**偏好**（地图太挤就放宽）。
-// 这两者混在一起写，就会偶尔出现"一棵树都没有"的怪局。
+// 每种资源分别配置：初始自然数量、自然上限、自然刷新间隔、最小间距。
+// 只有 origin == SpawnOrigin::Natural 的实例才计入自然数量、占用自然上限；
+// 未来王国自己种下的树用 SpawnOrigin::Kingdom，不占自然额度。
+// 数量是约束（初始尽量满足），间距是偏好（太挤时放宽，保证数量）。
+//
+// species 的下标与 resource.h 的 ResourceType 枚举顺序一一对应：
+//   0 Tree / 1 Cow / 2 Sheep / 3 Chicken
+// resource.cpp 里有 static_assert 盯住两边的长度。
 // ---------------------------------------------------------------------------
+struct ResourceSpeciesConfig {
+    int initialCount = 0;          // 开局自然生成多少
+    int naturalCap = 0;            // 自然来源的上限（不含 Kingdom 来源）
+    int respawnIntervalTicks = 0;  // 低于自然上限时，每隔多少 tick 尝试补一只/棵
+    int minSpacing = 1;            // 同类/异类之间尽量隔开的曼哈顿距离
+};
+
+constexpr int kResourceSpeciesSlots = 4;
+
 struct ResourceConfig {
-    int treeCount = 12;
-    int minSpacing = 3;
-    int minDistanceFromSpawn = 2;
+    // 顺序：Tree, Cow, Sheep, Chicken。默认初始数 == 自然上限：
+    // 开局稳定；树被砍掉后才出现自然缺口，由定时刷新慢慢补回。
+    std::array<ResourceSpeciesConfig, kResourceSpeciesSlots> species{{
+        /* Tree    */ {12, 12, 120, 3},
+        /* Cow     */ {3, 3, 240, 4},
+        /* Sheep   */ {4, 4, 180, 3},
+        /* Chicken */ {5, 5, 150, 2},
+    }};
+    int minDistanceFromSpawn = 2;  // 除据点 3x3 外，离出生点至少这么远的曼哈顿距离
+
+    const ResourceSpeciesConfig& of(int typeIndex) const {
+        const std::size_t i = static_cast<std::size_t>(typeIndex);
+        return species[i < species.size() ? i : 0];
+    }
 };
 
 // ---------------------------------------------------------------------------
 // 居民参数
 //
-// hp / satiety / armor 是那个公式里 α 项要用的三个状态量。
-// **现在全挂常量、不参与决策**，因为这一版只测"伐木工能不能正常砍树"。
-// 结构留着，等 α 打开的时候它们立刻有用。
+// hp / satiety / armor 是 α 项以后要用的状态量，现在挂常量、不参与决策。
+// carryCapacity 是单个伐木工一次能背负的木材数，默认 1。
+// 砍伐耗时在各资源的 ResourceInfo 表里（Tree = 6），不在这里重复。
 // ---------------------------------------------------------------------------
 struct ResidentConfig {
     int maxHp = 100;
     int maxSatiety = 100;
     int maxArmor = 0;
 
-    int moveIntervalTicks = 2;  // 几 tick 走一格（2 × 33ms ≈ 66ms）
-    int harvestTicks = 6;       // 砍倒一棵树要几 tick
+    int moveIntervalTicks = 2;  // 在普通地面走一格的基础间隔（tick）
+    int carryCapacity = 1;      // 一次能背回据点的木材数
 };
 
 // ---------------------------------------------------------------------------
 // ★ 决策权重与迟滞
 //
-// 【迟滞三件套】里的后两件在这里。第一条（效用打分）就是上面那个公式。
-//   切换余量 switchMargin：新状态要**明显更好**才准换（本项目取 1.15）。
-//       为什么不是"好一点点就换"：血量每 tick 变一点、距离每 tick 变一格，
-//       分数一直在小幅抖动。没有余量，居民会在两个状态之间每 tick 抽一次。
-//   承诺期 commitTicks：刚进一个新状态，至少待这么久才准走。
-//       这是给"作动器延迟"留的时间 —— 你刚决定去砍树，总得先走到树下。
-//
-// ⚠ 完成条件（树砍倒了）**优先于**承诺期：活干完了就该重新选，
-//   不能被"还没到承诺期"按在原地砍空气。
+// 行为分 = α·自身需求 + β_eff·群体任务 + γ·环境 − δ·代价
+// β_eff = DecisionConfig::beta * heldOrder_.weight
+// heldOrder_ 只在个体踏入 3x3 据点范围内时同步；野外沿用出门前的旧令。
+// 所以群体权重分是真乘上去的：交货后压力下降 -> beta 下降 -> 群体项变小。
 // ---------------------------------------------------------------------------
 struct DecisionConfig {
-    double alpha = 0.0;  // 自身需求（血量/饱食度/护甲）—— 现在关着
-    double beta = 1.0;   // 群体任务                        —— 只开这一个
-    double gamma = 0.0;  // 环境                            —— 现在关着
-    double delta = 0.0;  // 代价（距离/耗时）                —— 现在关着
+    double alpha = 0.0;  // 自身需求 —— 留给后续阶梯
+    double beta = 1.0;   // 群体任务的基准权重
+    double gamma = 0.0;  // 环境 —— 关闭
+    double delta = 0.0;  // 代价（距离） —— 关闭
 
     double switchMargin = 1.15;  // 迟滞：切换余量
     int commitTicks = 10;        // 迟滞：承诺期
 };
 
 // ---------------------------------------------------------------------------
-// 群体层参数（现在是个常数函数）
+// 群体层参数
 //
-// 群体层的唯一职责：把王国的"需求"翻译成"派给个体的命令"。
-// 只有一个伐木工的时候，这个翻译退化成一条 if；等有第二个伐木工时，
-// 它才需要开始考虑"谁去、怎么配合、怎么不撞车"。
+// 压力达到阈值（默认 1，按缺口比例的一档）派 Harvest；压力为 0 派 Standby。
+// Harvest 的 beta = clamp01(woodPressure / 100.0)；Standby 的 beta 恒为 1.0。
 // ---------------------------------------------------------------------------
 struct GroupConfig {
-    int harvestPressureThreshold = 50;  // 木头压力高于这个值，就派伐木
-    double taskWeight = 1.0;            // 命令的权重（就是公式里的 β 的来源）
+    int harvestPressureThreshold = 1;
 };
 
 // ---------------------------------------------------------------------------
-// 王国层参数（现在是个手动注入的桩）
+// 王国层参数
 //
-// v1 的王国层什么都不判断，只负责"把我们手按的值装进 Demand 里发下去"。
-// 将来它会自己看库存、自己判断缺什么 —— 那时它才会用到这些参数。
+// orderBatchSize 是每次催木材记下的"一批目标"的数量，也是缺口比例的参考
+// 分母：压力 = clamp(缺口 * 100 / orderBatchSize, 0, pressureMax)。
+// baseRadius = 1 对应 (2*radius+1)^2 = 3x3 的切比雪夫据点范围。
 // ---------------------------------------------------------------------------
 struct KingdomConfig {
-    int pressureStep = 100;   // 按一次"催木材"注入多少压力
-    int pressureMax = 100;    // 压力上限
+    int pressureMax = 100;        // 压力上限
+    int orderBatchSize = 5;       // 每批目标木材数 / 参考缺口
+    int baseRadius = 1;           // 据点半径，1 = 3x3
+    int woodcutterCount = 2;      // 王国开局拥有的伐木工数
 };
 
 // ---------------------------------------------------------------------------
-// 视口：鱼缸玻璃能同时看到多大一块地图（单位是"格"，不是字符）
-// 实际值会被终端窗口尺寸挤压，见 Renderer::resize()。
+// 显式视口（仅 --view WxH 时生效）
+//
+// 默认模式是严格全图：视口尺寸直接取地图宽高（默认 50x50），终端装不下
+// 就显示降级提示，不裁切。只有显式传 --view 时才用这里的 W x H 作为
+// 固定视口；视口不再跟随任何居民。默认值仍给全图尺寸方便直接构造 Renderer。
 // ---------------------------------------------------------------------------
 struct ViewConfig {
-    int width = 40;
-    int height = 15;
+    int width = 50;
+    int height = 50;
 };
 
 // ---------------------------------------------------------------------------
