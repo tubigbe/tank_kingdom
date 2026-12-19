@@ -123,6 +123,33 @@ struct ResidentConfig {
 
     int minerMineTicks = 10;    // 矿工在矿脉相邻格读条多少 tick 挖一次
     int minerCarryCapacity = 3; // 矿工一趟背 3 铁矿
+
+    // ---- v4 生理（Stage 1：饱食度消耗 / 虚弱扣血 / 据点内吃生肉）----
+    // 饱食度按“消耗点”累计：只有据点内 Idle 按 satietyDrainIdle(1) 累加（1×），
+    // 其余所有状态与位置（Work/Return/Rest、任何据点外）一律 satietyDrainWork(3)（3×）。
+    // 每累计满 satietyCostPerPoint(15) 点扣 1 点 satiety_：故 Idle 15 tick 掉 1 点，
+    // 工作/野外 5 tick 掉 1 点。
+    int satietyCostPerPoint = 15;  // 满多少消耗点扣 1 点饱食度
+    int satietyDrainIdle = 1;      // 据点内 Idle 每 tick 累加的消耗点（1×）
+    int satietyDrainWork = 3;      // 其余状态/位置每 tick 累加的消耗点（3×）
+
+    // 饿到 satiety_==0 进入虚弱（ResidentCondition::Weakened）：停止累计消耗点，
+    // 每 starveDamageIntervalTicks 扣 starveDamageAmount 点血，最多扣到 minHpFloor。
+    // 绝不饿死、绝不删除实体。Stage 1 的虚弱只饿血，不回血。
+    int minHpFloor = 1;                 // 饥饿扣血的最低血量（绝不归 0）
+    int starveDamageIntervalTicks = 10; // 虚弱后每隔多少 tick 扣血一次
+    int starveDamageAmount = 1;         // 每次饥饿扣血量
+
+    // 据点内吃生肉：satiety_ <= eatTriggerSatiety 的 Idle/Rest 可申请吃 1 块，
+    // 由内核 ⑥ 权威扣库存肉 1 块后才调用 applyMeal。每块恢复 meatSatietyRestore。
+    int meatSatietyRestore = 5;  // 每块生肉恢复的饱食度
+    int eatTriggerSatiety = 95;  // 据点内允许申请吃生肉的上限（satiety <= 95）
+    int eatCooldownTicks = 4;    // 吃生肉冷却（防单 tick 连吃）
+
+    // 预留给 Stage 2 Rest 回血（Stage 1 不读取、不生效；restHealAccum_ 已进指纹）。
+    int restHealIntervalTicks = 10;  // Rest 每隔多少 tick 回一次血（Stage 2）
+    int restHealAmount = 2;          // Rest 每次回血量（Stage 2）
+    int restExitSatiety = 90;        // Rest 退出饱食度线（Stage 2）
 };
 
 // ---------------------------------------------------------------------------
@@ -169,6 +196,13 @@ struct KingdomConfig {
     int woodcutterCount = 2;  // 开局伐木工数
     int hunterCount = 1;      // 开局猎人数
     int minerCount = 1;       // 开局矿工数
+
+    // ---- v4 上行饥饿上报 -> 王国自主饥饿肉压 ----
+    // 只有据点内上报的 satiety <= hungerReportThreshold 才算“王国知道的饥饿”；
+    // 王国按每位饥饿居民补到 hungerTargetSatiety 估算所需生肉块数，库存不足的部分
+    // 折算为 hungerMeatPressure，与手动肉压直接相加（夹到 pressureMax）。
+    int hungerReportThreshold = 80;  // 上报 satiety <= 80 视为饥饿
+    int hungerTargetSatiety = 90;    // 每位饥饿居民的目标饱食度（估算补肉块数）
 };
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 // ============================================================================
-// resident.cpp —— 个体层：伐木工 / 猎人 / 矿工 三职业共用四状态骨架（v3）
+// resident.cpp —— 个体层：伐木工 / 猎人 / 矿工 三职业共用四状态骨架（v4 Stage 1）
 // ============================================================================
 #include "resident.h"
 
@@ -48,6 +48,14 @@ const char* residentStateName(ResidentState state) { return infoOf(state).name; 
 const char* residentStateGlyph(ResidentState state) { return &infoOf(state).glyph; }
 Color residentStateColor(ResidentState state) { return infoOf(state).color; }
 
+const char* residentConditionName(ResidentCondition condition) {
+    switch (condition) {
+        case ResidentCondition::Healthy: return "Healthy";
+        case ResidentCondition::Weakened: return "Weakened";
+    }
+    return "?";
+}
+
 const char* residentRoleName(ResidentRole role) {
     switch (role) {
         case ResidentRole::Woodcutter: return "Woodcutter";
@@ -75,6 +83,7 @@ Resident::Resident(const Vec2& spawn, const ResidentConfig& cfg, ResidentRole ro
       hp_(cfg.maxHp),
       satiety_(cfg.maxSatiety),
       armor_(cfg.maxArmor) {
+    weakened_ = (satiety_ <= 0);
     switch (role_) {
         case ResidentRole::Woodcutter:
             attack_ = 0;
@@ -319,7 +328,11 @@ std::vector<Candidate> Resident::buildAndScore(const GameMap& map, const Resourc
             case ResidentState::Idle:
                 break;
             case ResidentState::Work:
-                if (!hasCapacity) {
+                // 虚弱优先级最高：只要 weakened_ 为真，无论是否满载/有没有目标都不可工作。
+                if (weakened_) {
+                    candidate.feasible = false;
+                    candidate.note = "虚弱饥饿，无法工作";
+                } else if (!hasCapacity) {
                     candidate.feasible = false;
                     candidate.note = "已满载，先回据点交货";
                 } else if (!probe.found) {
@@ -330,7 +343,11 @@ std::vector<Candidate> Resident::buildAndScore(const GameMap& map, const Resourc
                 }
                 break;
             case ResidentState::Return:
-                if (!canReturn) {
+                // 野外虚弱：连 Return 都不可行，只能原地待命扣血（据点内虚弱仍可正常回巢/交货）。
+                if (weakened_ && outside) {
+                    candidate.feasible = false;
+                    candidate.note = "野外虚弱，原地待命";
+                } else if (!canReturn) {
                     candidate.feasible = false;
                     candidate.note = hasLoad ? "-" : (outside ? "尚有可用目标，继续旧令" : "在据点内且无背负");
                 }
@@ -526,31 +543,120 @@ void Resident::ensureWorkTarget(const GameMap& map, const ResourceField& field,
 // ---------------------------------------------------------------------------
 // ⑤ 执行阶段
 // ---------------------------------------------------------------------------
+void Resident::settlePhysiology(const ResidentConfig& rcfg, const KingdomBase& base,
+                                TargetClaimTable& claims, ActionResult& result) {
+    const bool inside = base.contains(position_);
+
+    if (satiety_ > 0) {
+        // 1× / 3×：只有据点内 Idle 算“闲居”，其余状态与位置一律按工作强度消耗。
+        const int drain = (inside && state_ == ResidentState::Idle) ? rcfg.satietyDrainIdle
+                                                                   : rcfg.satietyDrainWork;
+        if (drain > 0) satietyDrainAccum_ += drain;
+        const int cost = rcfg.satietyCostPerPoint;
+        if (cost > 0) {
+            while (satiety_ > 0 && satietyDrainAccum_ >= cost) {
+                satietyDrainAccum_ -= cost;
+                --satiety_;
+            }
+        }
+    }
+
+    if (satiety_ <= 0) {
+        const bool newlyWeakened = !weakened_;
+        if (newlyWeakened) {
+            // 刚进入虚弱：置位、报事件、装填第一次扣血倒计时（满 interval 后才扣第一滴血）。
+            weakened_ = true;
+            result.enteredWeakened = true;
+            starveDamageCooldown_ = std::max(1, rcfg.starveDamageIntervalTicks);
+            // 正在 Work 中进入虚弱：立刻释放认领、清目标并退出 Work（待命）。
+            if (state_ == ResidentState::Work) {
+                releaseClaim(claims);
+                clearTarget();
+                state_ = ResidentState::Idle;
+            }
+        } else {
+            // 已虚弱：停止累加饱食消耗点；按倒计时扣血，最低 minHpFloor，绝不删实体。
+            if (starveDamageCooldown_ > 0) --starveDamageCooldown_;
+            if (starveDamageCooldown_ <= 0) {
+                const int before = hp_;
+                const int floorHp = rcfg.minHpFloor;
+                hp_ = std::max(floorHp, hp_ - std::max(0, rcfg.starveDamageAmount));
+                if (hp_ < before) result.tookStarveDamage = true;
+                starveDamageCooldown_ = std::max(1, rcfg.starveDamageIntervalTicks);
+            }
+        }
+    }
+}
+
+void Resident::applyMeal(const ResidentConfig& rcfg) {
+    satiety_ = std::min(rcfg.maxSatiety, satiety_ + rcfg.meatSatietyRestore);
+    if (satiety_ > 0) {
+        weakened_ = false;
+        starveDamageCooldown_ = 0;
+    }
+    eatCooldown_ = rcfg.eatCooldownTicks;
+}
+
+ResidentStatusReport Resident::makeStatusReport(const ResidentConfig& rcfg) const {
+    ResidentStatusReport report;
+    report.residentId = id_;
+    report.satiety = satiety_;
+    report.maxSatiety = rcfg.maxSatiety;
+    report.hp = hp_;
+    report.maxHp = rcfg.maxHp;
+    report.weakened = weakened_;
+    return report;
+}
+
 ActionResult Resident::execute(GameMap& map, ResourceField& field, TargetClaimTable& claims,
                               const ResidentConfig& rcfg, const KingdomBase& base,
                               const std::vector<Vec2>& occupiedByOthers) {
     if (moveCooldown_ > 0) --moveCooldown_;
     if (attackCooldown_ > 0) --attackCooldown_;
+    if (eatCooldown_ > 0) --eatCooldown_;
 
-    switch (state_) {
-        case ResidentState::Idle:
-            return actIdle();
-        case ResidentState::Rest:
-            return actRest();
-        case ResidentState::Return:
-            return actReturn(map, claims, rcfg, base, occupiedByOthers);
-        case ResidentState::Work:
-            switch (role_) {
-                case ResidentRole::Woodcutter:
-                    return actWorkWoodcutter(map, field, claims, rcfg, occupiedByOthers);
-                case ResidentRole::Hunter:
-                    return actWorkHunter(map, field, claims, rcfg, occupiedByOthers);
-                case ResidentRole::Miner:
-                    return actWorkMiner(map, field, claims, rcfg, occupiedByOthers);
-            }
-            break;
+    ActionResult result;
+    settlePhysiology(rcfg, base, claims, result);
+
+    const bool inside = base.contains(position_);
+    // 野外虚弱：原地待命，不移动、不工作、不归巢（连 Return 也被冻结）；扣血已在上面结算。
+    if (!(weakened_ && !inside)) {
+        ActionResult action;
+        switch (state_) {
+            case ResidentState::Idle: action = actIdle(); break;
+            case ResidentState::Rest: action = actRest(); break;
+            case ResidentState::Return:
+                action = actReturn(map, claims, rcfg, base, occupiedByOthers);
+                break;
+            case ResidentState::Work:
+                switch (role_) {
+                    case ResidentRole::Woodcutter:
+                        action = actWorkWoodcutter(map, field, claims, rcfg, occupiedByOthers);
+                        break;
+                    case ResidentRole::Hunter:
+                        action = actWorkHunter(map, field, claims, rcfg, occupiedByOthers);
+                        break;
+                    case ResidentRole::Miner:
+                        action = actWorkMiner(map, field, claims, rcfg, occupiedByOthers);
+                        break;
+                }
+                break;
+        }
+        result.deliveredType = action.deliveredType;
+        result.deliveredAmount = action.deliveredAmount;
+        result.treeFell = action.treeFell;
+        result.preyKilled = action.preyKilled;
+        result.oreMined = action.oreMined;
+        result.oreDepleted = action.oreDepleted;
     }
-    return ActionResult{};
+
+    // ⑤ 吃生肉申请：仅据点内 Idle/Rest、冷却结束、饱食度 <= 触发线。
+    // 这里只申报，不扣库存、不加饱食度；等 ⑥ 内核确认扣掉 1 块肉后回调 applyMeal。
+    if (inside && (state_ == ResidentState::Idle || state_ == ResidentState::Rest) &&
+        eatCooldown_ == 0 && satiety_ <= rcfg.eatTriggerSatiety) {
+        result.requestEatMeat = true;
+    }
+    return result;
 }
 
 ActionResult Resident::tick(GameMap& map, ResourceField& field, TargetClaimTable& claims,
@@ -811,6 +917,13 @@ void Resident::mixInto(Fingerprint& fp) const {
     fp.mix(hp_);
     fp.mix(satiety_);
     fp.mix(armor_);
+
+    // v4 生理状态：一个都不能漏。
+    fp.mix(satietyDrainAccum_);
+    fp.mix(starveDamageCooldown_);
+    fp.mix(eatCooldown_);
+    fp.mix(restHealAccum_);
+    fp.mix(weakened_ ? 1 : 0);
 
     fp.mix(moveCooldown_);
     fp.mix(committedTicks_);

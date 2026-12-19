@@ -1,9 +1,11 @@
 // ============================================================================
-// contract.h —— 层与层之间的契约（v3）
+// contract.h —— 层与层之间的契约（v4 Stage 1）
 // ----------------------------------------------------------------------------
 // 王国层 ──KingdomDemand{木/肉/铁压力}──▶ 群体层 ──GroupOrder{任务,权重,契合度}──▶ 个体层
 //   ▲                                                                              │
-//   └──────────────── ActionResult{交货类型/数量 + 事件标记} ◀────────────────────┘
+//   └──── ActionResult{交货/吃生肉请求 + 事件标记} ◀────────────────────────────────┘
+//   ▲                                                                              │
+//   └──── ResidentStatusReport{饱食/血量/虚弱} ◀── 仅在据点内上报（双向禁止心灵感应）───┘
 //
 // 两条原则不变：只读快照进、申报值出来；非法状态不可表示。
 // ============================================================================
@@ -51,6 +53,18 @@ constexpr int kResidentStateCount = 4;
 
 const char* residentStateName(ResidentState state);
 
+// ---------------------------------------------------------------------------
+// 三·二 正交生理状态（v4）：与 ResidentState 四态正交。
+//   Healthy  ：satiety_ > 0
+//   Weakened ：satiety_ == 0 的虚弱扣血态（不可工作；野外只能原地待命）
+// ---------------------------------------------------------------------------
+enum class ResidentCondition {
+    Healthy,
+    Weakened,
+};
+
+const char* residentConditionName(ResidentCondition condition);
+
 // ===========================================================================
 // 四、群体层 -> 个体层
 // ===========================================================================
@@ -86,6 +100,25 @@ struct ActionResult {
     bool preyKilled = false;  // 本 tick 击杀一只动物（全部产肉已记入背负）
     bool oreMined = false;    // 本 tick 挖出一趟铁矿（产量已记入背负）
     bool oreDepleted = false; // 本 tick 的挖掘使该矿脉格储量归零并变为 Floor
+
+    // ---- v4 生理契约 ----
+    bool requestEatMeat = false;  // 本 tick 在据点内请求消费 1 块肉；内核 ⑥ 权威扣 game.meat
+    bool enteredWeakened = false; // 本 tick 刚进入虚弱（satiety 首次跌到 0）
+    bool tookStarveDamage = false;// 本 tick 虚弱扣血确实扣掉了 hp（到 minHpFloor 后不再置真）
+};
+
+// ===========================================================================
+// 六、个体层 -> 王国层（上行）：仅在据点内上报的生理状态快照（v4）
+// ---------------------------------------------------------------------------
+// 王国只认这份“居民回到据点亲口报上来”的副本；野外状态绝不上报，
+// 所以王国不会心灵感应野外个体的饱食度，反之野外个体也沿用旧令、不接最新命令。
+struct ResidentStatusReport {
+    std::uint64_t residentId = 0;
+    int satiety = 0;
+    int maxSatiety = 0;
+    int hp = 0;
+    int maxHp = 0;
+    bool weakened = false;
 };
 
 }  // namespace tk

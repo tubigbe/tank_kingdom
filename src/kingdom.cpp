@@ -1,5 +1,5 @@
 // ============================================================================
-// kingdom.cpp —— 三类资源目标/缺口比例压力与 10x10 据点状态（v3）
+// kingdom.cpp —— 三类资源目标/缺口比例压力、10x10 据点与 v4 自主饥饿肉压
 // ============================================================================
 #include "kingdom.h"
 
@@ -26,6 +26,9 @@ std::size_t Kingdom::slotOf(CarryResource resource) {
 
 void Kingdom::reset(const Vec2& baseCenter, const KingdomConfig& cfg) {
     demand_ = KingdomDemand{};
+    lastReports_.clear();
+    manualMeatPressure_ = 0;
+    hungerMeatPressure_ = 0;
     plans_[0] = TargetPlan{0, clampedBatch(cfg.woodBatchSize)};
     plans_[1] = TargetPlan{0, clampedBatch(cfg.meatBatchSize)};
     plans_[2] = TargetPlan{0, clampedBatch(cfg.ironBatchSize)};
@@ -70,10 +73,69 @@ void Kingdom::recalcPressure(CarryResource resource, int currentStock,
     const int pressure = static_cast<int>(std::clamp<long long>(pct, 0, pressureMax));
     switch (resource) {
         case CarryResource::Wood: demand_.woodPressure = pressure; break;
-        case CarryResource::Meat: demand_.meatPressure = pressure; break;
+        case CarryResource::Meat:
+            // v4：这里算的是手动一路；最终肉压 = 手动 + 饥饿，直接叠加后夹到上限。
+            manualMeatPressure_ = pressure;
+            demand_.meatPressure = static_cast<int>(std::clamp<long long>(
+                static_cast<long long>(manualMeatPressure_) + hungerMeatPressure_, 0, pressureMax));
+            break;
         case CarryResource::Iron: demand_.ironPressure = pressure; break;
         case CarryResource::None: break;
     }
+}
+
+void Kingdom::receiveReport(const ResidentStatusReport& report) {
+    lastReports_[report.residentId] = report;  // 同一居民只保留最后一次据点内上报
+}
+
+void Kingdom::refreshMeatPressure(int currentMeat, const KingdomConfig& kcfg,
+                                  const ResidentConfig& rcfg) {
+    refreshBatchSizes(kcfg);
+
+    const long long restore = std::max(1, rcfg.meatSatietyRestore);
+    long long hungerMeatNeed = 0;  // 王国估算：让所有上报饥饿的居民补到目标线所需生肉块数
+    bool anyWeakened = false;
+    for (const auto& entry : lastReports_) {
+        const ResidentStatusReport& report = entry.second;
+        if (report.satiety <= kcfg.hungerReportThreshold) {
+            const long long gap = std::max(1, kcfg.hungerTargetSatiety - report.satiety);
+            hungerMeatNeed += (gap + restore - 1) / restore;  // 向上取整：少一口都不算补够
+        }
+        anyWeakened = anyWeakened || report.weakened;
+    }
+
+    const long long autoMeatDeficit = std::max(0LL, hungerMeatNeed - std::max(0, currentMeat));
+    const int batch = std::max(1, plans_[slotOf(CarryResource::Meat)].batchSize);
+    const int pressureMax = std::max(0, kcfg.pressureMax);
+    const long long pct = autoMeatDeficit * 100LL / batch;
+    hungerMeatPressure_ = static_cast<int>(std::clamp<long long>(pct, 0, pressureMax));
+    // 王国知道有人已经虚弱且在据点内上报过，同时一块肉都没有：直接拉满急救。
+    if (anyWeakened && currentMeat <= 0) hungerMeatPressure_ = pressureMax;
+
+    // 重算手动一路肉压，再与上面的自治饥饿肉压直接相加。
+    recalcPressure(CarryResource::Meat, currentMeat, kcfg);
+}
+
+int Kingdom::reportedHungryCount(const KingdomConfig& kcfg) const {
+    int count = 0;
+    for (const auto& entry : lastReports_) {
+        if (entry.second.satiety <= kcfg.hungerReportThreshold) ++count;
+    }
+    return count;
+}
+
+int Kingdom::reportedWeakenedCount() const {
+    int count = 0;
+    for (const auto& entry : lastReports_) {
+        if (entry.second.weakened) ++count;
+    }
+    return count;
+}
+
+const ResidentStatusReport* Kingdom::lastReportOf(std::uint64_t residentId) const {
+    const auto it = lastReports_.find(residentId);
+    if (it == lastReports_.end()) return nullptr;
+    return &it->second;
 }
 
 void Kingdom::requestWoodBatch(int currentWood, const KingdomConfig& cfg) {
@@ -112,6 +174,9 @@ void Kingdom::stopAll(int currentWood, int currentMeat, int currentIron,
     plans_[0].target = std::max(0, currentWood);
     plans_[1].target = std::max(0, currentMeat);
     plans_[2].target = std::max(0, currentIron);
+    // v4：停的只是“手动催单”。手动肉压清零后，仍按真实据点上报的饥饿肉压重算叠加值；
+    // lastReports_ 与 hungerMeatPressure_ 绝不被 stopAll 抹掉。
+    manualMeatPressure_ = 0;
     recalcPressure(CarryResource::Wood, currentWood, cfg);
     recalcPressure(CarryResource::Meat, currentMeat, cfg);
     recalcPressure(CarryResource::Iron, currentIron, cfg);
@@ -133,6 +198,20 @@ void Kingdom::mixInto(Fingerprint& fp) const {
     fp.mix(demand_.woodPressure);
     fp.mix(demand_.meatPressure);
     fp.mix(demand_.ironPressure);
+
+    // v4：两路肉压与每一条上行上报的每个字段都进指纹（std::map 按 residentId 升序，确定性）。
+    fp.mix(manualMeatPressure_);
+    fp.mix(hungerMeatPressure_);
+    fp.mix(static_cast<std::uint64_t>(lastReports_.size()));
+    for (const auto& entry : lastReports_) {
+        const ResidentStatusReport& report = entry.second;
+        fp.mix(report.residentId);
+        fp.mix(report.satiety);
+        fp.mix(report.maxSatiety);
+        fp.mix(report.hp);
+        fp.mix(report.maxHp);
+        fp.mix(report.weakened ? 1 : 0);
+    }
 }
 
 }  // namespace tk

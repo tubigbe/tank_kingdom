@@ -1,5 +1,5 @@
 // ============================================================================
-// resident.h —— 个体层：王国实体（伐木工/猎人/矿工）四状态骨架（v3）
+// resident.h —— 个体层：王国实体（伐木工/猎人/矿工）四状态骨架（v4 Stage 1）
 // ----------------------------------------------------------------------------
 // decide() ③④ 只读世界：据点内同步本职业最新命令 -> 打分选状态 -> 独占认领目标；
 // execute() ⑤ 执行：走 / 砍 / 攻击 / 采矿 / 回据点交货。
@@ -15,6 +15,15 @@
 // 【禁止心灵感应】heldOrder_ 只在 base.contains(position_) 时同步对应职业命令。
 // 【权威账本】砍/猎/挖只增加 carryingAmount_；ActionResult 只在踏入据点交货时
 // 携带 deliveredType/Amount。
+//
+// 【v4 生理（Stage 1，α=0 β=1 隔离闭环）】
+//   * 饱食度消耗：仅据点内 Idle 每 tick 累加 satietyDrainIdle(1)，其余状态/位置一律
+//     satietyDrainWork(3)；累计满 satietyCostPerPoint(15) 扣 1 点 satiety_。
+//   * 饿到 0 进虚弱（weakened_）：停止累计；每 starveDamageIntervalTicks 扣血到
+//     minHpFloor(1)，绝不饿死/删实体；虚弱时 Work 不可行，野外 Return 也不可行。
+//   * 据点内 Idle/Rest 且 satiety<=eatTriggerSatiety 时只在 ActionResult 申报
+//     requestEatMeat；内核 ⑥ 扣了库存肉才回调 applyMeal（+meatSatietyRestore, 清虚弱）。
+//   * 以上全部新成员（含预留的 restHealAccum_）都折进 mixInto()。
 // ============================================================================
 #pragma once
 
@@ -116,6 +125,24 @@ public:
     int satiety() const { return satiety_; }
     int armor() const { return armor_; }
 
+    // ---- v4 生理只读查询 ----
+    bool weakened() const { return weakened_; }
+    ResidentCondition condition() const {
+        return weakened_ ? ResidentCondition::Weakened : ResidentCondition::Healthy;
+    }
+    int satietyDrainAccum() const { return satietyDrainAccum_; }
+    int starveDamageCooldown() const { return starveDamageCooldown_; }
+    int eatCooldown() const { return eatCooldown_; }
+    int restHealAccum() const { return restHealAccum_; }
+
+    // ⑥ 权威审批：内核已成功扣 1 块 game.meat 后才调用。
+    // 恢复 satiety_（封顶 maxSatiety）；一旦 >0 立即解除虚弱并清饥饿扣血冷却；
+    // 无论是否解除虚弱都置吃生肉冷却。
+    void applyMeal(const ResidentConfig& rcfg);
+
+    // 上行快照：仅在据点内由编排层交给 Kingdom::receiveReport。
+    ResidentStatusReport makeStatusReport(const ResidentConfig& rcfg) const;
+
     CarryResource carryingType() const { return carryingType_; }
     int carryingAmount() const { return carryingAmount_; }
     int carryingWood() const { return carryingType_ == CarryResource::Wood ? carryingAmount_ : 0; }
@@ -179,6 +206,11 @@ private:
                            const KingdomBase& base, const std::vector<Vec2>& occupied);
     ActionResult actRest();
 
+    // ⑤ 开头（冷却递减之后）的生理结算：累计消耗 / 扣饱食度 / 进虚弱 / 饥饿扣血。
+    // 若在 Work 中首次进入虚弱，立即释放认领、清目标并退出到 Idle。
+    void settlePhysiology(const ResidentConfig& rcfg, const KingdomBase& base,
+                          TargetClaimTable& claims, ActionResult& result);
+
     void deliverAtBase(ActionResult& result);
     void releaseClaim(TargetClaimTable& claims);
 
@@ -210,6 +242,13 @@ private:
     int satiety_ = 100;
     int armor_ = 0;
 
+    // ---- v4 生理状态（全部进指纹）----
+    int satietyDrainAccum_ = 0;       // 累计消耗点（满 satietyCostPerPoint 扣 1 点饱食度）
+    int starveDamageCooldown_ = 0;    // 虚弱扣血倒计时（10 -> ... -> 0 扣血并重装）
+    int eatCooldown_ = 0;             // 吃生肉冷却（applyMeal 置 4，每 tick execute 开头递减）
+    int restHealAccum_ = 0;           // 预留给 Stage 2 Rest 回血的累计器（Stage 1 恒 0）
+    bool weakened_ = false;           // 等价于 satiety_ == 0
+
     int moveCooldown_ = 0;
     int committedTicks_ = 0;
     bool stateWasChosen_ = false;
@@ -234,6 +273,10 @@ private:
     std::uint64_t decisionCount_ = 0;
     std::vector<Candidate> lastCandidates_;
     std::optional<DecisionRecord> lastDecision_;
+
+    // tools/verify.cpp 的“全字段指纹扰动”探针：仅在测试里直接扰动私有成员，
+    // 证明每个新状态位都真的进入 mixInto()；生产代码绝不使用。
+    friend struct ResidentFingerprintProbe;
 };
 
 }  // namespace tk

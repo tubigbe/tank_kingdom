@@ -1,5 +1,5 @@
 // ============================================================================
-// renderer.cpp —— 方案 1A：左侧严格全图 + 右侧三层观测面板（纯只读）
+// renderer.cpp —— 方案 1A：左侧严格全图 + 右侧三层观测面板（纯只读，v4 Stage 1）
 // ============================================================================
 #include "renderer.h"
 
@@ -218,7 +218,8 @@ void appendCell(FrameBuilder& fb, const RenderState& state, const Vec2& p) {
         for (std::size_t i = 0; i < state.residentCount; ++i) {
             const Resident& r = state.residents[i];
             if (r.position() == p) {
-                fb.color(residentStateColor(r.state()));
+                // v4：虚弱（satiety==0）居民在地图上统一用亮红警示，仍保留当前状态字形。
+                fb.color(r.weakened() ? Color::BrightRed : residentStateColor(r.state()));
                 fb.putCell(*residentStateGlyph(r.state()));
                 return;
             }
@@ -424,8 +425,12 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
         const int ip = state.demand != nullptr ? state.demand->ironPressure : 0;
         addLine(lines, "木材: 压力 " + toText(wp) + " | 缺口 " + toText(state.woodDeficit) + "/" +
                            toText(state.woodBatchSize), Color::BrightYellow);
-        addLine(lines, "肉类: 压力 " + toText(mp) + " | 缺口 " + toText(state.meatDeficit) + "/" +
-                           toText(state.meatBatchSize), Color::BrightYellow);
+        // v4 第 21 行：肉压 = 手动一路 + 自主饥饿一路，直接叠加；这里拆开给观测台看。
+        // 纯 ASCII 括号/加号，全部是窄字符；整行 <=54 列由 verify 断言守住。
+        addLine(lines, "肉类: 压力 " + toText(mp) + " (手" + toText(state.manualMeatPressure) +
+                           "+饿" + toText(state.hungerMeatPressure) + ") | 缺口 " +
+                           toText(state.meatDeficit) + "/" + toText(state.meatBatchSize),
+                Color::BrightYellow);
         addLine(lines, "铁矿: 压力 " + toText(ip) + " | 缺口 " + toText(state.ironDeficit) + "/" +
                            toText(state.ironBatchSize), Color::BrightYellow);
         addLine(lines, "压力=clamp(缺口*100/批次,0,100) | 交货才降压", Color::BrightBlack);
@@ -460,10 +465,15 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
                                  carryLabel(shownType) + toText(r.carryingAmount()) + "/" +
                                  toText(r.carryCapacity()) + " ";
             status += inside ? "[据点内-已同步]" : "[野外-沿用旧令]";
-            addLine(lines, status, residentStateColor(r.state()));
+            addLine(lines, status, r.weakened() ? Color::BrightRed : residentStateColor(r.state()));
             const GroupOrder& held = r.heldOrder();
-            addLine(lines, "    手持 " + std::string(groupTaskName(held.task)) +
-                               " beta=" + formatScore(held.weight), Color::BrightWhite);
+            // v4：第二行在 手持...beta=... 之后追加 饱<sat> 血<hp>，虚弱时再附 [虚弱]。
+            // 最长任务名 Standby [待命]/Harvest [伐木] 下整行恰好 54 列（verify 断言 <=54）。
+            std::string heldLine = "    手持 " + std::string(groupTaskName(held.task)) +
+                                   " beta=" + formatScore(held.weight) + " 饱" +
+                                   toText(r.satiety()) + " 血" + toText(r.hp());
+            if (r.weakened()) heldLine += " [虚弱]";
+            addLine(lines, heldLine, Color::BrightWhite);
         } else {
             addLine(lines, "#" + toText(static_cast<int>(i + 1)) + " [空槽]", Color::BrightBlack);
             addLine(lines, "    手持 -", Color::BrightBlack);
