@@ -289,6 +289,34 @@ std::string separatorText() { return repeat('-', kRightInner); }
 
 std::string residentStateKey(ResidentState state) { return std::string(residentStateName(state)); }
 
+std::string formatSpeed(double multiplier) {
+    if (multiplier >= 1.0 && multiplier == static_cast<double>(static_cast<long long>(multiplier))) {
+        return std::to_string(static_cast<long long>(multiplier));
+    }
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%g", multiplier);
+    return std::string(buffer);
+}
+
+const char* roleLabel(ResidentRole role) {
+    switch (role) {
+        case ResidentRole::Woodcutter: return "伐木工";
+        case ResidentRole::Hunter: return "猎人";
+        case ResidentRole::Miner: return "矿工";
+    }
+    return "?";
+}
+
+const char* carryLabel(CarryResource resource) {
+    switch (resource) {
+        case CarryResource::None: return "-";
+        case CarryResource::Wood: return "木";
+        case CarryResource::Meat: return "肉";
+        case CarryResource::Iron: return "铁";
+    }
+    return "?";
+}
+
 std::string speciesCell(const RenderState& state, int index) {
     const ResourceType type = static_cast<ResourceType>(index);
     const ResourceInfo& info = resourceInfo(type);
@@ -298,19 +326,39 @@ std::string speciesCell(const RenderState& state, int index) {
            toText(cap);
 }
 
+Color pressureColor(int pressure) {
+    const int idx = pressureColorIndex(pressure);
+    if (idx == 0) return Color::BrightRed;
+    if (idx == 1) return Color::BrightYellow;
+    return Color::BrightGreen;
+}
+
+std::string orderLine(const char* label, const GroupOrder* order) {
+    if (order == nullptr) return std::string(label) + ": - | beta = -";
+    const char* hint = "";
+    switch (order->task) {
+        case GroupTask::Standby: hint = "无缺口待命归巢"; break;
+        case GroupTask::Harvest: hint = "有缺口派伐木"; break;
+        case GroupTask::Hunt: hint = "有缺口派狩猎"; break;
+        case GroupTask::Mine: hint = "有缺口派采矿"; break;
+    }
+    return std::string(label) + ": " + groupTaskName(order->task) + " beta=" +
+           formatScore(order->weight) + " | " + hint;
+}
+
 std::vector<PanelLine> buildRightContent(const RenderState& state) {
     std::vector<PanelLine> lines;
-    lines.reserve(48);
+    lines.reserve(50);
 
     const Color header = Color::BrightCyan;
     const Color section = Color::BrightBlue;
     const Color sepColor = Color::BrightBlack;
 
-    // ---- 标题 / Tick / 倍速 / 暂停 / 种子 / 指纹 ----
+    // 1-3 标题 / Tick / 倍速 / 暂停 / 种子 / 指纹
     addLine(lines, "TANK KINGDOM | 王国观测台", header);
     {
         std::string line = "Tick " + std::to_string(static_cast<unsigned long long>(state.tick));
-        line += " | 倍速 " + toText(state.speedMultiplier) + "x";
+        line += " | 倍速 " + formatSpeed(state.speedMultiplier) + "x";
         line += state.paused ? " | 已暂停" : " | 运行中";
         if (state.gameOver) line += " | 已结束";
         addLine(lines, line, state.paused ? Color::BrightMagenta : Color::BrightGreen);
@@ -320,91 +368,110 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
             Color::BrightWhite);
     addLine(lines, separatorText(), sepColor);
 
-    // ---- 王国库存 / 压力 / 据点 ----
-    addLine(lines, "[王国库存与据点]", section);
-    addLine(lines, "木材 " + toText(state.wood) + " | 目标 " + toText(state.targetWood) + " | 缺口 " +
-                       toText(state.woodDeficit),
-            Color::BrightWhite);
+    // 5-12 三资源库存/目标/缺口/压力条 + 10x10 据点
+    addLine(lines, "[王国库存] 木/肉/铁", section);
+    addLine(lines, "木材 库存 " + toText(state.wood) + " | 目标 " + toText(state.targetWood) +
+                       " | 缺口 " + toText(state.woodDeficit), Color::BrightWhite);
     {
-        const int pressure = state.demand != nullptr ? std::clamp(state.demand->woodPressure, 0, 100) : 0;
-        const Color barColor = pressureColorIndex(pressure) == 0   ? Color::BrightRed
-                               : pressureColorIndex(pressure) == 1 ? Color::BrightYellow
-                                                                   : Color::BrightGreen;
-        addLine(lines, "木头压力 [" + formatBar(pressure, 100, 10, '#', '-') + "] " + toText(pressure),
-                barColor);
+        const int p = state.demand != nullptr ? std::clamp(state.demand->woodPressure, 0, 100) : 0;
+        addLine(lines, "木压力 [" + formatBar(p, 100, 10, '#', '-') + "] " + toText(p),
+                pressureColor(p));
+    }
+    addLine(lines, "肉类 库存 " + toText(state.meat) + " | 目标 " + toText(state.targetMeat) +
+                       " | 缺口 " + toText(state.meatDeficit), Color::BrightWhite);
+    {
+        const int p = state.demand != nullptr ? std::clamp(state.demand->meatPressure, 0, 100) : 0;
+        addLine(lines, "肉压力 [" + formatBar(p, 100, 10, '#', '-') + "] " + toText(p),
+                pressureColor(p));
+    }
+    addLine(lines, "铁矿 库存 " + toText(state.iron) + " | 目标 " + toText(state.targetIron) +
+                       " | 缺口 " + toText(state.ironDeficit), Color::BrightWhite);
+    {
+        const int p = state.demand != nullptr ? std::clamp(state.demand->ironPressure, 0, 100) : 0;
+        addLine(lines, "铁压力 [" + formatBar(p, 100, 10, '#', '-') + "] " + toText(p),
+                pressureColor(p));
     }
     if (state.base != nullptr) {
-        const int side = state.base->sideLength();
-        addLine(lines, "据点 (" + toText(state.base->center.x) + "," + toText(state.base->center.y) +
-                           ") | 范围 " + toText(side) + "x" + toText(side) + " | 半径 " +
-                           toText(state.base->radius) + " | 等级 " + toText(state.base->level),
+        addLine(lines, "据点 中心(" + toText(state.base->center.x) + "," +
+                           toText(state.base->center.y) + ") | 范围 " + toText(state.base->width) +
+                           "x" + toText(state.base->height) + " | 等级 " +
+                           toText(state.base->level),
                 Color::BrightWhite);
     } else {
         addLine(lines, "据点 - | 范围 - | 等级 -", Color::BrightBlack);
     }
     addLine(lines, separatorText(), sepColor);
 
-    // ---- 世界生态：当前自然数 / 自然上限 ----
-    addLine(lines, "[世界生态] 自然数/自然上限", Color::BrightGreen);
+    // 14-17 世界生态 + 铁矿脉储量
+    addLine(lines, "[世界生态] 自然数/自然上限 | 铁矿脉", Color::BrightGreen);
     addLine(lines, padRight(speciesCell(state, 0), 25) + " | " + speciesCell(state, 1), Color::Green);
     addLine(lines, padRight(speciesCell(state, 2), 25) + " | " + speciesCell(state, 3), Color::Green);
+    if (state.map != nullptr) {
+        addLine(lines, "铁矿脉 " + toText(state.map->oreTileCount()) + " 格 | 总储量 " +
+                           toText(state.map->totalOreReserve()) + " | 每次 " +
+                           toText(state.map->oreYieldPerMine()) + " 铁矿",
+                Color::BrightMagenta);
+    } else {
+        addLine(lines, "铁矿脉 - 格 | 总储量 -", Color::BrightBlack);
+    }
     addLine(lines, separatorText(), sepColor);
 
-    // ---- 第一层：王国 -> 群体 ----
+    // 19-23 第一层：王国 -> 群体
     addLine(lines, "[第一层 王国 -> 群体]", section);
     {
-        const int pressure = state.demand != nullptr ? state.demand->woodPressure : 0;
-        addLine(lines, "木头压力 = " + toText(pressure) + " | 缺口 " + toText(state.woodDeficit) +
-                           " / 参考缺口 " + toText(state.orderBatchSize),
-                Color::BrightYellow);
-        addLine(lines, "压力 = clamp(缺口 * 100 / 参考缺口, 0, 100)", Color::BrightBlack);
-        addLine(lines, "砍树只记背负; 回据点交货才入库降压", Color::BrightBlack);
-        if (state.kingdomNote != nullptr && state.kingdomNote[0] != '\0') {
-            addLine(lines, std::string("说明: ") + state.kingdomNote, Color::BrightBlack);
-        }
+        const int wp = state.demand != nullptr ? state.demand->woodPressure : 0;
+        const int mp = state.demand != nullptr ? state.demand->meatPressure : 0;
+        const int ip = state.demand != nullptr ? state.demand->ironPressure : 0;
+        addLine(lines, "木材: 压力 " + toText(wp) + " | 缺口 " + toText(state.woodDeficit) + "/" +
+                           toText(state.woodBatchSize), Color::BrightYellow);
+        addLine(lines, "肉类: 压力 " + toText(mp) + " | 缺口 " + toText(state.meatDeficit) + "/" +
+                           toText(state.meatBatchSize), Color::BrightYellow);
+        addLine(lines, "铁矿: 压力 " + toText(ip) + " | 缺口 " + toText(state.ironDeficit) + "/" +
+                           toText(state.ironBatchSize), Color::BrightYellow);
+        addLine(lines, "压力=clamp(缺口*100/批次,0,100) | 交货才降压", Color::BrightBlack);
     }
     addLine(lines, separatorText(), sepColor);
 
-    // ---- 第二层：群体 -> 个体 ----
+    // 25-28 第二层：群体 -> 个体（三职业各自读取自己资源的压力）
     addLine(lines, "[第二层 群体 -> 个体]", section);
-    if (state.order != nullptr) {
-        addLine(lines, "任务 " + std::string(groupTaskName(state.order->task)) + " | beta = " +
-                           formatScore(state.order->weight),
-                Color::BrightCyan);
-    } else {
-        addLine(lines, "任务 - | beta = -", Color::BrightBlack);
-    }
-    if (state.groupNote != nullptr && state.groupNote[0] != '\0') {
-        addLine(lines, std::string("理由: ") + state.groupNote, Color::BrightBlack);
-    }
+    addLine(lines, orderLine("木", state.order), Color::BrightCyan);
+    addLine(lines, orderLine("肉", state.meatOrder), Color::BrightCyan);
+    addLine(lines, orderLine("铁", state.ironOrder), Color::BrightCyan);
     addLine(lines, separatorText(), sepColor);
 
-    // ---- 第三层：个体层（2 名伐木工 + 主观测 #1 的四项分解与 Top3）----
-    addLine(lines, "[第三层 个体层: " + toText(state.residentCount) + " 名伐木工]", section);
-    for (std::size_t i = 0; i < 2; ++i) {
+    // 30-38 第三层：4 名王国实体（每人两行：职业/状态/坐标/背负/同步 + 手持命令）
+    addLine(lines, "[第三层 个体层] " + toText(static_cast<int>(state.residentCount)) +
+                       " 名王国实体", section);
+    for (std::size_t i = 0; i < 4; ++i) {
         if (state.residents != nullptr && i < state.residentCount) {
             const Resident& r = state.residents[i];
-            std::string status = "#" + toText(static_cast<int>(i + 1)) + " " +
-                                 std::string(1, *residentStateGlyph(r.state())) + " " +
-                                 residentStateKey(r.state()) + " (" + toText(r.position().x) + "," +
-                                 toText(r.position().y) + ") 背负 " + toText(r.carryingWood()) + "/" +
-                                 toText(r.carryCapacity()) + " ";
             const bool inside = state.base != nullptr && state.base->contains(r.position());
+            // 空手时也显示该职业对应的背负种类（木/肉/铁 0/上限），便于读面板。
+            CarryResource shownType = r.carryingType();
+            if (shownType == CarryResource::None) {
+                shownType = r.role() == ResidentRole::Woodcutter ? CarryResource::Wood
+                            : r.role() == ResidentRole::Hunter ? CarryResource::Meat
+                                                               : CarryResource::Iron;
+            }
+            std::string status = "#" + toText(static_cast<int>(i + 1)) + " " +
+                                 roleLabel(r.role()) + " " + *residentStateGlyph(r.state()) + " " +
+                                 residentStateKey(r.state()) + " (" + toText(r.position().x) + "," +
+                                 toText(r.position().y) + ") 背负 " +
+                                 carryLabel(shownType) + toText(r.carryingAmount()) + "/" +
+                                 toText(r.carryCapacity()) + " ";
             status += inside ? "[据点内-已同步]" : "[野外-沿用旧令]";
             addLine(lines, status, residentStateColor(r.state()));
-
             const GroupOrder& held = r.heldOrder();
-            addLine(lines, "   手持命令: " + std::string(groupTaskName(held.task)) +
-                               " beta=" + formatScore(held.weight),
-                    Color::BrightWhite);
+            addLine(lines, "    手持 " + std::string(groupTaskName(held.task)) +
+                               " beta=" + formatScore(held.weight), Color::BrightWhite);
         } else {
-            addLine(lines, "#" + toText(static_cast<int>(i + 1)) + " [无该伐木工]", Color::BrightBlack);
-            addLine(lines, "   手持命令: -", Color::BrightBlack);
+            addLine(lines, "#" + toText(static_cast<int>(i + 1)) + " [空槽]", Color::BrightBlack);
+            addLine(lines, "    手持 -", Color::BrightBlack);
         }
     }
     addLine(lines, separatorText(), sepColor);
 
-    // 主观测个体固定为 #1（residents[0]）
+    // 40-46 主观测 #1：四项分解 + Top3
     if (state.residents != nullptr && state.residentCount > 0 &&
         state.residents[0].lastDecision().has_value()) {
         const Resident& observed = state.residents[0];
@@ -450,25 +517,31 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
         addLine(lines, "四项 自身 - | 群体 - | 环境 - | 代价 -", Color::BrightBlack);
         addLine(lines, "Top3 [尚无候选]", Color::BrightBlack);
     }
-    addLine(lines, separatorText(), sepColor);
 
-    // ---- 事件消息区 + 按键提示区 ----
-    addLine(lines, "[事件消息]", header);
+    // 47-50 事件消息（2 行） + 按键提示（2 行）：前缀与正文同一行，严格收在 50 行内。
     {
-        const std::vector<std::string> wrapped =
-            wrapDisplay(state.message.empty() ? std::string_view("...") : std::string_view(state.message),
-                        kRightInner);
-        const int take = std::min<int>(2, static_cast<int>(wrapped.size()));
-        for (int i = 0; i < take; ++i) addLine(lines, wrapped[static_cast<std::size_t>(i)], Color::BrightWhite);
+        std::string message = state.message.empty() ? std::string("...") : state.message;
+        std::replace(message.begin(), message.end(), '\n', ' ');
+        const std::vector<std::string> wrapped = wrapDisplay("[事件消息] " + message, kRightInner);
+        for (int i = 0; i < 2; ++i) {
+            addLine(lines, i < static_cast<int>(wrapped.size())
+                               ? wrapped[static_cast<std::size_t>(i)]
+                               : std::string(),
+                    Color::BrightWhite);
+        }
     }
-    addLine(lines, "[按键提示]", header);
     {
-        const std::string hint = state.hint.empty()
-                                     ? std::string("1 催木材 | 2 停工 | SPACE 暂停; R 重开 | Q 退出")
-                                     : state.hint;
-        const std::vector<std::string> wrapped = wrapDisplay(hint, kRightInner);
-        const int take = std::min<int>(3, static_cast<int>(wrapped.size()));
-        for (int i = 0; i < take; ++i) addLine(lines, wrapped[static_cast<std::size_t>(i)], Color::BrightBlack);
+        std::string hint = state.hint.empty()
+                               ? std::string("1木材 2肉类 3铁矿 | 0/S停工 | [ ] 变速0.5x | SPACE 暂停 | R 重开 | Q 退出")
+                               : state.hint;
+        std::replace(hint.begin(), hint.end(), '\n', ' ');
+        const std::vector<std::string> wrapped = wrapDisplay("[按键提示] " + hint, kRightInner);
+        for (int i = 0; i < 2; ++i) {
+            addLine(lines, i < static_cast<int>(wrapped.size())
+                               ? wrapped[static_cast<std::size_t>(i)]
+                               : std::string(),
+                    Color::BrightBlack);
+        }
     }
     return lines;
 }

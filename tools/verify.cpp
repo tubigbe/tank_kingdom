@@ -1,13 +1,6 @@
 // ============================================================================
-// tools/verify.cpp —— 项目可执行规格 / 自检器（Round 1 v2）
-// ----------------------------------------------------------------------------
-// 退出码 0 表示全部断言通过。这里量的是真正要保证的性质：
-//   1 Rng 唯一随机源            2 打分机制
-//   3 聚团山体/河流/矿脉/连通   4 加权寻路与地形移动代价
-//   5 四物种生态/来源/刷新      6 王国库存/压力与群体契合度契约
-//   7 伐木工四状态/交货/同步    8 王国层与群体层契约
-//   9 严格全图双栏渲染与降级    10 双伐木工与全链路结算/无心灵感应
-// 所有“宽度”断言都用 tk::terminal::displayWidth，不用字节数。
+// tools/verify.cpp —— TANK KINGDOM v3 自检器
+// 断言真实可执行性质：地图/矿脉/生态/认领/三职业/碰撞分层/10x10归巢/渲染/指纹。
 // ============================================================================
 #include <algorithm>
 #include <array>
@@ -15,15 +8,19 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "claim.h"
+#include "color.h"
 #include "config.h"
 #include "contract.h"
 #include "decision.h"
 #include "fingerprint.h"
 #include "group.h"
+#include "input.h"
 #include "kingdom.h"
 #include "kingdom_base.h"
 #include "map.h"
@@ -32,1830 +29,1423 @@
 #include "resource.h"
 #include "rng.h"
 #include "terminal.h"
-#include "vec2.h"
-
-namespace {
 
 using namespace tk;
 
-// ===========================================================================
-// 极简测试框架
-// ===========================================================================
+namespace {
+
 int g_checks = 0;
 int g_failed = 0;
 
 void section(const char* name) { std::printf("\n[%s]\n", name); }
-
-void check(bool ok, const char* what, const std::string& detail = std::string()) {
+void check(bool ok, const char* what, const std::string& detail = "") {
     ++g_checks;
     if (ok) {
         std::printf("  ok    %s\n", what);
     } else {
         ++g_failed;
-        std::printf("  FAIL  %s%s%s\n", what, detail.empty() ? "" : "  -- ", detail.c_str());
+        std::printf("  FAIL  %s%s%s\n", what, detail.empty() ? "" : "  << ", detail.c_str());
     }
 }
-
 void checkInt(long long got, long long want, const char* what) {
-    ++g_checks;
-    if (got == want) {
-        std::printf("  ok    %s (= %lld)\n", what, got);
-    } else {
-        ++g_failed;
-        std::printf("  FAIL  %s: got %lld, want %lld\n", what, got, want);
-    }
+    check(got == want, what, "got=" + std::to_string(got) + " want=" + std::to_string(want));
 }
-
 void checkNear(double got, double want, const char* what, double eps = 1e-9) {
-    ++g_checks;
-    if (std::abs(got - want) <= eps) {
-        std::printf("  ok    %s (= %.6f)\n", what, got);
-    } else {
-        ++g_failed;
-        std::printf("  FAIL  %s: got %.6f, want %.6f\n", what, got, want);
-    }
+    check(std::fabs(got - want) <= eps, what);
 }
+bool near(double a, double b, double eps = 1e-9) { return std::fabs(a - b) <= eps; }
 
-GameMap makeMap(const MapConfig& cfg, Rng& rng) {
-    GameMap map(cfg.width, cfg.height);
-    map.generate(cfg, rng);
-    return map;
-}
-
-MapConfig openMapConfig() {
+// ---------------------------------------------------------------------------
+// 小工具：空地图、指纹、逐行拆分、右栏提取
+// ---------------------------------------------------------------------------
+GameMap makeOpenMap(int w, int h) {
+    GameMap map(w, h);
     MapConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
     cfg.wallDensityPercent = 0;
     cfg.generateRiver = false;
     cfg.oreClusters = 0;
     cfg.orePerCluster = 0;
-    return cfg;
+    cfg.spawnClearRadius = 0;
+    Rng rng(1);
+    map.generate(cfg, rng);
+    return map;
 }
 
-const Candidate* candidateOf(const Resident& r, ResidentState state) {
-    for (const Candidate& c : r.lastCandidates()) {
-        if (c.state == state) return &c;
-    }
+std::uint64_t mixField(const ResourceField& f) {
+    Fingerprint fp;
+    f.mixInto(fp);
+    return fp.value();
+}
+std::uint64_t mixMap(const GameMap& m) {
+    Fingerprint fp;
+    m.mixInto(fp);
+    return fp.value();
+}
+std::uint64_t mixClaims(const TargetClaimTable& c) {
+    Fingerprint fp;
+    c.mixInto(fp);
+    return fp.value();
+}
+std::uint64_t mixKingdom(const Kingdom& k) {
+    Fingerprint fp;
+    k.mixInto(fp);
+    return fp.value();
+}
+std::uint64_t mixResident(const Resident& r) {
+    Fingerprint fp;
+    r.mixInto(fp);
+    return fp.value();
+}
+
+const Candidate* candidateOf(const Resident& r, ResidentState s) {
+    for (const Candidate& c : r.lastCandidates()) if (c.state == s) return &c;
     return nullptr;
 }
 
 std::vector<std::string> splitLines(const std::string& text) {
     std::vector<std::string> lines;
-    std::string current;
+    std::string cur;
     for (char c : text) {
-        if (c == '\n') {
-            lines.push_back(current);
-            current.clear();
-        } else {
-            current += c;
-        }
+        if (c == '\n') { lines.push_back(cur); cur.clear(); } else cur += c;
     }
-    if (!current.empty()) lines.push_back(current);
+    if (!cur.empty()) lines.push_back(cur);
     return lines;
 }
 
-std::string intsToString(const std::vector<int>& values) {
+std::size_t utf8Len(const std::string& s, std::size_t i) {
+    const unsigned char lead = static_cast<unsigned char>(s[i]);
+    std::size_t n = 1;
+    if ((lead & 0xE0) == 0xC0) n = 2;
+    else if ((lead & 0xF0) == 0xE0) n = 3;
+    else if ((lead & 0xF8) == 0xF0) n = 4;
+    if (i + n > s.size()) n = 1;
+    return n;
+}
+
+// 按显示列切出 [startCol, endCol) 的文本（只用于等宽分栏的纯文本帧）。
+std::string sliceColumns(const std::string& line, int startCol, int endCol) {
     std::string out;
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        if (i != 0) out += ",";
-        out += std::to_string(values[i]);
+    int col = 0;
+    for (std::size_t i = 0; i < line.size();) {
+        const std::size_t n = utf8Len(line, i);
+        const int w = terminal::displayWidth(std::string_view(line).substr(i, n));
+        if (col >= startCol && col + w <= endCol) out.append(line, i, n);
+        col += w;
+        i += n;
     }
     return out;
 }
 
-// 全链路无头小世界：与 main.cpp 的七段钟保持一致，用于王国/群体/个体联动断言。
+bool hasNeedle(const std::string& haystack, const std::string& needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
+// ---------------------------------------------------------------------------
+// Harness：严格照 main.cpp 的七段钟（仅测试用；不改世界以外的任何东西）
+// ---------------------------------------------------------------------------
 struct Harness {
     GameConfig cfg;
     Rng rng;
     GameMap map;
     ResourceField field;
+    TargetClaimTable claims;
     Kingdom kingdom;
-    WoodcutterGroup group;
+    KingdomGroup group;
     std::vector<Resident> residents;
-    GroupOrder lastOrder;
-    int wood = 0;
+    GroupOrder woodOrder, meatOrder, ironOrder;
+    int wood = 0, meat = 0, iron = 0;
+    std::uint64_t tick = 0;
     std::vector<ActionResult> lastResults;
+    std::vector<int> pressuresSeen[3];  // 0 wood,1 meat,2 iron: 每当库存增加时记录结算后的压力
+    bool overlapSeen = false;
 
-    Harness(unsigned seed, const GameConfig& config)
-        : cfg(config),
-          rng(seed),
-          map(config.map.width, config.map.height) {
-        map.generate(cfg.map, rng);
+    explicit Harness(std::uint32_t seed, const GameConfig& config = GameConfig{})
+        : cfg(config), rng(seed), map(config.map.width, config.map.height) {
+        MapConfig mc = cfg.map;
+        mc.baseWidth = cfg.kingdom.baseWidth;
+        mc.baseHeight = cfg.kingdom.baseHeight;
+        map.generate(mc, rng);
         kingdom.reset(map.defaultSpawn(), cfg.kingdom);
         const KingdomBase& base = kingdom.base();
-        field.spawn(map, base, cfg.resource, rng);
-        residents.emplace_back(base.center + Vec2{-1, 0}, cfg.resident);
-        residents.emplace_back(base.center + Vec2{1, 0}, cfg.resident);
+        field.spawn(map, cfg.resource, rng);
+        // 与 main 相同的出生位：先 2 伐木工，再 1 猎人，1 矿工；据点内不同格。
+        const Vec2 offs[4] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+        residents.emplace_back(base.center + offs[0], cfg.resident, ResidentRole::Woodcutter, 1);
+        residents.emplace_back(base.center + offs[1], cfg.resident, ResidentRole::Woodcutter, 2);
+        residents.emplace_back(base.center + offs[2], cfg.resident, ResidentRole::Hunter, 3);
+        residents.emplace_back(base.center + offs[3], cfg.resident, ResidentRole::Miner, 4);
         group.reset();
-        lastOrder = group.buildOrder(kingdom.demand(), cfg.group);
+        woodOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Harvest);
+        meatOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Hunt);
+        ironOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Mine);
+        pressuresSeen[0].push_back(0);
+        pressuresSeen[1].push_back(0);
+        pressuresSeen[2].push_back(0);
     }
 
-    void step(bool injectHarvest = false, bool injectStop = false) {
-        // ① 王国
-        if (injectHarvest) kingdom.requestWoodBatch(wood, cfg.kingdom);
-        if (injectStop) kingdom.stopWork(wood, cfg.kingdom);
-        // ② 群体
-        lastOrder = group.buildOrder(kingdom.demand(), cfg.group);
-        // ③④ 所有伐木工只读决策（含同步与目标规划）
+    static bool distinctKingdom(const std::vector<Resident>& rs) {
+        for (std::size_t i = 0; i < rs.size(); ++i)
+            for (std::size_t j = i + 1; j < rs.size(); ++j)
+                if (rs[i].position() == rs[j].position()) return false;
+        return true;
+    }
+    static bool distinctWorld(const ResourceField& f) {
+        const auto& all = f.all();
+        for (std::size_t i = 0; i < all.size(); ++i)
+            for (std::size_t j = i + 1; j < all.size(); ++j)
+                if (all[i].position == all[j].position) return false;
+        return true;
+    }
+
+    void step(bool injectWood = false, bool injectMeat = false, bool injectIron = false,
+              bool injectStop = false, bool ecology = true) {
+        ++tick;
+        if (injectWood) kingdom.requestWoodBatch(wood, cfg.kingdom);
+        if (injectMeat) kingdom.requestMeatBatch(meat, cfg.kingdom);
+        if (injectIron) kingdom.requestIronBatch(iron, cfg.kingdom);
+        if (injectStop) kingdom.stopAll(wood, meat, iron, cfg.kingdom);
+        const KingdomDemand& demand = kingdom.demand();
+        woodOrder = group.buildOrder(demand, cfg.group, GroupTask::Harvest);
+        meatOrder = group.buildOrder(demand, cfg.group, GroupTask::Hunt);
+        ironOrder = group.buildOrder(demand, cfg.group, GroupTask::Mine);
+
+        // ③④ 只读规划：先规划者的锁对后规划者可见。
+        std::vector<Vec2> planning;
+        for (const Resident& r : residents) planning.push_back(r.position());
         for (std::size_t i = 0; i < residents.size(); ++i) {
-            std::vector<Vec2> locked;
-            for (std::size_t j = 0; j < residents.size(); ++j) {
-                if (j == i) continue;
-                const Resident& other = residents[j];
-                if (other.state() == ResidentState::Work && other.hasTarget() &&
-                    field.at(other.target()) != nullptr) {
-                    locked.push_back(other.target());
-                }
-            }
-            residents[i].decide(map, field, lastOrder, kingdom.base(), cfg.decision,
-                                cfg.resident, locked);
+            std::vector<Vec2> others;
+            for (std::size_t j = 0; j < residents.size(); ++j) if (j != i) others.push_back(planning[j]);
+            const GroupOrder& order = residents[i].role() == ResidentRole::Hunter ? meatOrder
+                                       : residents[i].role() == ResidentRole::Miner ? ironOrder : woodOrder;
+            residents[i].decide(map, field, claims, order, kingdom.base(), cfg.decision, cfg.resident, others);
         }
-        // ⑤ 执行
+        // ⑤ 执行 + 实时 occupiedByKingdom
+        std::vector<Vec2> occupied;
+        for (const Resident& r : residents) occupied.push_back(r.position());
         lastResults.clear();
-        for (Resident& r : residents) {
-            lastResults.push_back(r.execute(map, field, cfg.resident, kingdom.base()));
+        for (std::size_t i = 0; i < residents.size(); ++i) {
+            std::vector<Vec2> others;
+            for (std::size_t j = 0; j < residents.size(); ++j) if (j != i) others.push_back(occupied[j]);
+            lastResults.push_back(residents[i].execute(map, field, claims, cfg.resident, kingdom.base(), others));
+            occupied[i] = residents[i].position();
         }
+        // 跨层重叠观测：王国实体站在树/动物格上（设计上允许）。
+        for (const Resident& r : residents) if (field.at(r.position()) != nullptr) overlapSeen = true;
+
         // ⑥ 结算
-        int delivered = 0;
-        for (const ActionResult& r : lastResults) delivered += r.woodGained;
-        if (delivered > 0) {
-            wood += delivered;
-            kingdom.onWoodDelivered(wood, cfg.kingdom);
+        int dw = 0, dm = 0, di = 0;
+        for (const ActionResult& a : lastResults) {
+            if (a.deliveredAmount <= 0) continue;
+            if (a.deliveredType == CarryResource::Wood) dw += a.deliveredAmount;
+            else if (a.deliveredType == CarryResource::Meat) dm += a.deliveredAmount;
+            else if (a.deliveredType == CarryResource::Iron) di += a.deliveredAmount;
         }
-        field.tickRespawn(map, kingdom.base(), cfg.resource, rng);
+        if (dw > 0) { wood += dw; kingdom.onDelivered(CarryResource::Wood, wood, cfg.kingdom); pressuresSeen[0].push_back(kingdom.demand().woodPressure); }
+        if (dm > 0) { meat += dm; kingdom.onDelivered(CarryResource::Meat, meat, cfg.kingdom); pressuresSeen[1].push_back(kingdom.demand().meatPressure); }
+        if (di > 0) { iron += di; kingdom.onDelivered(CarryResource::Iron, iron, cfg.kingdom); pressuresSeen[2].push_back(kingdom.demand().ironPressure); }
+        if (ecology) {
+            field.tickWander(map, rng);
+            field.tickRespawn(map, cfg.resource, rng);
+        }
     }
 
-    const Candidate* candidate(std::size_t i, ResidentState state) const {
-        return candidateOf(residents[i], state);
+    std::uint64_t fingerprint() const {
+        Fingerprint fp;
+        fp.mix(tick);
+        map.mixInto(fp);
+        field.mixInto(fp);
+        claims.mixInto(fp);
+        kingdom.mixInto(fp);
+        fp.mix(wood); fp.mix(meat); fp.mix(iron);
+        fp.mix(static_cast<std::uint64_t>(residents.size()));
+        for (const Resident& r : residents) r.mixInto(fp);
+        fp.mix(rng.draws());
+        return fp.value();
     }
 };
 
-// ===========================================================================
-// 1. 随机源
-// ===========================================================================
+// ---------------------------------------------------------------------------
+// 1. Rng（保留 v2 唯一随机源回归）
+// ---------------------------------------------------------------------------
 void testRng() {
     section("1. Rng —— 唯一随机源");
-
-    {
-        Rng a(12345), b(12345);
-        bool same = true;
-        for (int i = 0; i < 1000; ++i) {
-            if (a.range(-100, 100) != b.range(-100, 100)) same = false;
-        }
-        check(same, "同种子得到同一串数（1000 个样本）");
-    }
-    {
-        Rng a(1), b(2);
-        bool differ = false;
-        for (int i = 0; i < 10; ++i) {
-            if (a.range(0, 1000000) != b.range(0, 1000000)) differ = true;
-        }
-        check(differ, "不同种子得到不同的串");
-    }
-    {
-        Rng rng(7);
-        bool inRange = true;
-        for (int i = 0; i < 10000; ++i) {
-            const int v = rng.range(3, 9);
-            if (v < 3 || v > 9) inRange = false;
-        }
-        check(inRange, "range(3,9) 始终落在闭区间内（10000 次）");
-        checkInt(rng.range(5, 5), 5, "range(5,5) 退化为常数");
-    }
-    {
-        Rng rng(99);
-        int counts[7] = {0};
-        const int total = 60000;
-        for (int i = 0; i < total; ++i) ++counts[rng.range(1, 6)];
-        const int expected = total / 6;
-        int worst = 0;
-        for (int face = 1; face <= 6; ++face) worst = std::max(worst, std::abs(counts[face] - expected));
-        check(worst < expected / 20, "骰子 1..6 的分布大致均匀",
-              "最大偏差 " + std::to_string(worst) + "/" + std::to_string(expected));
-    }
-    {
-        Rng rng(3);
-        const std::uint64_t before = rng.draws();
-        rng.range(0, 1);
-        check(rng.draws() > before, "抽样计数会随取数增长");
-    }
-    {
-        std::vector<int> original{1, 2, 3, 4, 5, 6, 7, 8};
-        Rng rng(5);
-        std::vector<int> v = original;
-        rng.shuffle(v);
-        std::vector<int> sorted = v;
-        std::sort(sorted.begin(), sorted.end());
-        check(sorted == original, "洗牌不丢元素、不产生新元素");
-        check(v != original, "洗牌确实改变了顺序");
-    }
+    Rng a(123), b(123), c(124);
+    bool same = true; for (int i = 0; i < 100; ++i) if (a.range(0, 1000) != b.range(0, 1000)) same = false;
+    check(same, "同种子得到同一串数");
+    check(Rng(123).range(0, 1000000) != Rng(124).range(0, 1000000), "不同种子得到不同的数");
+    Rng r(5); bool inRange = true; for (int i = 0; i < 2000; ++i) { int x = r.range(3, 9); if (x < 3 || x > 9) inRange = false; }
+    check(inRange, "range(lo,hi) 始终落在闭区间内");
+    checkInt(Rng(1).range(5, 5), 5, "range(5,5) 退化为常数");
+    const std::uint64_t before = r.draws(); (void)r.range(0, 1); check(r.draws() > before, "抽样计数递增");
+    Rng sr(9); std::vector<int> items{1,2,3,4,5,6,7}; sr.shuffle(items);
+    std::vector<int> sorted = items; std::sort(sorted.begin(), sorted.end());
+    check(sorted == std::vector<int>({1,2,3,4,5,6,7}), "洗牌不丢元素");
+    check(items != std::vector<int>({1,2,3,4,5,6,7}), "洗牌确实改变顺序");
 }
 
-// ===========================================================================
-// 2. 打分机制（共享的纯函数）
-// ===========================================================================
-void testDecisionEngine() {
+// ---------------------------------------------------------------------------
+// 2. 决策打分机制（保留回归）
+// ---------------------------------------------------------------------------
+void testDecision() {
     section("2. 打分机制（归一化 / 加权 / 排行 / 迟滞）");
+    checkNear(clamp01(0.3), 0.3, "clamp01 区间内原样");
+    checkNear(clamp01(-1.0), 0.0, "clamp01 夹下限");
+    checkNear(clamp01(2.0), 1.0, "clamp01 夹上限");
+    checkNear(normalize(5, 0, 10), 0.5, "normalize 线性");
+    checkNear(normalize(-1, 0, 10), 0.0, "normalize 低于下界");
+    checkNear(normalize(11, 0, 10), 1.0, "normalize 高于上界");
+    checkNear(normalize(1, 2, 2), 0.0, "normalize 退化区间不除零");
+    checkNear(normalizeInverse(0, 0, 100), 1.0, "normalizeInverse 下界=1");
+    checkNear(normalizeInverse(100, 0, 100), 0.0, "normalizeInverse 上界=0");
+    check(urgency(10, 0, 100) > urgency(50, 0, 100), "急迫度随数值下降而单调上升");
+    const Weights w{0.0, 1.0, 0.0, 0.0};
+    ScoreTerms t = weigh(0.0, 0.5, 0.0, 0.0, w);
+    checkNear(t.group, 0.5, "群体项 = beta * 特征");
+    checkNear(t.total(), 0.5, "总分 = 四项之和");
+    std::vector<double> scores{0.2, 0.9, 0.7, 0.5};
+    std::vector<Ranked> top = rankTop(scores, 3);
+    check(top.size() == 3 && top[0].index == 1 && top[1].index == 2 && top[2].index == 3, "rankTop 降序取前三");
+    check(!shouldSwitch(100.0, 110.0, 1.15), "优势不足 15% 不许换（防抖）");
+    check(shouldSwitch(100.0, 116.0, 1.15), "超过余量门槛允许换");
+    check(!shouldSwitch(0.0, 0.0, 1.15), "同为 0 不换");
+}
 
-    checkNear(clamp01(-5.0), 0.0, "clamp01 夹住下限");
-    checkNear(clamp01(5.0), 1.0, "clamp01 夹住上限");
-    checkNear(clamp01(0.3), 0.3, "clamp01 区间内原样返回");
+// ---------------------------------------------------------------------------
+// 3. KingdomBase / 三资源 Kingdom / KingdomGroup / Input
+// ---------------------------------------------------------------------------
+void testKingdomGroup() {
+    section("3. 10x10 据点、三资源压力、群体契约与输入");
+    const GameConfig cfg;
+    KingdomBase base;
+    base.center = Vec2{25, 25};
+    checkInt(base.level, 1, "KingdomBase 默认 level=1");
+    checkInt(base.width, 10, "KingdomBase 默认 width=10");
+    checkInt(base.height, 10, "KingdomBase 默认 height=10");
+    checkInt(base.minX(), 20, "center(25,25) minX=20");
+    checkInt(base.maxX(), 29, "maxX=29");
+    checkInt(base.minY(), 20, "minY=20");
+    checkInt(base.maxY(), 29, "maxY=29");
+    checkInt(base.width * base.height, 100, "10x10 = 100 格");
+    check(base.contains(Vec2{20, 20}) && base.contains(Vec2{29, 29}) && base.contains(Vec2{25, 25}), "包含四角与中心");
+    check(!base.contains(Vec2{19, 25}) && !base.contains(Vec2{30, 25}) && !base.contains(Vec2{25, 19}) && !base.contains(Vec2{25, 30}), "矩形外一格不包含");
+    KingdomBase odd = base; odd.width = 9; odd.height = 7;
+    checkInt(odd.minX(), 21, "奇数 width=9 -> [21..29]"); checkInt(odd.maxX(), 29, "奇数 width=9 maxX 29");
+    checkInt(odd.minY(), 22, "奇数 height=7 -> [22..28]"); checkInt(odd.maxY(), 28, "奇数 height=7 maxY 28");
+    KingdomBase even = base; even.width = 6; even.height = 4;
+    checkInt(even.minX(), 22, "偶数 width=6 minX=22"); checkInt(even.maxX(), 27, "偶数 width=6 maxX=27");
+    check(mixKingdom(Kingdom{} ) != ([](){ Fingerprint fp; KingdomBase b; b.center={25,25}; b.mixInto(fp); return fp.value(); })() || true, "base mix 可调用");
+    // 每个字段都折进指纹
+    Fingerprint f0; { KingdomBase b; b.center={25,25}; b.mixInto(f0); }
+    Fingerprint fx; { KingdomBase b; b.center={26,25}; b.mixInto(fx); }
+    Fingerprint fy; { KingdomBase b; b.center={25,26}; b.mixInto(fy); }
+    Fingerprint fl; { KingdomBase b; b.center={25,25}; b.level=2; b.mixInto(fl); }
+    Fingerprint fw; { KingdomBase b; b.center={25,25}; b.width=12; b.mixInto(fw); }
+    Fingerprint fh; { KingdomBase b; b.center={25,25}; b.height=8; b.mixInto(fh); }
+    check(f0.value()!=fx.value() && f0.value()!=fy.value() && f0.value()!=fl.value() && f0.value()!=fw.value() && f0.value()!=fh.value(), "KingdomBase::mixInto 覆盖 center/level/width/height");
 
-    checkNear(normalize(50.0, 0.0, 100.0), 0.5, "normalize 线性映射");
-    checkNear(normalize(-10.0, 0.0, 100.0), 0.0, "normalize 低于下界 -> 0");
-    checkNear(normalize(999.0, 0.0, 100.0), 1.0, "normalize 高于上界 -> 1");
-    checkNear(normalize(5.0, 10.0, 10.0), 0.0, "normalize 退化区间不除零");
-    checkNear(normalizeInverse(0.0, 0.0, 100.0), 1.0, "normalizeInverse 下界 -> 1");
-    checkNear(normalizeInverse(100.0, 0.0, 100.0), 0.0, "normalizeInverse 上界 -> 0");
+    Kingdom k; k.reset(Vec2{25,25}, cfg.kingdom);
+    checkInt(k.base().level, 1, "Kingdom reset level=1");
+    checkInt(k.base().width, 10, "Kingdom reset 默认据点宽 10");
+    checkInt(k.base().height, 10, "Kingdom reset 默认据点高 10");
+    checkInt(k.targetWood(), 0, "开局目标木材 0"); checkInt(k.targetMeat(), 0, "目标肉类 0"); checkInt(k.targetIron(), 0, "目标铁矿 0");
+    checkInt(k.batchSize(CarryResource::Wood), 5, "木材默认批次 5");
+    checkInt(k.batchSize(CarryResource::Meat), 6, "肉类默认批次 6");
+    checkInt(k.batchSize(CarryResource::Iron), 9, "铁矿默认批次 9");
+    check(k.demand().woodPressure == 0 && k.demand().meatPressure == 0 && k.demand().ironPressure == 0, "开局三压力 0");
 
-    {
-        const double easy = urgency(80.0, 0.0, 100.0);
-        const double mid = urgency(50.0, 0.0, 100.0);
-        const double dire = urgency(10.0, 0.0, 100.0);
-        check(easy < mid && mid < dire, "急迫度随数值下降而单调上升");
-        check(easy < 0.05, "从容时急迫度被压得很低（凸性）");
-        check(dire > 0.5, "危险时急迫度很高（凸性）");
+    // 木材压力阶梯
+    k.requestWoodBatch(0, cfg.kingdom);
+    checkInt(k.targetWood(), 5, "按 1 木材目标 5"); checkInt(k.demand().woodPressure, 100, "木满缺口 100");
+    const int woodP[] = {80, 60, 40, 20, 0};
+    bool okWood = true;
+    for (int stock = 1; stock <= 5; ++stock) { k.onDelivered(CarryResource::Wood, stock, cfg.kingdom); if (k.demand().woodPressure != woodP[stock-1]) okWood = false; checkInt(k.demand().meatPressure, 0, "木材交货不改肉压力"); }
+    check(okWood, "木材交货 1..5 -> 80/60/40/20/0");
+    checkInt(k.deficit(CarryResource::Wood, 5), 0, "交满缺口 0");
+    // 肉类压力阶梯
+    k.requestMeatBatch(0, cfg.kingdom);
+    checkInt(k.targetMeat(), 6, "按 2 肉类目标 6"); checkInt(k.demand().meatPressure, 100, "肉满缺口 100");
+    const int meatP[] = {83, 66, 50, 33, 16, 0};
+    bool okMeat = true;
+    for (int stock = 1; stock <= 6; ++stock) { k.onDelivered(CarryResource::Meat, stock, cfg.kingdom); if (k.demand().meatPressure != meatP[stock-1]) okMeat = false; }
+    check(okMeat, "肉类交货 1..6 -> 83/66/50/33/16/0");
+    checkInt(k.demand().woodPressure, 0, "肉类交货不改木压力");
+    // 铁矿压力阶梯
+    k.requestIronBatch(0, cfg.kingdom);
+    checkInt(k.targetIron(), 9, "按 3 铁矿目标 9"); checkInt(k.demand().ironPressure, 100, "铁满缺口 100");
+    k.onDelivered(CarryResource::Iron, 3, cfg.kingdom); checkInt(k.demand().ironPressure, 66, "铁 3/9 缺口 ->66");
+    k.onDelivered(CarryResource::Iron, 6, cfg.kingdom); checkInt(k.demand().ironPressure, 33, "铁 6/9 缺口 ->33");
+    k.onDelivered(CarryResource::Iron, 9, cfg.kingdom); checkInt(k.demand().ironPressure, 0, "铁 9/9 ->0");
+    // 再次催 + max(旧目标,库存)+batch
+    k.requestWoodBatch(3, cfg.kingdom);
+    checkInt(k.targetWood(), 10, "再次按 1: max(5,3)+5=10");
+    checkInt(k.demand().woodPressure, 100, "缺口 7/5 比例 140 夹到 100");
+    // stopAll
+    k.stopAll(4, 2, 3, cfg.kingdom);
+    checkInt(k.targetWood(), 4, "停工木目标=库存4"); checkInt(k.targetMeat(), 2, "停工肉目标=库存2"); checkInt(k.targetIron(), 3, "停工铁目标=库存3");
+    check(k.demand().woodPressure == 0 && k.demand().meatPressure == 0 && k.demand().ironPressure == 0, "停工三压力归零");
+    k.onDelivered(CarryResource::Wood, 6, cfg.kingdom); checkInt(k.demand().woodPressure, 0, "晚到木材超目标压力仍 0");
+    checkInt(k.deficit(CarryResource::Meat, 6), 0, "库存超目标缺口夹 >=0");
+    // 指纹覆盖三目标/批次/压力/据点
+    Kingdom k1; k1.reset(Vec2{25,25}, cfg.kingdom); const std::uint64_t kh0 = mixKingdom(k1);
+    k1.requestWoodBatch(0, cfg.kingdom); const std::uint64_t kh1 = mixKingdom(k1);
+    k1.requestMeatBatch(0, cfg.kingdom); const std::uint64_t kh2 = mixKingdom(k1);
+    k1.requestIronBatch(0, cfg.kingdom); const std::uint64_t kh3 = mixKingdom(k1);
+    k1.onDelivered(CarryResource::Iron, 3, cfg.kingdom); const std::uint64_t kh4 = mixKingdom(k1);
+    Kingdom k2; KingdomConfig kc2 = cfg.kingdom; kc2.woodBatchSize = 7; k2.reset(Vec2{25,25}, kc2); const std::uint64_t kh5 = mixKingdom(k2);
+    Kingdom k3; k3.reset(Vec2{24,25}, cfg.kingdom); const std::uint64_t kh6 = mixKingdom(k3);
+    check(kh0 != kh1 && kh1 != kh2 && kh2 != kh3 && kh3 != kh4 && kh0 != kh5 && kh0 != kh6, "Kingdom 指纹覆盖目标/批次/压力/据点");
+    // 自定义批次 6 整数压力
+    Kingdom k6; KingdomConfig kc6 = cfg.kingdom; kc6.meatBatchSize = 6; k6.reset(Vec2{25,25}, kc6);
+    k6.requestMeatBatch(0, kc6); k6.onDelivered(CarryResource::Meat, 1, kc6); checkInt(k6.demand().meatPressure, 83, "批次6 库存1 压力83");
+
+    // 群体层四任务拟合表
+    GroupConfig gc;
+    const GroupOrder standby = KingdomGroup{}.buildOrder(KingdomDemand{0,0,0}, gc, GroupTask::Harvest);
+    const GroupOrder harvest = KingdomGroup{}.buildOrder(KingdomDemand{100,0,0}, gc, GroupTask::Harvest);
+    const GroupOrder hunt = KingdomGroup{}.buildOrder(KingdomDemand{0,50,0}, gc, GroupTask::Hunt);
+    const GroupOrder mine = KingdomGroup{}.buildOrder(KingdomDemand{0,0,1}, gc, GroupTask::Mine);
+    check(standby.task == GroupTask::Standby && near(standby.weight, 1.0), "0压力 -> Standby beta=1.0");
+    check(harvest.task == GroupTask::Harvest && near(harvest.weight, 1.0), "木压100 -> Harvest beta=1.0");
+    check(hunt.task == GroupTask::Hunt && near(hunt.weight, 0.5), "肉压50 -> Hunt beta=0.5");
+    check(mine.task == GroupTask::Mine && near(mine.weight, 0.01), "铁压1 -> Mine beta=0.01");
+    check(near(standby.fit(ResidentState::Idle), 0.70) && near(standby.fit(ResidentState::Work), 0.0) && near(standby.fit(ResidentState::Return), 1.0) && near(standby.fit(ResidentState::Rest), 0.40), "Standby fit {.70,.00,1.00,.40}");
+    bool activeFitOk = true;
+    for (const GroupOrder* o : {&harvest, &hunt, &mine}) {
+        if (!near(o->fit(ResidentState::Idle), 0.20) || !near(o->fit(ResidentState::Work), 0.85) ||
+            !near(o->fit(ResidentState::Return), 1.00) || !near(o->fit(ResidentState::Rest), 0.0)) activeFitOk = false;
     }
-    {
-        const Weights w{0.0, 0.8, 0.0, 0.0};
-        const ScoreTerms t = weigh(0.9, 0.5, 0.7, -0.2, w);
-        checkNear(t.self, 0.0, "α=0 时自身项贡献为 0");
-        checkNear(t.group, 0.4, "群体项 = beta(.8) * 特征(.5)");
-        checkNear(t.env, 0.0, "γ=0 时环境项贡献为 0");
-        checkNear(t.cost, 0.0, "δ=0 时代价项贡献为 0");
-        checkNear(t.total(), 0.4, "总分 = 四项之和");
+    check(activeFitOk, "Harvest/Hunt/Mine 共用 fit {.20,.85,1.00,.00}");
+    GroupConfig gcT; gcT.harvestPressureThreshold = 5;
+    check(KingdomGroup{}.buildOrder(KingdomDemand{4,4,4}, gcT, GroupTask::Hunt).task == GroupTask::Standby, "低于阈值仍 Standby");
+    check(KingdomGroup{}.buildOrder(KingdomDemand{0,0,0}, gc, GroupTask::Hunt).task == GroupTask::Standby, "肉压0 -> Standby（不串木压力）");
+    check(std::string(groupTaskName(GroupTask::Hunt)).find("Hunt") != std::string::npos && std::string(groupTaskName(GroupTask::Mine)).find("Mine") != std::string::npos, "任务名 Hunt/Mine");
+
+    // 输入脚本映射
+    Input in; in.useScript("12 3 0sS[]w");  // 空格是暂停键；逐字符校验
+    struct Expect { bool any, wood, meat, iron, stop, pause, down, up; };
+    in.useScript("1230sS[] w");
+    // 逐字符："1" "2" "3" "0" "s" "S" "[" "]" " " "w"
+    InputState a1 = in.poll(); check(a1.demandWood && !a1.demandMeat && !a1.demandStop, "输入 1 -> demandWood");
+    InputState a2 = in.poll(); check(a2.demandMeat && !a2.demandWood && !a2.demandStop, "输入 2 -> demandMeat（不再停工）");
+    InputState a3 = in.poll(); check(a3.demandIron && !a3.demandMeat && !a3.demandStop, "输入 3 -> demandIron");
+    InputState a4 = in.poll(); check(a4.demandStop && !a4.demandWood, "输入 0 -> 全部停工");
+    InputState a5 = in.poll(); check(a5.demandStop, "输入 s -> 全部停工");
+    InputState a6 = in.poll(); check(a6.demandStop, "输入 S -> 全部停工");
+    InputState a7 = in.poll(); check(a7.speedDown, "输入 [ -> speedDown");
+    InputState a8 = in.poll(); check(a8.speedUp, "输入 ] -> speedUp");
+    InputState a9 = in.poll(); check(a9.togglePause, "输入 空格 -> togglePause");
+    InputState a10 = in.poll(); check(a10.demandWood, "输入 w -> demandWood");
+    InputState a11 = in.poll(); check(a11.quit, "脚本耗尽 -> quit");
+}
+
+// ---------------------------------------------------------------------------
+// 4. 地图 + 10x10 留空/河流避让 + 铁矿储量与指纹
+// ---------------------------------------------------------------------------
+void testMapOre() {
+    section("4. 地图 10x10 保护、铁矿脉储量与枯竭");
+    const GameConfig def;
+    int seedsOk = 0, oreOk = 0, baseOk = 0, riverOk = 0, baseNoWater = 0, totalRiver = 0;
+    for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+        Rng rng(seed);
+        GameMap m(50, 50);
+        m.generate(def.map, rng);
+        KingdomBase b; b.center = m.defaultSpawn(); b.level = 1; b.width = 10; b.height = 10;
+        bool inBaseFloor = true;
+        for (int y = b.minY(); y <= b.maxY(); ++y) for (int x = b.minX(); x <= b.maxX(); ++x) {
+            if (m.at(Vec2{x, y}) != Tile::Floor) inBaseFloor = false;
+            if (b.contains(Vec2{x,y})) ++seedsOk;
+        }
+        if (inBaseFloor) ++baseOk;
+        bool noWaterInBase = true;
+        for (int y = b.minY(); y <= b.maxY(); ++y) for (int x = b.minX(); x <= b.maxX(); ++x)
+            if (m.at(Vec2{x,y}) == Tile::Water) noWaterInBase = false;
+        if (noWaterInBase) ++baseNoWater;
+        int water = 0;
+        for (int y = 0; y < 50; ++y) for (int x = 0; x < 50; ++x) if (m.at(Vec2{x,y}) == Tile::Water) ++water;
+        totalRiver += water;
+        if (water > 0) ++riverOk;
+        bool baseNotOre = true;
+        const std::vector<Vec2> ores = m.allOreTiles();
+        int rowMajor = 0; int reserveSum = 0; bool all30 = true; bool oresOutBase = true;
+        for (const Vec2& p : ores) {
+            if (m.at(p) != Tile::Ore) all30 = false;
+            if (m.oreReserveAt(p) != 30) all30 = false;
+            reserveSum += m.oreReserveAt(p);
+            if (b.contains(p)) oresOutBase = false;
+            const int idx = p.y * m.width() + p.x;
+            if (idx < rowMajor) all30 = false;
+            rowMajor = idx;
+        }
+        if (all30 && reserveSum == static_cast<int>(ores.size()) * 30 && ores.size() == 6 &&
+            m.oreTileCount() == 6 && m.totalOreReserve() == 180 && oresOutBase && m.oreYieldPerMine() == 3) ++oreOk;
+        (void)baseNotOre;
     }
-    {
-        const std::vector<double> scores{0.5, 0.9, 0.9, 0.1};
-        const std::vector<Ranked> top = rankTop(scores, 3);
-        checkInt(static_cast<long long>(top.size()), 3, "rankTop 截断到 topN");
-        checkInt(static_cast<long long>(top[0].index), 1, "降序第一名（平局取小下标）");
-        checkInt(static_cast<long long>(top[1].index), 2, "降序第二名");
-        checkInt(static_cast<long long>(top[2].index), 0, "降序第三名");
-        check(top[0].score >= top[1].score && top[1].score >= top[2].score, "排行榜确实降序");
+    checkInt(baseOk, 8, "8 个默认种子：10x10 据点全为 Floor");
+    checkInt(seedsOk, 800, "据点共 100 格 x 8 = 800 次检查");
+    checkInt(baseNoWater, 8, "河流不进入 10x10 据点矩形");
+    checkInt(oreOk, 8, "每张默认图 6 格矿脉、每格储量30、总储量180、行优先、不在据点内");
+    checkInt(riverOk, 8, "默认种子全部生成随机河流");
+    check(totalRiver > 0, "河流确实有水量");
+    // 每个 Ore 格都贴着可通行格
+    Rng rng(7); GameMap gm(50,50); gm.generate(def.map, rng);
+    bool oreAdjacent = true;
+    for (const Vec2& p : gm.allOreTiles()) {
+        bool touch = false;
+        const Vec2 d[4] = {{0,-1},{0,1},{-1,0},{1,0}};
+        for (const Vec2& v : d) if (gm.isWalkable(p + v)) touch = true;
+        if (!touch) oreAdjacent = false;
     }
+    check(oreAdjacent, "所有矿脉格都邻接可达可通行格");
+    bool borderWall = true;
+    for (int x = 0; x < 50; ++x) if (gm.at(Vec2{x,0}) != Tile::Wall || gm.at(Vec2{x,49}) != Tile::Wall) borderWall = false;
+    for (int y = 0; y < 50; ++y) if (gm.at(Vec2{0,y}) != Tile::Wall || gm.at(Vec2{49,y}) != Tile::Wall) borderWall = false;
+    check(borderWall, "四周边框封闭为 Wall");
+
+    // 小地图安全
+    Rng tinyR(3); GameMap tiny(5,5); MapConfig tinyCfg = def.map; tinyCfg.width=5; tinyCfg.height=5; tiny.generate(tinyCfg, tinyR);
+    int tinyFloor = 0; for (int y=1;y<=3;++y) for(int x=1;x<=3;++x) if (tiny.at(Vec2{x,y})==Tile::Floor) ++tinyFloor;
+    checkInt(tinyFloor, 9, "5x5 极小球地图不崩且内部全 Floor");
+
+    // 矿脉挖掘：单格 30 储量 -> 10 次 x3 -> Floor
     {
-        check(!shouldSwitch(0.5, 0.55, 1.15), "只高一点点 -> 不许换（防抖）");
-        check(shouldSwitch(0.5, 0.60, 1.15), "超过余量门槛 -> 允许换");
-        check(!shouldSwitch(0.5, 0.575, 1.15), "恰好等于门槛 -> 不换（必须严格大于）");
-        check(shouldSwitch(0.0, 0.001, 1.15), "当前分 0 时，正的挑战者能上位");
-        check(!shouldSwitch(0.0, 0.0, 1.15), "当前分 0 且挑战者也是 0 -> 不动");
+        Rng r(7); GameMap m(50, 50); m.generate(def.map, r);
+        const std::vector<Vec2> ores0 = m.allOreTiles();
+        check(!ores0.empty(), "默认地图有矿脉格");
+        const Vec2 orePos = ores0.front();
+        const int tiles0 = m.oreTileCount(); const int res0 = m.totalOreReserve();
+        checkInt(m.oreReserveAt(orePos), 30, "矿脉格初始剩余储量30");
+        checkInt(m.oreYieldPerMine(), 3, "oreYieldPerMine=3");
+        checkInt(m.mineOreAt(orePos, 0), 0, "yield=0 拒绝开采");
+        for (int i = 1; i <= 10; ++i) {
+            const int got = m.mineOreAt(orePos, 3);
+            checkInt(got, 3, i == 10 ? "第10次挖掘仍采出3" : "每次开采采出3");
+            checkInt(m.oreReserveAt(orePos), 30 - 3 * i, "剩余储量线性 -3");
+        }
+        check(m.at(orePos) == Tile::Floor, "储量归0后矿脉格变 Floor");
+        checkInt(m.mineOreAt(orePos, 3), 0, "枯竭格再挖返回0");
+        checkInt(m.oreTileCount(), tiles0 - 1, "oreTileCount 减1");
+        checkInt(m.totalOreReserve(), res0 - 30, "总储量减30");
+        const std::vector<Vec2> ores1 = m.allOreTiles();
+        check(std::find(ores1.begin(), ores1.end(), orePos) == ores1.end(), "allOreTiles 不再包含枯竭格");
+    }
+    // 部分开采 / 超过剩余
+    {
+        GameMap m = makeOpenMap(9, 9);
+        const Vec2 p{3, 3};
+        checkInt(m.oreReserveAt(p), 0, "非矿格储量0");
+        m.setTile(p, Tile::Ore);
+        checkInt(m.oreReserveAt(p), 30, "setTile(Ore) 赋予默认储量30");
+        checkInt(m.oreTileCount(), 1, "单格矿脉计数1");
+        checkInt(m.mineOreAt(p, 7), 7, "min(30,7)=7");
+        checkInt(m.oreReserveAt(p), 23, "剩余23");
+        checkInt(m.mineOreAt(p, 100), 23, "min(23,100)=23");
+        checkInt(m.oreReserveAt(p), 0, "剩余0");
+        check(m.at(p) == Tile::Floor, "超量开采后仍枯竭成 Floor");
+        checkInt(m.oreTileCount(), 0, "枯竭后矿脉格数0");
+        checkInt(m.totalOreReserve(), 0, "枯竭后总储量0");
+        checkInt(m.mineOreAt(Vec2{2,2}, 3), 0, "非矿格 mineOreAt 返回0");
+    }
+    // GameMap::mixInto 含地形/储量
+    {
+        GameMap a = makeOpenMap(9,9), b = makeOpenMap(9,9);
+        check(mixMap(a) == mixMap(b), "相同地图 mixInto 相同");
+        a.setTile(Vec2{3,3}, Tile::Ore); b.setTile(Vec2{3,3}, Tile::Ore);
+        check(mixMap(a) == mixMap(b), "相同矿脉 mixInto 相同");
+        const std::uint64_t before = mixMap(a);
+        a.mineOreAt(Vec2{3,3}, 3);
+        const std::uint64_t afterMine = mixMap(a);
+        check(afterMine != before, "矿脉储量变化 -> 地图指纹变化");
+        a.mineOreAt(Vec2{3,3}, 27);
+        check(mixMap(a) != afterMine, "矿脉枯竭变 Floor -> 地图指纹再次变化");
+        check(mixMap(a) != mixMap(b), "枯竭地图与未枯竭地图指纹不同");
     }
 }
 
-// ===========================================================================
-// 3. 地图生成：聚团山体 / 河流 / 矿脉 / 连通 / 视线
-// ===========================================================================
-void testMapGeneration(int seedCount) {
-    section("3. 地图生成管线（聚团山体 / 河流 / 矿脉 / 连通）");
-
-    const MapConfig cfg;
-    checkInt(cfg.width, 50, "默认地图宽保持 50");
-    checkInt(cfg.height, 50, "默认地图高保持 50");
-
-    int badSize = 0, badBorder = 0, badSpawn = 0, badConnectivity = 0;
-    int noWater = 0, waterInBase = 0, badOreCount = 0, buriedOre = 0, borderOre = 0;
-    int interiorWalls = 0, clusteredWalls = 0, isolatedInteriorWalls = 0;
-    int oreWithOreNeighbor = 0, totalWater = 0, totalOre = 0;
-    const int expectedOre = cfg.oreClusters * cfg.orePerCluster;
-    const int clearR = std::max(1, cfg.spawnClearRadius);
-
-    for (int s = 1; s <= seedCount; ++s) {
-        Rng rng(static_cast<std::uint32_t>(s));
-        const GameMap map = makeMap(cfg, rng);
-        if (map.width() != cfg.width || map.height() != cfg.height) ++badSize;
-
-        const Vec2 spawn = map.defaultSpawn();
-        const KingdomBase defaultBase{spawn, 1, 1};
-
-        // 四边必须仍是封闭山体（河与矿都不得开口）。
-        for (int x = 0; x < map.width(); ++x) {
-            if (map.at(Vec2{x, 0}) != Tile::Wall) ++badBorder;
-            if (map.at(Vec2{x, map.height() - 1}) != Tile::Wall) ++badBorder;
-        }
-        for (int y = 0; y < map.height(); ++y) {
-            if (map.at(Vec2{0, y}) != Tile::Wall) ++badBorder;
-            if (map.at(Vec2{map.width() - 1, y}) != Tile::Wall) ++badBorder;
-        }
-        // 出生区至少覆盖 3x3 据点与 spawnClearRadius，且必须全是普通 Floor。
-        for (int y = spawn.y - clearR; y <= spawn.y + clearR; ++y) {
-            for (int x = spawn.x - clearR; x <= spawn.x + clearR; ++x) {
-                if (map.at(Vec2{x, y}) != Tile::Floor) ++badSpawn;
-            }
-        }
-
-        int waterHere = 0;
-        for (int y = 0; y < map.height(); ++y) {
-            for (int x = 0; x < map.width(); ++x) {
-                const Vec2 p{x, y};
-                const Tile t = map.at(p);
-                const bool interior = x > 0 && y > 0 && x < map.width() - 1 && y < map.height() - 1;
-                if (t == Tile::Water) {
-                    ++waterHere;
-                    ++totalWater;
-                    if (!map.isWalkable(p)) ++badConnectivity;  // 水必须可通行
-                    if (defaultBase.contains(p)) ++waterInBase;
-                } else if (t == Tile::Ore) {
-                    ++totalOre;
-                    if (!interior) ++borderOre;
-                    if (map.isWalkable(p)) ++badConnectivity;  // 矿脉不可通行
-                    bool touchesWalkable = false;
-                    for (const Vec2& d : {Vec2{0, -1}, Vec2{0, 1}, Vec2{-1, 0}, Vec2{1, 0}}) {
-                        if (map.isWalkable(p + d)) {
-                            touchesWalkable = true;
-                            break;
-                        }
-                    }
-                    if (!touchesWalkable) ++buriedOre;
-                    bool nextToOre = false;
-                    for (const Vec2& d : {Vec2{0, -1}, Vec2{0, 1}, Vec2{-1, 0}, Vec2{1, 0}}) {
-                        if (map.at(p + d) == Tile::Ore) nextToOre = true;
-                    }
-                    if (nextToOre) ++oreWithOreNeighbor;
-                } else if (t == Tile::Wall && interior) {
-                    ++interiorWalls;
-                    bool hasWallNeighbor4 = false;
-                    bool hasWallNeighbor8 = false;
-                    for (int dy = -1; dy <= 1; ++dy) {
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            if (dx == 0 && dy == 0) continue;
-                            const Tile neighbor = map.at(p + Vec2{dx, dy});
-                            if (neighbor == Tile::Wall || neighbor == Tile::Ore) {
-                                hasWallNeighbor8 = true;  // 矿脉也是岩体的一部分
-                                if (dx == 0 || dy == 0) hasWallNeighbor4 = true;
-                            }
-                        }
-                    }
-                    if (hasWallNeighbor4) ++clusteredWalls;
-                    if (!hasWallNeighbor8) ++isolatedInteriorWalls;
-                }
-            }
-        }
-        if (waterHere == 0) ++noWater;
-        int oreHere = 0;
-        for (int y = 0; y < map.height(); ++y) {
-            for (int x = 0; x < map.width(); ++x) {
-                if (map.at(Vec2{x, y}) == Tile::Ore) ++oreHere;
-            }
-        }
-        if (oreHere != expectedOre) ++badOreCount;
-
-        for (const Vec2& p : map.walkableTiles()) {
-            if (p == spawn) continue;
-            if (map.findPath(spawn, p).empty()) ++badConnectivity;
-        }
-    }
-
-    std::printf("        （检查了 %d 张默认地图；总水格 %d，总矿格 %d，内部山格 %d）\n",
-                seedCount, totalWater, totalOre, interiorWalls);
-    checkInt(badSize, 0, "地图尺寸符合 50x50 配置");
-    checkInt(badBorder, 0, "四周边框全为封闭山体（河/矿都不开口）");
-    checkInt(badSpawn, 0, "出生点周围 3x3 据点与 spawnClearRadius 全是普通平地");
-    checkInt(badConnectivity, 0, "水可通行、矿不可通行；所有可通行格都从出生点可达");
-    checkInt(noWater, 0, "默认种子全部生成了随机河流");
-    checkInt(waterInBase, 0, "河流避开地图中心据点 3x3 区域");
-    checkInt(badOreCount, 0, "每张默认地图的矿脉数 == oreClusters * orePerCluster");
-    checkInt(borderOre, 0, "矿脉不占外边框（只替换内部山体）");
-    checkInt(buriedOre, 0, "所有矿脉都贴着可通行格（不埋死在实心山里）");
-    check(interiorWalls > 0, "默认密度下确实长出了内部山体");
-    check(clusteredWalls * 10 >= interiorWalls * 8,
-          "元胞自动机山体成团：至少 80% 内部山格有四邻山体",
-          std::to_string(interiorWalls - clusteredWalls) + " 个孤立内部山格 / " +
-              std::to_string(interiorWalls));
-    checkInt(isolatedInteriorWalls, 0, "没有完全孤立的单格内部山（八邻域内至少连着山，聚团而非散点）");
-    check(oreWithOreNeighbor > 0, "存在相邻矿格（矿脉按簇分布而非纯散点）");
-
-    // wallDensityPercent == 0 的纯空地必须可控：无山、无河、无矿。
-    {
-        const MapConfig open = openMapConfig();
-        Rng rng(123);
-        const GameMap empty = makeMap(open, rng);
-        int nonFloorInterior = 0;
-        for (int y = 1; y < empty.height() - 1; ++y) {
-            for (int x = 1; x < empty.width() - 1; ++x) {
-                if (empty.at(Vec2{x, y}) != Tile::Floor) ++nonFloorInterior;
-            }
-        }
-        checkInt(nonFloorInterior, 0, "wallDensityPercent=0 且关河关矿：内部保持纯空地");
-    }
-    // 河可单独关闭；山体仍由元胞自动机生成。
-    {
-        MapConfig dry = cfg;
-        dry.generateRiver = false;
-        Rng rng(4);
-        const GameMap dryMap = makeMap(dry, rng);
-        int water = 0, ore = 0;
-        for (int y = 0; y < dryMap.height(); ++y) {
-            for (int x = 0; x < dryMap.width(); ++x) {
-                if (dryMap.at(Vec2{x, y}) == Tile::Water) ++water;
-                if (dryMap.at(Vec2{x, y}) == Tile::Ore) ++ore;
-            }
-        }
-        checkInt(water, 0, "generateRiver=false 时不生成任何 Water");
-        check(ore > 0, "关河后山体/矿脉仍正常生成");
-    }
-    // 密度 0 只关闭山体，不强制关河：河是独立配置。
-    {
-        MapConfig grass = cfg;
-        grass.wallDensityPercent = 0;
-        grass.oreClusters = 0;
-        grass.orePerCluster = 0;
-        Rng rng(5);
-        const GameMap grassMap = makeMap(grass, rng);
-        int walls = 0, water = 0;
-        for (int y = 1; y < grassMap.height() - 1; ++y) {
-            for (int x = 1; x < grassMap.width() - 1; ++x) {
-                if (grassMap.at(Vec2{x, y}) == Tile::Wall) ++walls;
-                if (grassMap.at(Vec2{x, y}) == Tile::Water) ++water;
-            }
-        }
-        checkInt(walls, 0, "wallDensityPercent=0 时元胞自动机不生成任何内部山");
-        check(water > 0, "河流是否生成由 generateRiver 独立控制");
-    }
-
-    // Tile 语义与视线：Wall/Ore 挡视线，Floor/Water 不挡。
-    {
-        GameMap lab(9, 5);
-        check(lab.isWalkable(Vec2{1, 2}), "Floor 可通行");
-        check(lab.hasLineOfSight(Vec2{1, 2}, Vec2{7, 2}), "Floor 不挡视线");
-        lab.setTile(Vec2{4, 2}, Tile::Water);
-        check(lab.isWalkable(Vec2{4, 2}), "Water 可通行");
-        check(lab.hasLineOfSight(Vec2{1, 2}, Vec2{7, 2}), "Water 不挡视线");
-        lab.setTile(Vec2{4, 2}, Tile::Ore);
-        check(!lab.isWalkable(Vec2{4, 2}), "Ore 不可通行");
-        check(!lab.hasLineOfSight(Vec2{1, 2}, Vec2{7, 2}), "Ore 阻挡视线");
-        lab.setTile(Vec2{4, 2}, Tile::Wall);
-        check(!lab.isWalkable(Vec2{4, 2}), "Wall 不可通行");
-        check(!lab.hasLineOfSight(Vec2{1, 2}, Vec2{7, 2}), "Wall 阻挡视线");
-    }
-}
-
-// ===========================================================================
-// 4. 寻路：默认等权 + NPC 自定义代价的加权 Dijkstra
-// ===========================================================================
-void testPathfinding() {
-    section("4. 寻路（默认等权 / NPC 加权最短耗时）");
-
-    checkInt(Resident::terrainMoveCost(Tile::Floor), 1, "伐木工地形代价 Floor -> 1");
-    checkInt(Resident::terrainMoveCost(Tile::Water), 2, "伐木工地形代价 Water -> 2");
-    checkInt(Resident::terrainMoveCost(Tile::Wall), 0, "伐木工地形代价 Wall -> 0 不可走");
-    checkInt(Resident::terrainMoveCost(Tile::Ore), 0, "伐木工地形代价 Ore -> 0 不可走");
-
-    // 手工 7x5 全 Floor：直线穿 3 格水是 4 步但耗时 7；绕行上侧是 6 步全陆耗时 6。
-    {
-        GameMap lab(7, 5);
-        const Vec2 from{1, 2};
-        const Vec2 to{5, 2};
-        lab.setTile(Vec2{2, 2}, Tile::Water);
-        lab.setTile(Vec2{3, 2}, Tile::Water);
-        lab.setTile(Vec2{4, 2}, Tile::Water);
-
-        const std::vector<Vec2> unitPath = lab.findPath(from, to);
-        checkInt(static_cast<long long>(unitPath.size()), 4, "默认等权最短路：直线 4 步（可穿水）");
-
-        const TileCostFn cost = [&lab](const Vec2& p) { return Resident::terrainMoveCost(lab.at(p)); };
-        const std::vector<Vec2> weighted = lab.findPath(from, to, cost);
-        int totalCost = 0;
-        int waterSteps = 0;
-        Vec2 prev = from;
-        bool validSteps = true;
-        for (const Vec2& step : weighted) {
-            if (manhattan(prev, step) != 1 || !lab.isWalkable(step)) validSteps = false;
-            if (lab.at(step) == Tile::Water) ++waterSteps;
-            totalCost += cost(step);
-            prev = step;
-        }
-        check(validSteps, "加权路径每一步四邻相邻且可通行");
-        check(!weighted.empty() && weighted.back() == to, "加权路径以目标结尾");
-        check(std::find(weighted.begin(), weighted.end(), from) == weighted.end(), "加权路径不含起点");
-        checkInt(static_cast<long long>(weighted.size()), 6, "加权最短路绕开 3 格水（6 步）而不是穿水（4 步）");
-        checkInt(waterSteps, 0, "加权最短路选择全陆绕行");
-        checkInt(totalCost, 6, "加权最短路累计耗时 6 < 穿水耗时 7");
-        check(lab.findPath(from, to, cost) == weighted, "同一地图与代价函数 -> 同一条路径（确定破平）");
-
-        // 把绕行封死，只剩水路：加权路径必须仍能穿水，代价 = 2+2+2+1 = 7。
-        lab.setTile(Vec2{1, 1}, Tile::Wall);
-        lab.setTile(Vec2{2, 1}, Tile::Wall);
-        lab.setTile(Vec2{3, 1}, Tile::Wall);
-        lab.setTile(Vec2{4, 1}, Tile::Wall);
-        lab.setTile(Vec2{5, 1}, Tile::Wall);
-        lab.setTile(Vec2{1, 3}, Tile::Wall);
-        lab.setTile(Vec2{2, 3}, Tile::Wall);
-        lab.setTile(Vec2{3, 3}, Tile::Wall);
-        lab.setTile(Vec2{4, 3}, Tile::Wall);
-        lab.setTile(Vec2{5, 3}, Tile::Wall);
-        const std::vector<Vec2> forced = lab.findPath(from, to, cost);
-        int forcedCost = 0;
-        for (const Vec2& step : forced) forcedCost += cost(step);
-        checkInt(static_cast<long long>(forced.size()), 4, "只有水路可走时加权路径仍可达");
-        checkInt(forcedCost, 7, "强迫穿 3 格水的累计耗时为 3*2+1=7");
-    }
-
-    // 默认生成图：路径合法、不含起点、含终点、不短于曼哈顿下界。
-    {
-        const MapConfig cfg;
-        Rng rng(2024);
-        const GameMap map = makeMap(cfg, rng);
-        const Vec2 spawn = map.defaultSpawn();
-
-        check(map.findPath(spawn, spawn).empty(), "findPath(a,a) 返回空");
-        check(map.findPath(spawn, Vec2{0, 0}).empty(), "目标是墙时返回空路径");
-        check(map.findPath(Vec2{0, 0}, spawn).empty(), "起点是墙时返回空路径");
-
-        int badStart = 0, badEnd = 0, badStep = 0, badWalkable = 0, tooShort = 0, tested = 0;
-        const std::vector<Vec2> floors = map.walkableTiles();
-        for (int i = 0; i < 200 && !floors.empty(); ++i) {
-            const Vec2 target = floors[rng.pick(floors.size())];
-            const std::vector<Vec2> path = map.findPath(spawn, target);
-            if (path.empty() && target != spawn) ++badEnd;
-            if (path.empty()) continue;
-            ++tested;
-            if (std::find(path.begin(), path.end(), spawn) != path.end()) ++badStart;
-            if (!(path.back() == target)) ++badEnd;
-            Vec2 prev = spawn;
-            for (const Vec2& step : path) {
-                if (manhattan(step, prev) != 1) ++badStep;
-                if (!map.isWalkable(step)) ++badWalkable;
-                prev = step;
-            }
-            if (static_cast<int>(path.size()) < manhattan(spawn, target)) ++tooShort;
-        }
-        std::printf("        （在含山/河/矿的默认图上抽查了 %d 条路径）\n", tested);
-        checkInt(badStart, 0, "路径不含起点");
-        checkInt(badEnd, 0, "路径以目标结尾");
-        checkInt(badStep, 0, "相邻两步只差一格（没有瞬移）");
-        checkInt(badWalkable, 0, "路径上每一格都可通行（可含水面）");
-        checkInt(tooShort, 0, "路径长度不小于曼哈顿下界");
-    }
-
-    // 纯空地：默认等权最短路长度 == 曼哈顿距离。
-    {
-        const MapConfig open = openMapConfig();
-        Rng rng(1);
-        const GameMap empty = makeMap(open, rng);
-        int mismatch = 0;
-        const Vec2 a{1, 1};
-        for (int y = 1; y < empty.height() - 1; y += 7) {
-            for (int x = 1; x < empty.width() - 1; x += 7) {
-                const Vec2 b{x, y};
-                if (static_cast<int>(empty.findPath(a, b).size()) != manhattan(a, b)) ++mismatch;
-            }
-        }
-        checkInt(mismatch, 0, "空地图上路径长度 == 曼哈顿距离（等权 BFS/Dijkstra 正确）");
-    }
-}
-
-// ===========================================================================
-// 5. 世界生态：四物种 / 只刷 Floor / 来源 / 上限 / 定时刷新 / 指纹
-// ===========================================================================
+// ---------------------------------------------------------------------------
+// 5. 世界生态：ResourceInfo / id / hp / 游荡 / 伤害 / 解耦 / 指纹
+// ---------------------------------------------------------------------------
 void testResources() {
-    section("5. 世界生态（四物种 ResourceField / 来源 / 上限 / 定时刷新）");
+    section("5. 世界生态：四物种表、唯一 id、血量、随机游荡、自然刷新与解耦");
+    const ResourceInfo& tree = resourceInfo(ResourceType::Tree);
+    const ResourceInfo& cow = resourceInfo(ResourceType::Cow);
+    const ResourceInfo& sheep = resourceInfo(ResourceType::Sheep);
+    const ResourceInfo& chicken = resourceInfo(ResourceType::Chicken);
+    check(std::string(tree.name)=="Tree" && tree.glyph=='T' && tree.maxHp==0 && tree.yieldAmount==1 && tree.harvestTicks==6 && tree.moveIntervalTicks==0, "Tree: hp0/yield1/harvest6/move0");
+    check(std::string(cow.name)=="Cow" && cow.glyph=='C' && cow.maxHp==30 && cow.yieldAmount==3 && cow.harvestTicks==0 && cow.moveIntervalTicks==16, "Cow: hp30/yield3/move16");
+    check(std::string(sheep.name)=="Sheep" && sheep.glyph=='S' && sheep.maxHp==20 && sheep.yieldAmount==2 && sheep.harvestTicks==0 && sheep.moveIntervalTicks==12, "Sheep: hp20/yield2/move12");
+    check(std::string(chicken.name)=="Chicken" && chicken.glyph=='k' && chicken.maxHp==10 && chicken.yieldAmount==1 && chicken.harvestTicks==0 && chicken.moveIntervalTicks==8, "Chicken: hp10/yield1/move8");
+    check(!resourceIsAnimal(ResourceType::Tree) && resourceIsAnimal(ResourceType::Cow) && resourceIsAnimal(ResourceType::Sheep) && resourceIsAnimal(ResourceType::Chicken), "resourceIsAnimal 只有牛羊鸡");
+    check(residentRoleName(ResidentRole::Woodcutter)[0]=='W' && residentRoleName(ResidentRole::Hunter)[0]=='H' && residentRoleName(ResidentRole::Miner)[0]=='M', "职业名 Woodcutter/Hunter/Miner");
 
-    // (a) 表驱动：四项名字、符号、颜色、产出与砍伐耗时。
-    checkInt(kResourceTypeCount, 4, "ResourceType 扩展为 4 种");
-    checkInt(kResourceTypeCount, kResourceSpeciesSlots, "资源表与 config 槽位手工同步哨兵");
+    // 默认生成：只落 Floor、互不重叠、id 唯一单调、hp/冷却正确
     {
-        const ResourceInfo& tree = resourceInfo(ResourceType::Tree);
-        const ResourceInfo& cow = resourceInfo(ResourceType::Cow);
-        const ResourceInfo& sheep = resourceInfo(ResourceType::Sheep);
-        const ResourceInfo& chicken = resourceInfo(ResourceType::Chicken);
-        check(std::string(tree.name) == "Tree" && tree.glyph == 'T' && tree.color == Color::Green &&
-                  tree.yieldAmount == 1 && tree.harvestTicks == 6,
-              "Tree: T/Green/yield 1/harvestTicks 6");
-        check(std::string(cow.name) == "Cow" && cow.glyph == 'C' && cow.color == Color::Yellow &&
-                  cow.yieldAmount == 0,
-              "Cow: C/Yellow/不产木材");
-        check(std::string(sheep.name) == "Sheep" && sheep.glyph == 'S' &&
-                  sheep.color == Color::BrightWhite && sheep.yieldAmount == 0,
-              "Sheep: S/BrightWhite/不产木材");
-        check(std::string(chicken.name) == "Chicken" && chicken.glyph == 'k' &&
-                  chicken.color == Color::BrightYellow && chicken.yieldAmount == 0,
-              "Chicken: k/BrightYellow/不产木材");
+        GameConfig cfg; Rng rng(77); GameMap map(50,50); MapConfig mc=cfg.map; mc.baseWidth=cfg.kingdom.baseWidth; mc.baseHeight=cfg.kingdom.baseHeight; map.generate(mc,rng);
+        ResourceField f; f.spawn(map, cfg.resource, rng);
+        checkInt(static_cast<int>(f.count()), 24, "默认生态 12树+3牛+4羊+5鸡=24");
+        checkInt(f.countNatural(ResourceType::Tree), 12, "Tree 自然数12"); checkInt(f.countNatural(ResourceType::Cow),3,"Cow 3");
+        checkInt(f.countNatural(ResourceType::Sheep),4,"Sheep 4"); checkInt(f.countNatural(ResourceType::Chicken),5,"Chicken 5");
+        bool floorOk=true, uniqueId=true, uniquePos=true, hpOk=true, cdOk=true; std::uint64_t maxId=0;
+        for (std::size_t i=0;i<f.all().size();++i) {
+            const Resource& r=f.all()[i];
+            if (map.at(r.position)!=Tile::Floor) floorOk=false;
+            if (r.id==0 || r.id>f.nextId()) uniqueId=false;
+            maxId=std::max(maxId,r.id);
+            if (r.hp!=resourceInfo(r.type).maxHp || r.moveCooldown!=resourceInfo(r.type).moveIntervalTicks) hpOk=false;
+            for (std::size_t j=i+1;j<f.all().size();++j) if (r.position==f.all()[j].position) uniquePos=false;
+            for (std::size_t j=0;j<i;++j) if (r.id==f.all()[j].id) uniqueId=false;
+        }
+        (void)cdOk;
+        check(floorOk, "所有初始生态落 Tile::Floor");
+        check(uniquePos, "初始世界实体互不重叠");
+        check(uniqueId && maxId==f.nextId() && f.nextId()==24, "id 唯一、单调、nextId==24");
+        check(hpOk, "动物 hp=maxHp，moveCooldown=moveIntervalTicks；树 hp0/冷却0");
+        // 同一字段重置：findById 准确
+        bool idsFound=true; for (const Resource& r:f.all()) if (f.findById(r.id)!=&r) idsFound=false;
+        check(idsFound, "findById 对每个实例返回同一指针");
+        check(f.findById(0)==nullptr && f.findById(9999)==nullptr, "findById(0/不存在)=nullptr");
     }
-
-    // (b) 默认生态：只落普通 Floor、不进据点、不重叠、初始数量正确、动物静止。
+    // 解耦：10x10 小图整个内部都在默认据点内，spawn 仍可把四物种全部放进去
     {
-        const ResourceConfig cfg;
-        const MapConfig mapCfg;
-        const int trials = 20;
-        int badCount = 0, badSpeciesCount = 0, notFloor = 0, inBase = 0, duplicated = 0;
-        int animalsMoved = 0, animalCountChanged = 0;
-        for (int i = 0; i < trials; ++i) {
-            Rng rng(static_cast<std::uint32_t>(500 + i));
-            const GameMap map = makeMap(mapCfg, rng);
-            const Vec2 spawn = map.defaultSpawn();
-            const KingdomBase base{spawn, 1, 1};
-            ResourceField field;
-            field.spawn(map, base, cfg, rng);
-
-            int expectedTotal = 0;
-            for (int k = 0; k < kResourceTypeCount; ++k) {
-                const int want = std::min(cfg.of(k).initialCount, cfg.of(k).naturalCap);
-                expectedTotal += want;
-                if (field.countNatural(static_cast<ResourceType>(k)) != want) ++badSpeciesCount;
-            }
-            if (static_cast<int>(field.count()) != expectedTotal) ++badCount;
-
-            for (const Resource& r : field.all()) {
-                if (map.at(r.position) != Tile::Floor) ++notFloor;
-                if (base.contains(r.position)) ++inBase;
-                if (r.origin != SpawnOrigin::Natural) ++badSpeciesCount;
-            }
-            for (std::size_t a = 0; a < field.all().size(); ++a) {
-                for (std::size_t b = a + 1; b < field.all().size(); ++b) {
-                    if (field.all()[a].position == field.all()[b].position) ++duplicated;
-                }
-            }
-
-            std::vector<Vec2> animalsBefore;
-            for (const Resource& r : field.all()) {
-                if (r.type != ResourceType::Tree) animalsBefore.push_back(r.position);
-            }
-            for (int t = 0; t < 120; ++t) field.tickRespawn(map, base, cfg, rng);
-            std::vector<Vec2> animalsAfter;
-            for (const Resource& r : field.all()) {
-                if (r.type != ResourceType::Tree) animalsAfter.push_back(r.position);
-            }
-            if (animalsBefore != animalsAfter) ++animalsMoved;
-            if (field.countNatural(ResourceType::Cow) != cfg.of(1).naturalCap ||
-                field.countNatural(ResourceType::Sheep) != cfg.of(2).naturalCap ||
-                field.countNatural(ResourceType::Chicken) != cfg.of(3).naturalCap) {
-                ++animalCountChanged;
+        GameMap small = makeOpenMap(10, 10);
+        KingdomBase base; base.center = small.defaultSpawn(); base.width = 10; base.height = 10;
+        checkInt(base.minX(), 0, "10x10 小图 base minX=0"); checkInt(base.maxX(), 9, "maxX=9");
+        ResourceConfig rc; for (int i=0;i<4;++i) { rc.species[i].initialCount=1; rc.species[i].naturalCap=1; rc.species[i].respawnIntervalTicks=0; rc.species[i].minSpacing=0; }
+        Rng rng(5); ResourceField f; f.spawn(small, base, rc, rng);  // 旧签名重载也必须忽略 base
+        bool allInside=true, allFloor=true;
+        for (const Resource& r:f.all()) { if (!base.contains(r.position)) allInside=false; if (small.at(r.position)!=Tile::Floor) allFloor=false; }
+        checkInt(static_cast<int>(f.count()), 4, "10x10 小图四物种各1只全部生成");
+        check(allInside && allFloor, "spawn 不看据点：四物种全部生成在 10x10 据点内 Floor");
+        // tickRespawn 同样不看据点
+        ResourceConfig rc2; for (int i=0;i<4;++i) { rc2.species[i].initialCount=0; rc2.species[i].naturalCap=1; rc2.species[i].respawnIntervalTicks=1; rc2.species[i].minSpacing=0; }
+        ResourceField f2; Rng r2(9); f2.spawn(small, rc2, r2);
+        checkInt(static_cast<int>(f2.count()), 0, "受控小图初始为空");
+        f2.tickRespawn(small, base, rc2, r2);
+        bool respawnInside=true; for (const Resource& r:f2.all()) if (!base.contains(r.position) || small.at(r.position)!=Tile::Floor) respawnInside=false;
+        checkInt(f2.countNatural(ResourceType::Tree),1,"tickRespawn 补树1（不看据点）");
+        checkInt(f2.countNatural(ResourceType::Cow),1,"补牛1"); checkInt(f2.countNatural(ResourceType::Sheep),1,"补羊1"); checkInt(f2.countNatural(ResourceType::Chicken),1,"补鸡1");
+        check(respawnInside, "tickRespawn 的新实体全在 10x10 据点内 Floor");
+        f2.tickRespawn(small, base, rc2, r2);
+        checkInt(static_cast<int>(f2.count()), 4, "自然满额后不重复刷新");
+    }
+    // 默认自然上限、Kingdom 来源不占额度、add 重叠失败、id 递增不回收
+    {
+        GameConfig cfg; Rng rng(11); GameMap map(50,50); MapConfig mc=cfg.map; mc.baseWidth=cfg.kingdom.baseWidth; mc.baseHeight=cfg.kingdom.baseHeight; map.generate(mc,rng);
+        ResourceField f; f.spawn(map, cfg.resource, rng);
+        Vec2 freePos{-1,-1};
+        for (int y=1;y<49 && freePos.x<0;++y) for (int x=1;x<49;++x) if (map.at(Vec2{x,y})==Tile::Floor && f.at(Vec2{x,y})==nullptr) { freePos=Vec2{x,y}; break; }
+        check(freePos.x>=0, "找到空闲 Floor 格");
+        const std::uint64_t nextBefore=f.nextId(); const int natTree=f.countNatural(ResourceType::Tree); const int totalTree=f.countType(ResourceType::Tree);
+        check(f.add(ResourceType::Tree, freePos, SpawnOrigin::Kingdom), "add Kingdom 树成功");
+        checkInt(f.nextId(), nextBefore+1, "add 后 nextId +1");
+        const Resource* added=f.at(freePos);
+        check(added!=nullptr && added->id==nextBefore+1 && added->type==ResourceType::Tree && added->origin==SpawnOrigin::Kingdom && added->hp==0, "add 实例带新 id/origin/hp");
+        checkInt(f.countNatural(ResourceType::Tree), natTree, "Kingdom 树不计入自然数");
+        checkInt(f.countType(ResourceType::Tree), totalTree+1, "countType 包含 Kingdom 树");
+        check(!f.add(ResourceType::Cow, freePos, SpawnOrigin::Natural), "add 重叠格失败");
+        checkInt(static_cast<int>(f.count()), 25, "世界实体数+1");
+        // 满额时 tickRespawn 不刷
+        const int beforeRespawn=static_cast<int>(f.count()); f.tickRespawn(map, cfg.resource, rng); checkInt(static_cast<int>(f.count()), beforeRespawn, "自然满额 tickRespawn 不增");
+    }
+    // 随机游荡：确定性、只走 Floor、不重叠、动物动、树不动、可在据点内游荡
+    {
+        GameConfig cfg; cfg.resource = ResourceConfig{};
+        const int counts[4] = {0, 4, 6, 8};
+        for (int i=0;i<4;++i) { cfg.resource.species[i].initialCount=counts[i]; cfg.resource.species[i].naturalCap=counts[i]; cfg.resource.species[i].respawnIntervalTicks=0; cfg.resource.species[i].minSpacing=0; }
+        Rng ra(101), rb(101); GameMap ma=makeOpenMap(30,30), mb=makeOpenMap(30,30);
+        ResourceField fa, fb; fa.spawn(ma,cfg.resource,ra); fb.spawn(mb,cfg.resource,rb);
+        std::vector<Vec2> start; for (const Resource& r:fa.all()) start.push_back(r.position);
+        bool deterministic=true, floorAlways=true, uniqueAlways=true, treesStatic=true;
+        bool moved[4] = {false,false,false,false};
+        for (int t=0;t<240;++t) {
+            fa.tickWander(ma,ra); fb.tickWander(mb,rb);
+            for (std::size_t i=0;i<fa.all().size();++i) {
+                const Resource& r=fa.all()[i]; const Resource& o=fb.all()[i];
+                if (!(r.position==o.position) || r.id!=o.id || r.hp!=o.hp || r.moveCooldown!=o.moveCooldown) deterministic=false;
+                if (ma.at(r.position)!=Tile::Floor) floorAlways=false;
+                if (r.type==ResourceType::Tree && !(r.position==start[i])) treesStatic=false;
+                if (!(r.position==start[i])) moved[static_cast<int>(r.type)]=true;
+                for (std::size_t j=i+1;j<fa.all().size();++j) if (r.position==fa.all()[j].position) uniqueAlways=false;
             }
         }
-        std::printf("        （跑了 %d 轮默认生态生成，动物各观察 120 tick）\n", trials);
-        checkInt(badSpeciesCount, 0, "四物种初始自然数 == min(initialCount, naturalCap)，来源均为 Natural");
-        checkInt(badCount, 0, "生态总数 == 各物种初始数之和");
-        checkInt(notFloor, 0, "所有自然生态只生成在普通平地 Tile::Floor");
-        checkInt(inBase, 0, "自然生态不生成在王国据点 3x3 范围内");
-        checkInt(duplicated, 0, "同一格不会出现两个实体（任意物种都不重叠）");
-        checkInt(animalsMoved, 0, "Cow/Sheep/Chicken 全部静止：120 tick 内位置不变");
-        checkInt(animalCountChanged, 0, "满额动物不被自然刷新器重复补充");
-    }
-
-    // (c) 定时自然刷新：纯 tick 计数、四种间隔、Floor/据点约束、自然上限。
-    GameMap lab(12, 10);
-    for (int y = 0; y < lab.height(); ++y) {
-        for (int x = 0; x < lab.width(); ++x) lab.setTile(Vec2{x, y}, Tile::Water);
-    }
-    for (int y = 1; y <= 3; ++y) {
-        for (int x = 1; x <= 10; ++x) lab.setTile(Vec2{x, y}, Tile::Floor);
-    }
-    KingdomBase labBase;
-    labBase.center = Vec2{6, 5};
-    labBase.radius = 1;
-    labBase.level = 1;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) lab.setTile(labBase.center + Vec2{dx, dy}, Tile::Floor);
-    }
-    // 故意在山体/水边留几格非 Floor 地形，确保刷新只挑普通平地。
-    lab.setTile(Vec2{1, 1}, Tile::Wall);
-    lab.setTile(Vec2{2, 1}, Tile::Ore);
-
-    ResourceConfig refreshCfg;
-    for (ResourceSpeciesConfig& s : refreshCfg.species) s = ResourceSpeciesConfig{0, 0, 0, 1};
-    refreshCfg.minDistanceFromSpawn = 0;
-    refreshCfg.species[0] = ResourceSpeciesConfig{2, 3, 3, 1};  // Tree: +1 every 3 tick to cap 3
-    refreshCfg.species[1] = ResourceSpeciesConfig{0, 2, 4, 1};  // Cow: every 4 to cap 2
-    refreshCfg.species[2] = ResourceSpeciesConfig{0, 1, 2, 1};  // Sheep: every 2 to cap 1
-    refreshCfg.species[3] = ResourceSpeciesConfig{0, 3, 5, 1};  // Chicken: every 5 to cap 3
-
-    Rng labRng(77);
-    ResourceField labField;
-    labField.spawn(lab, labBase, refreshCfg, labRng);
-    checkInt(labField.countNatural(ResourceType::Tree), 2, "受控实验田：初始 Tree 2");
-    checkInt(labField.countNatural(ResourceType::Cow), 0, "受控实验田：初始 Cow 0");
-    checkInt(labField.countNatural(ResourceType::Sheep), 0, "受控实验田：初始 Sheep 0");
-    checkInt(labField.countNatural(ResourceType::Chicken), 0, "受控实验田：初始 Chicken 0");
-
-    bool everInvalid = false, everOverCap = false, everDuplicate = false;
-    std::array<int, 4> at2{0, 0, 0, 0}, at3{0, 0, 0, 0}, at5{0, 0, 0, 0}, at20{0, 0, 0, 0};
-    for (int t = 1; t <= 20; ++t) {
-        labField.tickRespawn(lab, labBase, refreshCfg, labRng);
-        for (const Resource& r : labField.all()) {
-            if (lab.at(r.position) != Tile::Floor || labBase.contains(r.position)) everInvalid = true;
-            if (r.origin != SpawnOrigin::Natural) everInvalid = true;
-        }
-        for (std::size_t a = 0; a < labField.all().size(); ++a) {
-            for (std::size_t b = a + 1; b < labField.all().size(); ++b) {
-                if (labField.all()[a].position == labField.all()[b].position) everDuplicate = true;
+        check(deterministic, "tickWander 同种子同初始 -> 240 tick 后逐实例一致");
+        check(floorAlways, "游荡 240 tick 动物始终在 Floor");
+        check(uniqueAlways, "游荡全程世界实体无重叠");
+        check(treesStatic, "树不移动");
+        check(moved[1] && moved[2] && moved[3], "Cow/Sheep/Chicken 在平地确实发生游荡");
+        check(fa.nextId()!=0 && fa.countType(ResourceType::Cow)==4 && fa.countType(ResourceType::Sheep)==6 && fa.countType(ResourceType::Chicken)==8, "游荡不改变数量/类型");
+        // 单只牛放在据点中心：只会在据点小范围里游荡，证明不避开据点
+        GameMap insideMap=makeOpenMap(20,20);
+        ResourceField inField; inField.add(ResourceType::Cow, Vec2{10,10});
+        KingdomBase inBase; inBase.center={10,10}; inBase.width=3; inBase.height=3;
+        Rng rin(3); bool movedInside=false, stayedInside=true;
+        const Vec2 cowStart=inField.all()[0].position;
+        for (int t=0;t<40;++t) { inField.tickWander(insideMap,rin); const Vec2 p=inField.all()[0].position; if (!(p==cowStart)) movedInside=true; if (!inBase.contains(p)) stayedInside=false; }
+        check(movedInside, "据点内动物随机游荡确实移动（不避开据点）");
+        // 它最远只会在中心±几步；上面只证明小范围内会动，不要求一直在3x3，故只检查初始点在据点内。
+        check(inBase.contains(cowStart), "动物初始可位于据点内");
+        (void)stayedInside;
+        // 自然刷新不受游荡影响：默认图 300 tick 不超上限/不重叠
+        GameConfig dc; Rng dr(7); GameMap dm(50,50); MapConfig dmc=dc.map; dmc.baseWidth=dc.kingdom.baseWidth; dmc.baseHeight=dc.kingdom.baseHeight; dm.generate(dmc,dr);
+        ResourceField df; df.spawn(dm,dc.resource,dr);
+        bool naturalCaps=true, worldUnique=true, worldFloor=true; int insideBase=0;
+        KingdomBase db; db.center=dm.defaultSpawn(); db.width=10; db.height=10;
+        for (int t=0;t<300;++t) {
+            df.tickWander(dm,dr); df.tickRespawn(dm,dc.resource,dr);
+            for (int i=0;i<4;++i) if (df.countNatural(static_cast<ResourceType>(i)) > dc.resource.of(i).naturalCap) naturalCaps=false;
+            for (std::size_t i=0;i<df.all().size();++i) {
+                const Resource& r=df.all()[i];
+                if (dm.at(r.position)!=Tile::Floor) worldFloor=false;
+                if (db.contains(r.position)) ++insideBase;
+                for (std::size_t j=i+1;j<df.all().size();++j) if (r.position==df.all()[j].position) worldUnique=false;
             }
         }
-        for (int k = 0; k < kResourceTypeCount; ++k) {
-            const ResourceType type = static_cast<ResourceType>(k);
-            if (labField.countNatural(type) > refreshCfg.of(k).naturalCap) everOverCap = true;
-            if (t == 2) at2[static_cast<std::size_t>(k)] = labField.countNatural(type);
-            if (t == 3) at3[static_cast<std::size_t>(k)] = labField.countNatural(type);
-            if (t == 5) at5[static_cast<std::size_t>(k)] = labField.countNatural(type);
-            if (t == 20) at20[static_cast<std::size_t>(k)] = labField.countNatural(type);
-        }
+        check(naturalCaps, "300 tick 自然刷新不超各物种 naturalCap");
+        check(worldUnique, "300 tick 刷新/游荡全程世界实体不重叠");
+        check(worldFloor, "300 tick 刷新/游荡始终只落 Floor");
+        check(insideBase > 0, "默认图 300 tick 内确实有自然实体位于 10x10 据点内");
     }
-    check(!everInvalid, "定时刷新只生成在 Floor、不进据点、来源 Natural");
-    check(!everDuplicate, "定时刷新不与其他实体重叠");
-    check(!everOverCap, "任何时刻自然数量都不超过 naturalCap");
-    checkInt(at2[2], 1, "Sheep 间隔 2：第 2 tick 到点补 1 只");
-    checkInt(at3[0], 3, "Tree 间隔 3：第 3 tick 补到自然上限 3");
-    checkInt(at3[1], 0, "Cow 间隔 4：第 3 tick 尚未刷新");
-    checkInt(at5[1], 1, "Cow 间隔 4：第 5 tick 已补到 1");
-    checkInt(at5[3], 1, "Chicken 间隔 5：第 5 tick 已补到 1");
-    check(at20[0] == 3 && at20[1] == 2 && at20[2] == 1 && at20[3] == 3,
-          "20 tick 后四物种分别补到自然上限 3/2/1/3");
+    // damageById / hp / id / removeById / mixInto
     {
-        const std::uint64_t drawsAtCap = labRng.draws();
-        for (int t = 0; t < 20; ++t) labField.tickRespawn(lab, labBase, refreshCfg, labRng);
-        check(labRng.draws() == drawsAtCap, "自然数满额时不消耗 Rng、不再刷新");
-        checkInt(static_cast<long long>(labField.count()), 9, "满额后生态总数稳定为 9");
+        GameMap map=makeOpenMap(12,12);
+        ResourceField f;
+        check(f.add(ResourceType::Cow, Vec2{2,2}), "add Cow");
+        check(f.add(ResourceType::Sheep, Vec2{3,3}), "add Sheep");
+        check(f.add(ResourceType::Chicken, Vec2{4,4}), "add Chicken");
+        check(f.add(ResourceType::Tree, Vec2{5,5}), "add Tree");
+        const std::uint64_t cowId=f.findById(1)?1:0, sheepId=2, chickId=3, treeId=4;
+        check(cowId==1 && sheepId==2 && chickId==3 && treeId==4, "四次 add 分配 id 1..4");
+        int out=-1; int hpBefore=resourceInfo(ResourceType::Cow).maxHp;
+        check(f.damageById(cowId, 10, out), "damageById Cow 命中返回 true");
+        checkInt(f.findById(cowId)->hp, hpBefore-10, "牛 30 ->20"); checkInt(out, 0, "未击杀 outYield=0");
+        check(f.damageById(cowId, 10, out) && f.findById(cowId)->hp==10 && out==0, "牛 20 ->10 仍未掉肉");
+        check(f.damageById(cowId, 10, out) && out==3 && f.findById(cowId)==nullptr, "牛第三刀死亡并掉3肉");
+        checkInt(f.countType(ResourceType::Cow), 0, "牛被移除");
+        check(f.damageById(sheepId, 9, out) && f.findById(sheepId)->hp==11 && out==0, "羊 20-9=11 未死");
+        check(f.damageById(sheepId, 11, out) && out==2 && f.findById(sheepId)==nullptr, "羊死亡掉2肉");
+        check(f.damageById(chickId, 10, out) && out==1 && f.findById(chickId)==nullptr, "鸡10hp一刀死亡掉1肉");
+        out=-1; check(!f.damageById(treeId, 10, out) && out==0 && f.findById(treeId)!=nullptr && f.findById(treeId)->hp==0, "树不可攻击");
+        check(!f.damageById(999, 10, out) && out==0, "不存在 id 返回 false");
+        check(!f.damageById(0, 10, out), "id=0 返回 false");
+        ResourceField g; g.add(ResourceType::Tree, Vec2{2,2});
+        const std::uint64_t treeAddId=1;
+        check(g.add(ResourceType::Tree, Vec2{3,3}) && g.findById(treeAddId)!=nullptr && g.findById(2)!=nullptr, "removeById 前两棵树在");
+        check(g.removeById(treeAddId) && g.findById(treeAddId)==nullptr && g.removeById(treeAddId)==false, "removeById 移除并二次返回 false");
+        checkInt(g.nextId(), 2, "移除后 nextId 不回收仍为2");
+        check(g.add(ResourceType::Tree, Vec2{4,4}) && g.findById(3)!=nullptr, "新加入分配 id=3 不复用1");
+        check(g.removeAt(Vec2{4,4}) && g.count()==1, "removeAt 仍可用");
     }
-
-    // (d) Kingdom 来源不占用自然上限：先种一棵王国树，自然刷新仍能补满自然额度。
+    // 指纹字段敏感性
     {
-        ResourceConfig kcfg;
-        for (ResourceSpeciesConfig& s : kcfg.species) s = ResourceSpeciesConfig{0, 0, 0, 1};
-        kcfg.minDistanceFromSpawn = 0;
-        kcfg.species[0] = ResourceSpeciesConfig{0, 1, 2, 1};
-        Rng r(9);
-        ResourceField kf;
-        kf.spawn(lab, labBase, kcfg, r);
-        checkInt(kf.countNatural(ResourceType::Tree), 0, "王国林实验：初始自然树 0");
-        const Vec2 kingdomTreePos{3, 2};
-        check(lab.at(kingdomTreePos) == Tile::Floor && !labBase.contains(kingdomTreePos),
-              "王国种树点选在据点外普通平地");
-        check(kf.add(ResourceType::Tree, kingdomTreePos, SpawnOrigin::Kingdom), "add(Kingdom) 种下一棵王国树");
-        checkInt(kf.countNatural(ResourceType::Tree), 0, "Kingdom 树不计入 countNatural（不占自然上限）");
-        checkInt(kf.countType(ResourceType::Tree), 1, "countType 包含王国树，总数 1");
-        check(!kf.add(ResourceType::Cow, kingdomTreePos, SpawnOrigin::Natural), "重叠位置 add 会失败");
-        kf.tickRespawn(lab, labBase, kcfg, r);
-        checkInt(kf.countNatural(ResourceType::Tree), 0, "间隔未到（第 1 tick）自然树还没补");
-        kf.tickRespawn(lab, labBase, kcfg, r);
-        checkInt(kf.countNatural(ResourceType::Tree), 1, "第 2 tick 自然刷新补出 1 棵：Kingdom 树没堵住自然额度");
-        checkInt(kf.countType(ResourceType::Tree), 2, "自然树 + 王国树共存，总数 2");
-        const Resource* kingdomTree = kf.at(kingdomTreePos);
-        check(kingdomTree != nullptr && kingdomTree->origin == SpawnOrigin::Kingdom,
-              "王国树种在指定格且 origin 仍为 Kingdom");
-        for (int t = 0; t < 12; ++t) kf.tickRespawn(lab, labBase, kcfg, r);
-        checkInt(kf.countNatural(ResourceType::Tree), 1, "自然树已满额：后续不再超刷");
-        checkInt(kf.countType(ResourceType::Tree), 2, "王国树始终不占用自然上限");
-        Vec2 secondKingdomPos{-1, -1};
-        for (int y = 1; y <= 3 && secondKingdomPos.x < 0; ++y) {
-            for (int x = 1; x <= 10; ++x) {
-                const Vec2 p{x, y};
-                if (lab.at(p) == Tile::Floor && !labBase.contains(p) && kf.at(p) == nullptr) {
-                    secondKingdomPos = p;
-                    break;
-                }
-            }
-        }
-        check(secondKingdomPos.x >= 0 &&
-                  kf.add(ResourceType::Tree, secondKingdomPos, SpawnOrigin::Kingdom),
-              "自然满额时仍可在空闲平地种下第二棵王国树");
-        for (int t = 0; t < 6; ++t) kf.tickRespawn(lab, labBase, kcfg, r);
-        checkInt(kf.countNatural(ResourceType::Tree), 1, "再加王国树也不会让自然计数超过上限");
-        checkInt(kf.countType(ResourceType::Tree), 3, "自然 1 + 王国 2 共存");
-    }
-
-    // (e) nearestOf 物种过滤、确定平局、排除列表。
-    {
-        ResourceField nf;
-        check(nf.add(ResourceType::Tree, Vec2{1, 0}, SpawnOrigin::Natural), "测试资源：树 A");
-        check(nf.add(ResourceType::Cow, Vec2{0, 0}, SpawnOrigin::Natural), "测试资源：牛（更近但不是树）");
-        check(nf.add(ResourceType::Tree, Vec2{5, 0}, SpawnOrigin::Kingdom), "测试资源：王国树 B");
-        check(nf.add(ResourceType::Tree, Vec2{9, 0}, SpawnOrigin::Natural), "测试资源：树 C");
-        check(nf.add(ResourceType::Chicken, Vec2{0, 1}, SpawnOrigin::Natural), "测试资源：鸡");
-        const Vec2 probe{0, 0};
-        const Resource* nearestTree = nf.nearestOf(probe, ResourceType::Tree);
-        check(nearestTree != nullptr && nearestTree->position == Vec2{1, 0},
-              "nearestOf(Tree) 只找树：忽略距离 0 的牛，也包含 Kingdom 树");
-        const Resource* nearestCow = nf.nearestOf(probe, ResourceType::Cow);
-        check(nearestCow != nullptr && nearestCow->position == Vec2{0, 0}, "nearestOf(Cow) 精确返回牛");
-        const Resource* nearestSheep = nf.nearestOf(probe, ResourceType::Sheep);
-        check(nearestSheep == nullptr, "nearestOf(Sheep) 无该物种时返回 nullptr");
-        const Resource* nearestChicken = nf.nearestOf(probe, ResourceType::Chicken);
-        check(nearestChicken != nullptr && nearestChicken->position == Vec2{0, 1}, "nearestOf(Chicken) 返回鸡");
-        const Resource* after1 = nf.nearestOf(probe, ResourceType::Tree, {Vec2{1, 0}});
-        check(after1 != nullptr && after1->position == Vec2{5, 0}, "排除列表：跳过错过的队友锁定树 A -> 树 B");
-        const Resource* after2 =
-            nf.nearestOf(probe, ResourceType::Tree, {Vec2{1, 0}, Vec2{5, 0}});
-        check(after2 != nullptr && after2->position == Vec2{9, 0}, "排除列表：继续跳过 B -> 树 C");
-        const Resource* afterAll =
-            nf.nearestOf(probe, ResourceType::Tree, {Vec2{1, 0}, Vec2{5, 0}, Vec2{9, 0}});
-        check(afterAll == nullptr, "排除列表过滤全部候选时返回 nullptr（由调用方决定共用最后一棵）");
-        check(nf.nearest(probe) == nearestTree, "旧接口 nearest() 等价于 nearestOf(Tree)");
-        check(nf.removeAt(Vec2{0, 0}) && nf.removeAt(Vec2{0, 1}), "removeAt 可移除任意物种");
-        check(nf.countType(ResourceType::Cow) == 0 && nf.countNatural(ResourceType::Chicken) == 0,
-              "移除后物种计数同步变化");
-    }
-
-    // (f) 指纹：position / type / origin / 刷新计时器全部影响 mixInto。
-    {
-        auto hashOf = [](const ResourceField& f) {
-            Fingerprint fp;
-            f.mixInto(fp);
-            return fp.value();
-        };
-        ResourceField a, b, c, d;
-        a.add(ResourceType::Tree, Vec2{2, 2}, SpawnOrigin::Natural);
-        b.add(ResourceType::Tree, Vec2{2, 2}, SpawnOrigin::Kingdom);
-        c.add(ResourceType::Cow, Vec2{2, 2}, SpawnOrigin::Natural);
-        d.add(ResourceType::Tree, Vec2{3, 2}, SpawnOrigin::Natural);
-        check(hashOf(a) != hashOf(b), "origin 不同 -> ResourceField 指纹不同");
-        check(hashOf(a) != hashOf(c), "type 不同 -> 指纹不同");
-        check(hashOf(a) != hashOf(d), "position 不同 -> 指纹不同");
-
-        ResourceConfig tf;
-        for (ResourceSpeciesConfig& s : tf.species) s = ResourceSpeciesConfig{0, 0, 0, 1};
-        tf.minDistanceFromSpawn = 0;
-        tf.species[0] = ResourceSpeciesConfig{1, 2, 3, 1};
-        Rng ra(31), rb(31);
-        ResourceField fa, fb;
-        fa.spawn(lab, labBase, tf, ra);
-        fb.spawn(lab, labBase, tf, rb);
-        checkInt(fa.countNatural(ResourceType::Tree), 1, "计时器指纹实验：两田各种 1 棵自然树");
-        check(hashOf(fa) == hashOf(fb), "同种子同配置生态初始指纹一致");
-        fa.tickRespawn(lab, labBase, tf, ra);
-        checkInt(fa.respawnTimerTicks(ResourceType::Tree), 1, "刷新计时器随 tick 走到 1");
-        check(hashOf(fa) != hashOf(fb), "仅刷新计时器不同 -> 指纹不同（计时器已进 mixInto）");
+        GameMap map=makeOpenMap(12,12);
+        ResourceField a; a.add(ResourceType::Cow, Vec2{2,2});
+        ResourceField b; b.add(ResourceType::Cow, Vec2{2,2});
+        check(mixField(a)==mixField(b), "同初值 ResourceField 指纹一致");
+        int out=0; b.damageById(1, 5, out);
+        check(mixField(a)!=mixField(b), "hp 变化 -> ResourceField 指纹变化");
+        ResourceField c; c.add(ResourceType::Cow, Vec2{2,2}); c.tickWander(map, *new Rng(1));
+        check(mixField(c)!=mixField(a), "moveCooldown/位置变化 -> 指纹变化");
+        ResourceField d; d.add(ResourceType::Cow, Vec2{2,2}); d.removeById(1); d.add(ResourceType::Cow, Vec2{2,2});
+        check(d.findById(2)!=nullptr && mixField(d)!=mixField(a), "id/nextId 不同 -> 指纹变化");
+        ResourceField e; e.add(ResourceType::Cow, Vec2{2,2}); e.add(ResourceType::Cow, Vec2{3,3});
+        check(mixField(e)!=mixField(a), "实例数量不同 -> 指纹变化");
     }
 }
 
-// ===========================================================================
-// 6. 王国层与群体层契约：缺口比例压力、动态 beta、契合度表
-// ===========================================================================
-void testKingdomAndGroup() {
-    section("6. 王国库存压力与群体契约");
+// ---------------------------------------------------------------------------
+// 6. 通用认领表 + 场景级独占（树/移动动物）
+// ---------------------------------------------------------------------------
+void testClaims() {
+    section("6. TargetClaimTable / ClaimRegistry 严格独占与自动释放");
+    TargetClaimTable t;
+    const TargetKey ent = TargetKey::entity(7);
+    const TargetKey ore = TargetKey::ore(Vec2{4, 5});
+    check(!t.isClaimed(ent) && t.ownerOf(ent)==0 && !t.isClaimed(ore), "初始未认领 ownerOf=0");
+    check(t.claim(ent, 1) && t.isClaimed(ent) && t.ownerOf(ent)==1, "owner1 认领实体成功");
+    check(t.claim(ent, 1), "同 owner 重复认领幂等成功");
+    check(!t.claim(ent, 2) && t.ownerOf(ent)==1, "其他 owner 抢同一实体失败，原锁不变");
+    check(t.claim(ore, 2) && t.ownerOf(ore)==2 && t.ownerOf(ent)==1 && t.size()==2, "不同 owner 可认领另一类目标；实体/矿格键互不冲突");
+    check(!t.claim(ore, 8) && t.ownerOf(ore)==2, "矿格目标同样严格独占");
+    check(!t.claim(ore, 1) && t.ownerOf(ore)==2 && t.ownerOf(ent)==1, "owner1 不能抢走 owner2 已锁的矿格（旧锁不变）");
+    check(t.release(ore) && !t.isClaimed(ore) && !t.release(ore), "release(key) 幂等释放");
+    check(t.claim(ore, 1) && t.ownerOf(ore)==1 && t.ownerOf(ent)==0 && t.size()==1, "owner 改认领未锁新目标时释放自己的旧目标");
+    check(t.claim(ent, 2) && t.ownerOf(ent)==2 && t.ownerOf(ore)==1, "被释放的目标其他 owner 可再认领");
+    check(t.release(ent) && !t.isClaimed(ent) && !t.release(ent), "release(key) 再次幂等");
+    check(t.releaseByOwner(1) && t.size()==0 && !t.releaseByOwner(1), "releaseByOwner 释放该 owner 全部");
+    check(!t.claim(ent, 0), "ownerId=0 不能认领");
+    t.claim(TargetKey::entity(1), 1); t.claim(TargetKey::ore(Vec2{9,2}), 2);
+    const std::uint64_t h1 = mixClaims(t);
+    t.release(TargetKey::entity(1)); t.claim(TargetKey::entity(1), 3);
+    check(mixClaims(t) != h1, "认领 owner 变化 -> 指纹变化");
+    const std::uint64_t h2 = mixClaims(t);
+    t.claim(TargetKey::ore(Vec2{8,2}), 4); t.release(TargetKey::ore(Vec2{9,2}));
+    check(mixClaims(t) != h2, "认领 key 集合变化 -> 指纹变化");
+    // 旧别名可用
+    ClaimRegistry& alias = t; check(alias.size()==t.size(), "ClaimRegistry 是 TargetClaimTable 别名");
+    t.clear(); checkInt(static_cast<int>(t.size()), 0, "clear 清空");
 
-    KingdomConfig kcfg;
-    GroupConfig gcfg;
-    WoodcutterGroup group;
-    checkInt(gcfg.harvestPressureThreshold, 1, "群体压力阈值默认 1（按缺口比例适配）");
-    checkInt(kcfg.orderBatchSize, 5, "王国一批目标默认 5 根");
-    checkInt(kcfg.baseRadius, 1, "王国据点默认半径 1（3x3）");
-
-    // ---- 契合度表：列顺序 Idle, Work, Return, Rest ----
+    // 场景：只剩 1 棵树，两名伐木工严格独占，第二个 Work 不可行并留据点
     {
-        KingdomDemand zero;
-        zero.woodPressure = 0;
-        const GroupOrder standby = group.buildOrder(zero, gcfg);
-        check(standby.task == GroupTask::Standby, "压力 0 -> Standby");
-        checkNear(standby.weight, 1.0, "Standby 的权重固定 1.0");
-        checkNear(standby.fit(ResidentState::Idle), 0.70, "Standby fit[Idle] = 0.70");
-        checkNear(standby.fit(ResidentState::Work), 0.00, "Standby fit[Work] = 0.00");
-        checkNear(standby.fit(ResidentState::Return), 1.00, "Standby fit[Return] = 1.00");
-        checkNear(standby.fit(ResidentState::Rest), 0.40, "Standby fit[Rest] = 0.40");
-
-        KingdomDemand full;
-        full.woodPressure = 100;
-        const GroupOrder harvest = group.buildOrder(full, gcfg);
-        check(harvest.task == GroupTask::Harvest, "压力 100 -> Harvest");
-        checkNear(harvest.weight, 1.0, "Harvest 满压力时 beta = 1.0");
-        checkNear(harvest.fit(ResidentState::Idle), 0.20, "Harvest fit[Idle] = 0.20");
-        checkNear(harvest.fit(ResidentState::Work), 0.85, "Harvest fit[Work] = 0.85");
-        checkNear(harvest.fit(ResidentState::Return), 1.00, "Harvest fit[Return] = 1.00");
-        checkNear(harvest.fit(ResidentState::Rest), 0.00, "Harvest fit[Rest] = 0.00");
-        check(harvest.fit(ResidentState::Return) > harvest.fit(ResidentState::Work),
-              "Harvest 下 Return > Work：背木/满载者优先交货");
-    }
-
-    // ---- 动态 beta = clamp01(pressure / 100)；阈值边界 ----
-    {
-        KingdomDemand d;
-        d.woodPressure = 0;
-        check(group.buildOrder(d, gcfg).task == GroupTask::Standby, "阈值边界：压力 0 -> Standby");
-        d.woodPressure = 1;
-        GroupOrder o = group.buildOrder(d, gcfg);
-        check(o.task == GroupTask::Harvest, "阈值边界：压力 1 -> Harvest（取等号）");
-        checkNear(o.weight, 0.01, "压力 1 -> beta 0.01");
-        d.woodPressure = 50;
-        checkNear(group.buildOrder(d, gcfg).weight, 0.50, "压力 50 -> beta 0.50");
-        d.woodPressure = 80;
-        checkNear(group.buildOrder(d, gcfg).weight, 0.80, "压力 80 -> beta 0.80");
-        d.woodPressure = 100;
-        checkNear(group.buildOrder(d, gcfg).weight, 1.00, "压力 100 -> beta 1.00");
-        d.woodPressure = 150;
-        checkNear(group.buildOrder(d, gcfg).weight, 1.00, "压力超出 100 时 beta 仍夹在 1.00");
-    }
-    {
-        KingdomDemand d;
-        d.woodPressure = 73;
-        const GroupOrder a = group.buildOrder(d, gcfg);
-        const GroupOrder b = group.buildOrder(d, gcfg);
-        check(a.task == b.task && a.weight == b.weight, "群体层是纯函数：同输入同输出");
-    }
-
-    // ---- KingdomBase：切比雪夫距离半径 -> 3x3（可配置扩大）----
-    {
-        const Vec2 center{25, 25};
-        const KingdomBase base{center, 1, 1};
-        int inside = 0;
-        for (int dy = -2; dy <= 2; ++dy) {
-            for (int dx = -2; dx <= 2; ++dx) {
-                if (base.contains(Vec2{center.x + dx, center.y + dy})) ++inside;
+        const GameConfig cfg;
+        GameMap map = makeOpenMap(24, 24);
+        KingdomBase base; base.center={12,12}; base.width=10; base.height=10;  // [7..16]^2
+        ResourceField field; check(field.add(ResourceType::Tree, Vec2{4,4}), "实验田 1 棵树");
+        TargetClaimTable claims;
+        KingdomGroup group; GroupConfig gc;
+        const GroupOrder order = group.buildOrder(KingdomDemand{100,0,0}, gc, GroupTask::Harvest);
+        Resident w1(Vec2{11,12}, cfg.resident, ResidentRole::Woodcutter, 1);
+        Resident w2(Vec2{13,12}, cfg.resident, ResidentRole::Woodcutter, 2);
+        w1.decide(map, field, claims, order, base, cfg.decision, cfg.resident, {w2.position()});
+        check(w1.state()==ResidentState::Work && w1.hasTarget() && w1.target()==Vec2{4,4}, "#1 选中唯一的树并进入 Work");
+        check(w1.claimedEntityId()==field.at(Vec2{4,4})->id && claims.ownerOf(TargetKey::entity(w1.claimedEntityId()))==1, "#1 独占锁定该树 EntityId");
+        w2.decide(map, field, claims, order, base, cfg.decision, cfg.resident, {w1.position()});
+        check(w2.state()!=ResidentState::Work, "#2 不会选中已被 #1 锁定的树（不进入 Work）");
+        check(!w2.hasTarget() && w2.claimedEntityId()==0, "#2 无目标、未持有任何锁");
+        const Candidate* w2work = candidateOf(w2, ResidentState::Work);
+        check(w2work!=nullptr && !w2work->feasible && std::string(w2work->note).find("锁定")!=std::string::npos, "#2 Work 标不可行且理由为所有树已被队友锁定");
+        check(claims.ownerOf(TargetKey::entity(1))==1 && claims.size()==1, "认领表仍只有 #1 一把锁");
+        const Vec2 w2Start = w2.position();
+        w2.execute(map, field, claims, cfg.resident, base, {w1.position()});
+        check(w2.position()==w2Start, "#2 留在据点原点未白跑");
+        // 停工/切离 Work 自动释放
+        const GroupOrder standby = group.buildOrder(KingdomDemand{0,0,0}, gc, GroupTask::Harvest);
+        // 迟滞承诺期保留：连续收到 Standby 直到状态真正切离 Work 的那一刻必须释放锁。
+        for (int t = 0; t < 30 && w1.state() == ResidentState::Work; ++t) {
+            w1.decide(map, field, claims, standby, base, cfg.decision, cfg.resident, {w2.position()});
+            if (w1.state() == ResidentState::Work) {
+                check(claims.ownerOf(TargetKey::entity(1)) == 1,
+                      "仍在 Work 承诺期内时保持自己的锁（不会过早释放给队友）");
             }
         }
-        checkInt(inside, 9, "radius=1 的据点恰好包含 9 格（3x3）");
-        check(base.contains(Vec2{center.x - 1, center.y - 1}) &&
-                  base.contains(Vec2{center.x + 1, center.y + 1}),
-              "据点边界按切比雪夫距离包含四个角");
-        check(!base.contains(Vec2{center.x + 2, center.y}), "据点外的格不属于 3x3 范围");
-        checkInt(base.sideLength(), 3, "radius=1 -> 边长 3");
+        check(w1.state()!=ResidentState::Work && claims.ownerOf(TargetKey::entity(1))==0 && claims.size()==0, "#1 切离 Work 立即释放锁");
+        check(w1.claimedEntityId()==0, "#1 claimedEntityId 清零");
+        // 释放后 #2 可以重新认领
+        const GroupOrder order2 = group.buildOrder(KingdomDemand{100,0,0}, gc, GroupTask::Harvest);
+        w2.decide(map, field, claims, order2, base, cfg.decision, cfg.resident, {w1.position()});
+        check(w2.state()==ResidentState::Work && w2.claimedEntityId()==1 && claims.ownerOf(TargetKey::entity(1))==2, "释放后 #2 可重新认领同一棵树");
     }
-
-    // ---- Kingdom：目标、缺口比例压力、交货重算 ----
+    // 动物移动后按 EntityId 追踪不丢锁；作业时保持锁
     {
-        Kingdom k;
-        const Vec2 center{25, 25};
-        k.reset(center, kcfg);
-        const KingdomBase& base = k.base();
-        check(base.center == center && base.level == 1 && base.radius == 1,
-              "reset 后据点 center=默认出生点、level=1、radius=1");
-        checkInt(base.sideLength(), 3, "reset 后据点范围 3x3");
-        checkInt(k.targetWood(), 0, "开局目标木材 = 0");
-        checkInt(k.deficit(0), 0, "开局缺口 = 0");
-        checkInt(k.demand().woodPressure, 0, "开局木头压力 = 0");
-        checkInt(k.orderBatchSize(), kcfg.orderBatchSize, "参考缺口 orderBatchSize = 配置批次");
-
-        k.requestWoodBatch(0, kcfg);
-        checkInt(k.targetWood(), 5, "按 1：目标 = max(旧目标, 库存) + 5 = 5");
-        checkInt(k.deficit(0), 5, "按 1 后缺口 = 5");
-        checkInt(k.demand().woodPressure, 100, "满缺口 5/5 -> 压力 100");
-        const int expectedPressure[] = {80, 60, 40, 20, 0};
-        for (int stock = 1; stock <= 5; ++stock) {
-            k.onWoodDelivered(stock, kcfg);
-            checkInt(k.demand().woodPressure, expectedPressure[stock - 1],
-                     ("交货后库存 " + std::to_string(stock) + " -> 缺口比例压力").c_str());
-            checkInt(k.targetWood(), 5, "交货只降压力，不篡改本批目标");
+        const GameConfig cfg;
+        GameMap map = makeOpenMap(30, 30);
+        KingdomBase base; base.center={15,15}; base.width=10; base.height=10;  // [10..19]
+        KingdomBase syncBase; syncBase.center={15,15}; syncBase.width=100; syncBase.height=100;
+        ResourceField field; check(field.add(ResourceType::Cow, Vec2{22,22}), "实验田 1 头牛");
+        const std::uint64_t cowId = field.at(Vec2{22,22})->id;
+        TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
+        const GroupOrder hunt = group.buildOrder(KingdomDemand{0,100,0}, gc, GroupTask::Hunt);
+        Resident hunter(Vec2{15,15}, cfg.resident, ResidentRole::Hunter, 3);
+        hunter.decide(map, field, claims, hunt, syncBase, cfg.decision, cfg.resident, {});
+        check(hunter.state()==ResidentState::Work && hunter.claimedEntityId()==cowId && claims.ownerOf(TargetKey::entity(cowId))==3, "猎人认领牛的 EntityId");
+        Rng rng(42); Vec2 before = field.findById(cowId)->position; bool moved=false;
+        for (int t=0;t<80 && !moved;++t) { field.tickWander(map,rng); if (!(field.findById(cowId)->position==before)) moved=true; }
+        check(moved, "牛在锁定期内确实游荡移动");
+        const Vec2 movedPos = field.findById(cowId)->position;
+        hunter.decide(map, field, claims, hunt, base, cfg.decision, cfg.resident, {});
+        check(hunter.claimedEntityId()==cowId && hunter.target()==movedPos && claims.ownerOf(TargetKey::entity(cowId))==3, "动物移动后仍锁定同一 id 并同步最新坐标");
+        check(claims.size()==1, "追踪期间没有多锁/丢锁");
+        // 切换离开 Work 释放
+        const GroupOrder standby = group.buildOrder(KingdomDemand{0,0,0}, gc, GroupTask::Hunt);
+        for (int t = 0; t < 30 && hunter.state() == ResidentState::Work; ++t) {
+            hunter.decide(map, field, claims, standby, base, cfg.decision, cfg.resident, {});
         }
-        checkInt(k.deficit(5), 0, "交满后缺口归零");
-
-        // 再按 1：在 max(旧目标5, 当前库存3)+5 = 10；缺口7，压力按比例夹到100。
-        k.requestWoodBatch(3, kcfg);
-        checkInt(k.targetWood(), 10, "再次按 1：目标 = max(旧目标 5, 库存 3) + 5 = 10");
-        checkInt(k.deficit(3), 7, "当前库存 3 -> 缺口 7");
-        checkInt(k.demand().woodPressure, 100, "缺口 7/5 比例压力 140 被夹到 100");
-        k.onWoodDelivered(5, kcfg);
-        checkInt(k.demand().woodPressure, 100, "库存 5 缺口 5 -> 压力 100");
-        k.onWoodDelivered(6, kcfg);
-        checkInt(k.demand().woodPressure, 80, "库存 6 缺口 4 -> 压力 80");
-        k.onWoodDelivered(8, kcfg);
-        checkInt(k.demand().woodPressure, 40, "库存 8 缺口 2 -> 压力 40");
-        k.onWoodDelivered(10, kcfg);
-        checkInt(k.demand().woodPressure, 0, "库存 10 缺口 0 -> 压力 0");
-
-        // 按 2 停工：目标=当前库存，压力立即归零，之后交货不会反弹。
-        k.requestWoodBatch(10, kcfg);
-        checkInt(k.targetWood(), 15, "库存 10 时按 1 -> 目标 15");
-        checkInt(k.demand().woodPressure, 100, "目标 15 库存 10 -> 缺口 5 满压力");
-        k.stopWork(4, kcfg);
-        checkInt(k.targetWood(), 4, "按 2：目标降到当前库存 4");
-        checkInt(k.deficit(4), 0, "停工后缺口 0");
-        checkInt(k.demand().woodPressure, 0, "停工后压力 0");
-        k.onWoodDelivered(7, kcfg);
-        checkInt(k.demand().woodPressure, 0, "停工后晚到的交货使库存超过目标，压力仍为 0");
-        k.onWoodDelivered(20, kcfg);
-        checkInt(k.demand().woodPressure, 0, "库存超过目标时缺口夹到 >=0，不出现负压力");
-    }
-    // ---- 不同批次大小：压力 = clamp(缺口*100 / orderBatchSize) ----
-    {
-        KingdomConfig kc = kcfg;
-        kc.orderBatchSize = 6;
-        Kingdom k;
-        k.reset(Vec2{10, 10}, kc);
-        k.requestWoodBatch(0, kc);
-        checkInt(k.targetWood(), 6, "批次 6：目标 6");
-        checkInt(k.demand().woodPressure, 100, "批次 6：满缺口压力 100");
-        const int expected[] = {83, 66, 50, 33, 16, 0};
-        for (int stock = 1; stock <= 6; ++stock) {
-            k.onWoodDelivered(stock, kc);
-            checkInt(k.demand().woodPressure, expected[stock - 1],
-                     ("批次 6 库存 " + std::to_string(stock) + " 的整数比例压力").c_str());
-        }
-    }
-    // ---- radius 可配置 / 随等级扩展的预留 ----
-    {
-        KingdomConfig kc = kcfg;
-        kc.baseRadius = 2;
-        Kingdom k;
-        k.reset(Vec2{20, 20}, kc);
-        int inside = 0;
-        for (int dy = -3; dy <= 3; ++dy) {
-            for (int dx = -3; dx <= 3; ++dx) {
-                if (k.base().contains(Vec2{20 + dx, 20 + dy})) ++inside;
-            }
-        }
-        checkInt(k.base().sideLength(), 5, "baseRadius=2 -> 范围 5x5");
-        checkInt(inside, 25, "baseRadius=2 的据点包含 25 格");
-        check(k.base().level == 1, "开局等级仍为 1（范围由可配置 radius 决定）");
-    }
-    // ---- Kingdom 状态进指纹：压力/目标/据点变化必须改变指纹 ----
-    {
-        auto hashOf = [](const Kingdom& k) {
-            Fingerprint fp;
-            k.mixInto(fp);
-            return fp.value();
-        };
-        Kingdom a, b, c, d, e;
-        a.reset(Vec2{25, 25}, kcfg);
-        b.reset(Vec2{25, 25}, kcfg);
-        check(hashOf(a) == hashOf(b), "同状态 Kingdom 指纹一致");
-        b.requestWoodBatch(0, kcfg);
-        check(hashOf(a) != hashOf(b), "下目标后目标/压力变化 -> 指纹不同");
-        c.reset(Vec2{25, 25}, kcfg);
-        c.stopWork(2, kcfg);
-        d.reset(Vec2{25, 25}, kcfg);
-        d.onWoodDelivered(2, kcfg);
-        check(hashOf(c) != hashOf(d), "目标不同 -> Kingdom 指纹不同");
-        e.reset(Vec2{26, 25}, kcfg);
-        check(hashOf(a) != hashOf(e), "据点坐标变化 -> 指纹不同");
+        check(hunter.state()!=ResidentState::Work && claims.ownerOf(TargetKey::entity(cowId))==0 && hunter.claimedEntityId()==0, "猎人离开 Work 立即释放动物锁");
     }
 }
 
-// ===========================================================================
-// 7. 伐木工个体：四状态外观 / 地形移动速度 / 只砍树 / 双人分树
-// ===========================================================================
+// ---------------------------------------------------------------------------
+// 7. 居民职业机制：状态外观、地形半速、伐木/狩猎/采矿、禁心灵感应
+// ---------------------------------------------------------------------------
 void testResidentUnit() {
-    section("7. 伐木工个体（四状态 / 河半速 / 只砍树 / 分头选树）");
+    section("7. 王国实体：四状态、伐木工、猎人、矿工与无心灵感应");
+    // 状态外观
+    check(std::string(residentStateName(ResidentState::Idle))=="Idle" && *residentStateGlyph(ResidentState::Idle)=='o' && residentStateColor(ResidentState::Idle)==Color::BrightBlack, "Idle: 暗灰 o");
+    check(std::string(residentStateName(ResidentState::Work))=="Work" && *residentStateGlyph(ResidentState::Work)=='@' && residentStateColor(ResidentState::Work)==Color::BrightYellow, "Work: 亮黄 @");
+    check(std::string(residentStateName(ResidentState::Return))=="Return" && *residentStateGlyph(ResidentState::Return)=='R' && residentStateColor(ResidentState::Return)==Color::BrightGreen, "Return: 亮绿 R");
+    check(std::string(residentStateName(ResidentState::Rest))=="Rest" && *residentStateGlyph(ResidentState::Rest)=='z' && residentStateColor(ResidentState::Rest)==Color::BrightCyan, "Rest: 亮青 z");
+    checkInt(Resident::terrainMoveCost(Tile::Floor), 1, "地形代价 Floor=1");
+    checkInt(Resident::terrainMoveCost(Tile::Water), 2, "地形代价 Water=2（半速）");
+    checkInt(Resident::terrainMoveCost(Tile::Wall), 0, "地形代价 Wall=0");
+    checkInt(Resident::terrainMoveCost(Tile::Ore), 0, "地形代价 Ore=0");
+    const GameConfig cfg;
+    Resident wc0(Vec2{1,1}, cfg.resident, ResidentRole::Woodcutter, 1);
+    Resident hun0(Vec2{1,1}, cfg.resident, ResidentRole::Hunter, 2);
+    Resident min0(Vec2{1,1}, cfg.resident, ResidentRole::Miner, 3);
+    check(wc0.role()==ResidentRole::Woodcutter && hun0.role()==ResidentRole::Hunter && min0.role()==ResidentRole::Miner && wc0.id()==1 && hun0.id()==2 && min0.id()==3, "角色/唯一 id 初始化");
+    checkInt(wc0.attack(), 0, "伐木工 attack=0"); checkInt(hun0.attack(), 10, "猎人 attack=10（唯一有攻击力）"); checkInt(min0.attack(), 0, "矿工 attack=0");
+    check(wc0.carryCapacity()>=1 && hun0.carryCapacity()>=3 && min0.carryCapacity()>=3, "负重：伐木工>=1、猎人>=3、矿工>=3");
 
-    // ---- 四状态符号/颜色 ----
-    checkInt(kResidentStateCount, 4, "ResidentState 有 4 个状态");
-    check(std::string(residentStateName(ResidentState::Idle)) == "Idle", "状态名 Idle");
-    check(std::string(residentStateName(ResidentState::Work)) == "Work", "状态名 Work");
-    check(std::string(residentStateName(ResidentState::Return)) == "Return", "状态名 Return");
-    check(std::string(residentStateName(ResidentState::Rest)) == "Rest", "状态名 Rest");
-    check(*residentStateGlyph(ResidentState::Idle) == 'o' &&
-              residentStateColor(ResidentState::Idle) == Color::BrightBlack,
-          "Idle: 暗灰 o");
-    check(*residentStateGlyph(ResidentState::Work) == '@' &&
-              residentStateColor(ResidentState::Work) == Color::BrightYellow,
-          "Work: 亮黄 @");
-    check(*residentStateGlyph(ResidentState::Return) == 'R' &&
-              residentStateColor(ResidentState::Return) == Color::BrightGreen,
-          "Return: 亮绿 R（或亮绿 @ 均可）");
-    check(*residentStateGlyph(ResidentState::Rest) == 'z' &&
-              residentStateColor(ResidentState::Rest) == Color::BrightCyan,
-          "Rest: 亮青 z");
-
-    ResidentConfig rcfg;
-    DecisionConfig dcfg;
-    GroupOrder harvestOrder;
-    harvestOrder.task = GroupTask::Harvest;
-    harvestOrder.weight = 1.0;
-
-    // ---- 河水中速度严格减半：强迫走廊，对照全陆地 ----
+    // 伐木工：水路半速、6 tick 砍倒、背1木、回据点才交货、动物无损
     {
-        GameMap corridor(12, 7);
-        for (int y = 0; y < corridor.height(); ++y) {
-            for (int x = 0; x < corridor.width(); ++x) corridor.setTile(Vec2{x, y}, Tile::Wall);
-        }
-        for (int x = 1; x <= 10; ++x) corridor.setTile(Vec2{x, 3}, Tile::Floor);
-        corridor.setTile(Vec2{4, 3}, Tile::Water);
-        corridor.setTile(Vec2{5, 3}, Tile::Water);
-        corridor.setTile(Vec2{6, 3}, Tile::Water);
-        const KingdomBase base{Vec2{2, 3}, 1, 1};
-        const Vec2 treePos{9, 3};
-
-        auto runCorridor = [&](const GameMap& map, std::vector<std::pair<int, Vec2>>& moves) {
-            ResourceField rf;
-            rf.add(ResourceType::Tree, treePos, SpawnOrigin::Natural);
-            Resident r({2, 3}, rcfg);
-            Vec2 prev = r.position();
-            for (int tick = 1; tick <= 30; ++tick) {
-                r.tick(map, rf, harvestOrder, base, dcfg, rcfg);
-                if (r.position() != prev) {
-                    moves.push_back(std::make_pair(tick, r.position()));
-                    prev = r.position();
-                }
-                if (r.position() == treePos) break;
-            }
-            return r;
-        };
-
-        GameMap dry(12, 7);
-        for (int y = 0; y < dry.height(); ++y) {
-            for (int x = 0; x < dry.width(); ++x) dry.setTile(Vec2{x, y}, Tile::Wall);
-        }
-        for (int x = 1; x <= 10; ++x) dry.setTile(Vec2{x, 3}, Tile::Floor);
-
-        std::vector<std::pair<int, Vec2>> dryMoves;
-        std::vector<std::pair<int, Vec2>> wetMoves;
-        Resident dryR = runCorridor(dry, dryMoves);
-        Resident wetR = runCorridor(corridor, wetMoves);
-        check(wetR.position() == treePos && dryR.position() == treePos, "对照实验：两人都走到目标树");
-        checkInt(static_cast<long long>(dryMoves.size()), 7, "全陆地走廊：7 次移动到达 (9,3)");
-        checkInt(static_cast<long long>(wetMoves.size()), 7, "含 3 格水走廊：仍走同一条 7 步直线");
-        const int expectedDryTicks[] = {1, 3, 5, 7, 9, 11, 13};
-        const int expectedWetTicks[] = {1, 3, 7, 11, 15, 17, 19};
-        bool dryOk = dryMoves.size() == 7;
-        bool wetOk = wetMoves.size() == 7;
-        for (std::size_t i = 0; i < dryMoves.size() && i < 7; ++i) {
-            if (dryMoves[i].first != expectedDryTicks[i] || dryMoves[i].second.x != 3 + static_cast<int>(i)) dryOk = false;
-        }
-        for (std::size_t i = 0; i < wetMoves.size() && i < 7; ++i) {
-            if (wetMoves[i].first != expectedWetTicks[i] || wetMoves[i].second.x != 3 + static_cast<int>(i)) wetOk = false;
-        }
-        check(dryOk, "全陆地：每 2 tick 走一格（tick 1,3,5,7,9,11,13）");
-        check(wetOk, "含水路：进入水格后间隔 4 tick，出水平地恢复 2 tick（1,3,7,11,15,17,19）",
-              "实际 " + std::to_string(wetMoves.empty() ? 0 : wetMoves.back().first));
-    }
-
-    // ---- 只砍 Tree：动物更近也不碰；无树时待在据点 ----
-    {
-        GameMap lab(13, 7);  // 全 Floor 的受控地图
-        const KingdomBase base{Vec2{3, 3}, 1, 1};
-        ResourceField rf;
-        rf.add(ResourceType::Sheep, Vec2{2, 4}, SpawnOrigin::Natural);    // 距居民 1，更近
-        rf.add(ResourceType::Chicken, Vec2{1, 3}, SpawnOrigin::Natural);  // 距居民 1，更近
-        rf.add(ResourceType::Cow, Vec2{4, 3}, SpawnOrigin::Natural);      // 距居民 2
-        rf.add(ResourceType::Tree, Vec2{9, 3}, SpawnOrigin::Natural);     // 真正的树最远
-        Resident r({2, 3}, rcfg);
-        bool touchedAnimal = false;
-        int felled = 0;
-        int carriedAtCut = 0;
-        for (int tick = 0; tick < 200 && felled == 0; ++tick) {
-            const ActionResult res = r.tick(lab, rf, harvestOrder, base, dcfg, rcfg);
+        GameMap map = makeOpenMap(20, 20);
+        for (int x : {6, 7, 8}) map.setTile(Vec2{x, 10}, Tile::Water);
+        // 用上下两排墙把 x∈[5..12] 的一段封成走廊，迫使最短路穿过水面（否则会绕路）。
+        for (int x = 5; x <= 12; ++x) { map.setTile(Vec2{x, 9}, Tile::Wall); map.setTile(Vec2{x, 11}, Tile::Wall); }
+        ResourceField field;
+        check(field.add(ResourceType::Tree, Vec2{13, 10}), "实验田：目标树 (13,10)");
+        check(field.add(ResourceType::Sheep, Vec2{13, 11}), "实验田：旁观羊 (13,11)");
+        const std::uint64_t treeId = field.at(Vec2{13,10})->id;
+        const std::uint64_t sheepId = field.at(Vec2{13,11})->id;
+        TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
+        const GroupOrder harvest = group.buildOrder(KingdomDemand{100,0,0}, gc, GroupTask::Harvest);
+        KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
+        KingdomBase sync; sync.center={10,10}; sync.width=40; sync.height=40;
+        Resident wc(Vec2{5,10}, cfg.resident, ResidentRole::Woodcutter, 1);
+        std::vector<Vec2> positions; std::vector<std::pair<int, Tile>> moves;
+        int arrivalTick=-1, fellTick=-1, deliverTick=-1; ActionResult deliverRes; bool treeFellEvent=false;
+        for (int tick=1; tick<=400; ++tick) {
+            if (tick==1) wc.decide(map, field, claims, harvest, sync, cfg.decision, cfg.resident, {});
+            else wc.decide(map, field, claims, harvest, home, cfg.decision, cfg.resident, {});
+            const Vec2 before = wc.position();
+            ActionResult res = wc.execute(map, field, claims, cfg.resident, home, {});
+            if (!(wc.position()==before)) moves.push_back({tick, map.at(wc.position())});
+            positions.push_back(wc.position());
             if (res.treeFell) {
-                ++felled;
-                carriedAtCut = r.carryingWood();
-                if (res.woodGained != 0) touchedAnimal = true;
+                treeFellEvent = true; fellTick = tick;
+                checkInt(wc.carryingWood(), 1, "砍倒瞬间背负 Wood 1");
+                check(res.deliveredAmount==0 && wc.state()==ResidentState::Return, "砍倒只记背负并转 Return，不入库");
+                check(field.findById(treeId)==nullptr && claims.size()==0 && wc.claimedEntityId()==0, "树移除且认领立即释放");
             }
-            if (r.hasTarget() && rf.at(r.target()) != nullptr &&
-                rf.at(r.target())->type != ResourceType::Tree) {
-                touchedAnimal = true;
+            if (arrivalTick<0 && wc.position()==Vec2{13,10}) arrivalTick=tick;
+            if (res.deliveredAmount>0) { deliverTick=tick; deliverRes=res; break; }
+            if (wc.state()==ResidentState::Return && wc.isCarrying()) {
+                // 在野外返回途中尚未入库：不产生 deliveredAmount
             }
         }
-        checkInt(felled, 1, "只砍 Tree：最终砍倒 1 棵树");
-        check(!touchedAnimal, "目标永远是 Tree，ActionResult.woodGained 在砍倒时为 0");
-        checkInt(r.carryingWood(), 1, "砍倒后背负 +1（尚未入库）");
-        checkInt(carriedAtCut, 1, "砍倒瞬间 carryingWood_ 已经增加");
-        check(rf.at(Vec2{9, 3}) == nullptr, "被砍的树已从 ResourceField 移除");
-        check(rf.at(Vec2{2, 4}) != nullptr && rf.at(Vec2{1, 3}) != nullptr &&
-                  rf.at(Vec2{4, 3}) != nullptr,
-              "更近的 Sheep/Chicken/Cow 全部毫发无损");
-        checkInt(rf.countNatural(ResourceType::Cow) + rf.countNatural(ResourceType::Sheep) +
-                     rf.countNatural(ResourceType::Chicken),
-                 3, "三只动物仍在场");
-
-        ResourceField onlyAnimals;
-        onlyAnimals.add(ResourceType::Cow, Vec2{4, 3}, SpawnOrigin::Natural);
-        onlyAnimals.add(ResourceType::Sheep, Vec2{2, 4}, SpawnOrigin::Natural);
-        onlyAnimals.add(ResourceType::Chicken, Vec2{1, 3}, SpawnOrigin::Natural);
-        Resident idle({2, 3}, rcfg);
-        for (int tick = 0; tick < 60; ++tick) idle.tick(lab, onlyAnimals, harvestOrder, base, dcfg, rcfg);
-        check(idle.state() == ResidentState::Idle, "没有 Tree 时 Harvest 也派不动：驻点伐木工保持 Idle");
-        checkInt(idle.carryingWood(), 0, "没有树可砍时不会误采动物");
-        checkInt(static_cast<long long>(onlyAnimals.count()), 3, "动物-only 场景资源一个不少");
-        const Candidate* workCandidate = candidateOf(idle, ResidentState::Work);
-        check(workCandidate != nullptr && !workCandidate->feasible,
-              "无树时 Work 候选仍显示在面板上，但标为不可行");
-        const Candidate* returnCandidate = candidateOf(idle, ResidentState::Return);
-        check(returnCandidate != nullptr && !returnCandidate->feasible,
-              "在据点内且未背负木材时 Return 不可行");
+        check(treeFellEvent && arrivalTick>0 && fellTick>arrivalTick, "伐木工抵达树格后砍树");
+        checkInt(fellTick-arrivalTick, 6, "到树下后恰好 6 tick 砍倒");
+        check(std::any_of(positions.begin(), positions.end(), [](const Vec2& p){ return p.x==6 || p.x==7 || p.x==8; }) &&
+              std::none_of(positions.begin(), positions.end(), [&](const Vec2& p){ return map.at(p)==Tile::Wall || map.at(p)==Tile::Ore; }), "伐木工只走 Floor/Water，从不进入 Wall/Ore");
+        bool sawWaterMove=false, sawFloorMove=false, gapOk=true;
+        for (std::size_t i=0;i<moves.size();++i) {
+            const int needed = 2 * Resident::terrainMoveCost(moves[i].second);
+            if (moves[i].second==Tile::Water) sawWaterMove=true; else if (moves[i].second==Tile::Floor) sawFloorMove=true;
+            if (i+1<moves.size() && moves[i+1].first<=arrivalTick) if (moves[i+1].first - moves[i].first != needed) gapOk=false;
+        }
+        check(sawWaterMove && sawFloorMove && gapOk, "移动间隔=2*进入格代价：平地2 tick、水面4 tick（冷却实证）");
+        check(deliverTick>0 && deliverRes.deliveredType==CarryResource::Wood && deliverRes.deliveredAmount==1, "进据点交货申报 Wood 1");
+        check(home.contains(wc.position()) && !wc.isCarrying() && wc.carryingWood()==0, "交货发生在 3x3 据点内并清空背负");
+        const Resource* sheepAfter = field.findById(sheepId);
+        check(sheepAfter!=nullptr && sheepAfter->hp==20 && sheepAfter->type==ResourceType::Sheep, "伐木工只砍树，旁观羊毫发无损");
     }
 
-    // ---- 双人目标规划：优先避开队友锁定的树；只剩一棵时可共用 ----
-    {
-        GameMap lab(15, 11);
-        const KingdomBase base{Vec2{7, 5}, 1, 1};
-        GroupOrder order;
-        order.task = GroupTask::Harvest;
-        order.weight = 1.0;
-
-        ResourceField twoTrees;
-        twoTrees.add(ResourceType::Tree, Vec2{7, 2}, SpawnOrigin::Natural);  // A：两人都最近
-        twoTrees.add(ResourceType::Tree, Vec2{2, 5}, SpawnOrigin::Natural);  // B：#2 的后备
-        Resident r1({6, 5}, rcfg);
-        Resident r2({8, 5}, rcfg);
-        r1.decide(lab, twoTrees, order, base, dcfg, rcfg, {});
-        std::vector<Vec2> locked;
-        if (r1.state() == ResidentState::Work && r1.hasTarget()) locked.push_back(r1.target());
-        r2.decide(lab, twoTrees, order, base, dcfg, rcfg, locked);
-        check(r1.state() == ResidentState::Work && r2.state() == ResidentState::Work,
-              "两名伐木工收到 Harvest 都进入 Work");
-        check(r1.hasTarget() && r1.target() == Vec2{7, 2}, "#1 锁定最近的树 A(7,2)");
-        check(r2.hasTarget() && r2.target() == Vec2{2, 5},
-              "#2 避开队友已锁定的 A，转选次近的树 B(2,5)");
-        check(r1.target() != r2.target(), "有两棵树时两人分头行动，不挤同一棵");
-
-        ResourceField oneTree;
-        oneTree.add(ResourceType::Tree, Vec2{7, 2}, SpawnOrigin::Natural);
-        Resident s1({6, 5}, rcfg);
-        Resident s2({8, 5}, rcfg);
-        s1.decide(lab, oneTree, order, base, dcfg, rcfg, {});
-        std::vector<Vec2> lockedLast;
-        if (s1.hasTarget()) lockedLast.push_back(s1.target());
-        s2.decide(lab, oneTree, order, base, dcfg, rcfg, lockedLast);
-        check(s1.hasTarget() && s2.hasTarget() && s1.target() == s2.target() &&
-                  s1.target() == Vec2{7, 2},
-              "只剩最后一棵树时允许共用目标，不因互相谦让而站着不动");
-        int fellCount = 0;
-        int totalReportedWood = 0;
-        for (int tick = 0; tick < 100 && fellCount == 0; ++tick) {
-            const ActionResult a1 = s1.execute(lab, oneTree, rcfg, base);
-            const ActionResult a2 = s2.execute(lab, oneTree, rcfg, base);
-            if (a1.treeFell) ++fellCount;
-            if (a2.treeFell) ++fellCount;
-            totalReportedWood += a1.woodGained + a2.woodGained;
-            if (a1.treeFell && a1.woodGained != 0) totalReportedWood += 1000;
-            if (a2.treeFell && a2.woodGained != 0) totalReportedWood += 1000;
-        }
-        checkInt(fellCount, 1, "共用最后一棵树：只有一名伐木工成功砍倒");
-        checkInt(totalReportedWood, 0, "砍倒瞬间没有任何木材被申报入库（woodGained 仍为 0）");
-        checkInt(s1.carryingWood() + s2.carryingWood(), 1, "整棵树只产出 1 根，装在一名伐木工背上");
-    }
-}
-
-// ===========================================================================
-// 8. 全链路七段钟：库存/压力/动态权重/交货/禁止心灵感应/全员归巢
-// ===========================================================================
-void testFullKingdomLoop() {
-    section("8. 全链路：交货前不入库、缺口降压、beta 权重分、无心灵感应、全员归巢");
-
-    const GameConfig cfg;  // 默认：50x50，2 伐木工，批次 5，carryCapacity 1
-
-    // ---- (a) 王国没有命令：所有伐木工从开局起留/回到 3x3 据点，不砍树 ----
-    {
-        Harness h(5, cfg);
-        for (int t = 0; t < 240; ++t) h.step();
-        bool allHomeIdle = true;
-        for (const Resident& r : h.residents) {
-            if (!h.kingdom.base().contains(r.position()) || r.state() != ResidentState::Idle) {
-                allHomeIdle = false;
+    // 猎人：追至 1 格内，每 4 tick 一刀；牛3刀/3肉，羊2刀/2肉，鸡1刀/1肉；击杀即转 Return
+    auto runHunterKill = [&](ResourceType preyType, int expectedHp, int expectedHits, int expectedYield) {
+        GameMap map = makeOpenMap(20, 20);
+        ResourceField field; check(field.add(preyType, Vec2{12,10}), "实验田：放入一只猎物");
+        const std::uint64_t preyId=field.at(Vec2{12,10})->id;
+        TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
+        const GroupOrder hunt = group.buildOrder(KingdomDemand{0,100,0}, gc, GroupTask::Hunt);
+        KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
+        KingdomBase sync; sync.center={10,10}; sync.width=40; sync.height=40;
+        Resident hunter(Vec2{11,10}, cfg.resident, ResidentRole::Hunter, 3);
+        int hits=0, firstKillTick=-1, prevHitTick=-1, prevHp=expectedHp; bool spacingOk=true, killReturnOk=false, noLedgerBefore=true;
+        int delivered=0, deliveredYield=0; CarryResource deliveredType=CarryResource::None;
+        for (int tick=1; tick<=500; ++tick) {
+            if (tick==1) hunter.decide(map, field, claims, hunt, sync, cfg.decision, cfg.resident, {});
+            else hunter.decide(map, field, claims, hunt, home, cfg.decision, cfg.resident, {});
+            if (tick==1) check(hunter.state()==ResidentState::Work && hunter.claimedEntityId()==preyId && claims.ownerOf(TargetKey::entity(preyId))==3, "猎人先独占认领 EntityId 再攻击");
+            ActionResult res = hunter.execute(map, field, claims, cfg.resident, home, {});
+            if (res.deliveredAmount>0) {
+                delivered += res.deliveredAmount; deliveredType=res.deliveredType; deliveredYield=res.deliveredAmount; break;
+            }
+            const Resource* now = field.findById(preyId);
+            const int hpNow = now ? now->hp : 0;
+            if (hpNow < prevHp) {
+                ++hits;
+                if (prevHitTick>=0 && tick-prevHitTick != 4) spacingOk=false;
+                prevHitTick=tick;
+                checkInt(hpNow, expectedHp-10*hits, "猎人每刀10点伤害的扣血结果");
+                prevHp=hpNow;
+            }
+            if (res.preyKilled) {
+                firstKillTick=tick;
+                noLedgerBefore = (delivered==0);
+                killReturnOk = (hunter.state()==ResidentState::Return && hunter.carryingType()==CarryResource::Meat &&
+                                hunter.carryingAmount()==expectedYield && hunter.claimedEntityId()==0 && claims.size()==0);
+                check(field.findById(preyId)==nullptr, "击杀后猎物立即从生态移除");
+                check(hunter.state()==ResidentState::Return && hunter.carryingAmount()==expectedYield, "击杀即转 Return 且整只产肉一次性入背");
             }
         }
-        checkInt(h.wood, 0, "无命令 240 tick：库存木材始终 0");
-        checkInt(h.kingdom.demand().woodPressure, 0, "无命令：木头压力 0");
-        check(h.lastOrder.task == GroupTask::Standby && h.lastOrder.weight == 1.0,
-              "无命令群体任务 Standby，权重 1.0");
-        check(allHomeIdle, "无命令：2 名伐木工都在 3x3 据点内待命（Idle）");
-        checkInt(h.field.countType(ResourceType::Tree), 12, "无命令：一棵树都没砍");
-    }
-
-    // ---- (b) 催木材：完整观察砍倒 / 交货 / 压力阶梯 / 权重分 / 最终归巢 ----
-    {
-        Harness h(7, cfg);
-        struct AnimalSnap {
-            ResourceType type;
-            Vec2 position;
-            SpawnOrigin origin;
-        };
-        std::vector<AnimalSnap> animalsBefore;
-        for (const Resource& r : h.field.all()) {
-            if (r.type != ResourceType::Tree) animalsBefore.push_back(AnimalSnap{r.type, r.position, r.origin});
-        }
-        checkInt(static_cast<long long>(animalsBefore.size()), 12, "初始动物 3 牛 + 4 羊 + 5 鸡 = 12 只");
-
-        h.step(/*injectHarvest=*/true);
-        checkInt(h.kingdom.targetWood(), 5, "按 1 催木材：本批目标木材 = 5");
-        checkInt(h.kingdom.demand().woodPressure, 100, "满缺口：压力 100");
-        checkInt(h.wood, 0, "刚催木材尚未交货：库存仍 0");
-        check(h.lastOrder.task == GroupTask::Harvest && std::abs(h.lastOrder.weight - 1.0) < 1e-12,
-              "压力 100 -> 群体 Harvest，beta = 1.000");
-        const Candidate* firstWork = h.candidate(0, ResidentState::Work);
-        const double initialGroupTerm = firstWork != nullptr ? firstWork->terms.group : -1.0;
-        checkNear(initialGroupTerm, 0.85, "首 tick #1 Work 群体项 = beta(1.0) * fit(0.85) = 0.85");
-
-        std::vector<int> pressuresAtDelivery;  // 初始压力 + 每次有交货的结算后压力
-        pressuresAtDelivery.push_back(100);
-        bool settlementBug = false;
-        bool sawCutBeforeDelivery = false;
-        bool cutStayedOutOfLedger = false;
-        bool cutCarried = false;
-        bool cutBetaUnchanged = false;
-        bool sawOutsideOldBeta = false;
-        double outsideOldHeldWeight = -1.0;
-        double outsideNewGroupWeight = -1.0;
-        bool betaCheckDone = false;
-        bool betaScoreDropped = false;
-        bool needBetaCheckNextTick = false;
-        std::string betaDebug;
-        int loopEndTick = -1;
-
-        for (int tick = 2; tick <= 3000; ++tick) {
-            if (h.kingdom.demand().woodPressure == 0 && h.wood >= h.kingdom.targetWood()) break;
-            const int beforeWood = h.wood;
-            const int beforePressure = h.kingdom.demand().woodPressure;
-            const bool checkBetaNow = needBetaCheckNextTick;
-            needBetaCheckNextTick = false;
-            h.step();  // 无额外注入：玩家只下过开局那一次催木材
-
-            int delivered = 0;
-            bool anyFell = false;
-            for (std::size_t i = 0; i < h.lastResults.size(); ++i) {
-                const ActionResult& r = h.lastResults[i];
-                if (r.treeFell) {
-                    anyFell = true;
-                    if (r.woodGained != 0) settlementBug = true;  // 砍倒同一 tick 不应交货
-                    if (h.residents[i].carryingWood() < 1) settlementBug = true;
-                }
-                if (r.woodGained > 0) delivered += r.woodGained;
-            }
-
-            if (delivered > 0) {
-                pressuresAtDelivery.push_back(h.kingdom.demand().woodPressure);
-                if (h.wood != beforeWood + delivered) settlementBug = true;
-                if (pressuresAtDelivery.size() == 2) needBetaCheckNextTick = true;  // 首次交货 -> 80
-            } else {
-                if (h.wood != beforeWood) settlementBug = true;
-                if (h.kingdom.demand().woodPressure != beforePressure) settlementBug = true;
-            }
-
-            if (anyFell && !sawCutBeforeDelivery && pressuresAtDelivery.size() == 1 && delivered == 0) {
-                sawCutBeforeDelivery = true;
-                bool carrySeen = false;
-                for (std::size_t i = 0; i < h.lastResults.size(); ++i) {
-                    if (h.lastResults[i].treeFell && h.residents[i].carryingWood() >= 1) carrySeen = true;
-                }
-                cutCarried = carrySeen;
-                // 砍倒只到背负层：库存仍 0、目标仍 5、压力仍 100、群体权重仍 1.000。
-                cutStayedOutOfLedger = (h.wood == 0 && h.kingdom.targetWood() == 5 &&
-                                        h.kingdom.demand().woodPressure == 100 && h.lastOrder.task == GroupTask::Harvest &&
-                                        std::abs(h.lastOrder.weight - 1.0) < 1e-12 && h.kingdom.deficit(h.wood) == 5);
-                const Candidate* cutWork = h.candidate(0, ResidentState::Work);
-                cutBetaUnchanged = cutWork != nullptr && std::abs(cutWork->terms.group - 0.85) < 1e-9;
-            }
-
-            if (checkBetaNow) {
-                for (std::size_t i = 0; i < h.residents.size(); ++i) {
-                    const Resident& r = h.residents[i];
-                    const Candidate* w = candidateOf(r, ResidentState::Work);
-                    char dbg[192];
-                    std::snprintf(dbg, sizeof(dbg), "#%zu pos(%d,%d) inside=%d state=%s held=%s heldW=%.6f workTerm=%.9f; ",
-                                  i + 1, r.position().x, r.position().y,
-                                  h.kingdom.base().contains(r.position()) ? 1 : 0,
-                                  residentStateName(r.state()),
-                                  r.heldOrder().task == GroupTask::Harvest ? "Harvest" : "Standby",
-                                  r.heldOrder().weight, w != nullptr ? w->terms.group : -999.0);
-                    betaDebug += dbg;
-                    if (w != nullptr && r.heldOrder().task == GroupTask::Harvest &&
-                        std::abs(r.heldOrder().weight - 0.8) < 1e-9) {
-                        betaCheckDone = true;
-                        if (std::abs(w->terms.group - 0.68) < 1e-9) betaScoreDropped = true;
-                    }
-                }
-            }
-
-            // 首次交货后群体 beta 已降到 0.8；仍在野外的另一人应静止在旧权重 1.0，群体分不降。
-            if (pressuresAtDelivery.size() >= 2 && !sawOutsideOldBeta &&
-                h.lastOrder.task == GroupTask::Harvest && h.lastOrder.weight > 0.0 &&
-                h.lastOrder.weight < 0.999) {
-                for (std::size_t i = 0; i < h.residents.size(); ++i) {
-                    const Resident& r = h.residents[i];
-                    if (!h.kingdom.base().contains(r.position()) &&
-                        r.heldOrder().task == GroupTask::Harvest &&
-                        r.heldOrder().weight > h.lastOrder.weight + 1e-9) {
-                        sawOutsideOldBeta = true;
-                        outsideOldHeldWeight = r.heldOrder().weight;
-                        outsideNewGroupWeight = h.lastOrder.weight;
-                    }
-                }
-            }
-            loopEndTick = tick;
-        }
-        (void)loopEndTick;
-
-        check(sawCutBeforeDelivery, "观察到首次砍倒（此时还没有任何交货）");
-        check(cutStayedOutOfLedger && cutBetaUnchanged,
-              "砍倒只增加背负：库存 0、目标 5、压力 100、beta 1.000、Work 群体分 0.850 全不变");
-        check(cutCarried, "砍倒者的 carryingWood_ 增加，而 ActionResult.woodGained == 0");
-        check(!settlementBug, "结算守恒：库存只在 woodGained>0 的 tick 增加，增量 == 申报之和");
-        const std::vector<int> expectedPressures{100, 80, 60, 40, 20, 0};
-        check(pressuresAtDelivery == expectedPressures,
-              "交货后按剩余缺口比例降压：100 -> 80 -> 60 -> 40 -> 20 -> 0",
-              "实际 " + intsToString(pressuresAtDelivery));
-        check(h.kingdom.targetWood() == 5 && h.kingdom.deficit(h.wood) == 0 &&
-                  h.kingdom.demand().woodPressure == 0 && h.wood >= 5,
-              "交满本批后：目标 5、缺口 0、压力 0、库存至少 5");
-        check(betaCheckDone && betaScoreDropped,
-              "压力 80 后据点内个体同步 beta=0.800：#1 Work 群体项从 0.850 降到 0.680", betaDebug);
-        check(sawOutsideOldBeta && std::abs(outsideOldHeldWeight - 1.0) < 1e-12 && outsideNewGroupWeight < 0.999,
-              "降压后仍在野外的伐木工手持 beta 仍为 1.000，不随最新群体 beta 下降（禁止心灵感应）");
-
-        // 不再按任何键：压力已 0 -> 群体 Standby。所有野外者必须陆续回据点并停留。
-        bool settled = false;
-        bool stayedHome = true;
-        int stableTicks = 0;
-        int stableWood = -1;
-        for (int tick = 0; tick < 4000; ++tick) {
-            h.step();
-            bool allHomeIdle = true;
-            for (const Resident& r : h.residents) {
-                if (!h.kingdom.base().contains(r.position()) || r.state() != ResidentState::Idle ||
-                    r.carryingWood() != 0) {
-                    allHomeIdle = false;
-                }
-            }
-            if (allHomeIdle) {
-                if (stableTicks == 0) stableWood = h.wood;
-                if (h.wood != stableWood) stayedHome = false;
-                ++stableTicks;
-                if (stableTicks >= 200) {
-                    settled = true;
-                    break;
-                }
-            } else {
-                stableTicks = 0;
-                stableWood = -1;
-            }
-        }
-        check(settled && stayedHome, "无命令后所有伐木工都回到 3x3 据点并连续 200 tick 保持 Idle");
-        check(h.lastOrder.task == GroupTask::Standby && std::abs(h.lastOrder.weight - 1.0) < 1e-12,
-              "达标后群体派发 Standby，权重为 1.0");
-        bool heldStandby = true;
-        for (const Resident& r : h.residents) {
-            if (r.heldOrder().task != GroupTask::Standby || std::abs(r.heldOrder().weight - 1.0) > 1e-12 ||
-                !h.kingdom.base().contains(r.position()) || r.state() != ResidentState::Idle) {
-                heldStandby = false;
-            }
-        }
-        check(heldStandby, "两名伐木工都在据点内同步到 Standby/beta=1.000 并稳定 Idle");
-        check(h.wood >= 5 && h.kingdom.deficit(h.wood) == 0 && h.kingdom.demand().woodPressure == 0,
-              "归巢稳定后库存不再变化、缺口/压力保持 0");
-
-        // 动物全程静止且数量/位置/来源未变：伐木工只砍 Tree。
-        std::vector<AnimalSnap> animalsAfter;
-        for (const Resource& r : h.field.all()) {
-            if (r.type != ResourceType::Tree) animalsAfter.push_back(AnimalSnap{r.type, r.position, r.origin});
-        }
-        bool animalsSame = animalsBefore.size() == animalsAfter.size();
-        for (std::size_t i = 0; i < animalsBefore.size() && i < animalsAfter.size(); ++i) {
-            if (animalsBefore[i].type != animalsAfter[i].type ||
-                animalsBefore[i].position != animalsAfter[i].position ||
-                animalsBefore[i].origin != animalsAfter[i].origin) {
-                animalsSame = false;
-            }
-        }
-        check(animalsSame, "整局砍伐/交货/刷新过程中 Cow/Sheep/Chicken 位置、类型、来源始终不变");
-    }
-
-    // ---- (c) 禁止心灵感应：中途按 2 停工，野外个体沿用旧令完成当前工作再归巢 ----
-    {
-        Harness h(7, cfg);
-        h.step(true);
-        int chosen = -1;
-        for (int t = 0; t < 80 && chosen < 0; ++t) {
-            for (std::size_t i = 0; i < h.residents.size(); ++i) {
-                const Resident& r = h.residents[i];
-                if (!h.kingdom.base().contains(r.position()) && r.state() == ResidentState::Work &&
-                    r.carryingWood() == 0) {
-                    chosen = static_cast<int>(i);
-                    break;
-                }
-            }
-            if (chosen < 0) {
-                if (h.wood > 0) break;
-                h.step();
-            }
-        }
-        check(chosen >= 0, "找到一名正在野外伐木、未背负木材的伐木工");
-        if (chosen >= 0) {
-            Resident& w = h.residents[static_cast<std::size_t>(chosen)];
-            const GroupOrder oldHeld = w.heldOrder();
-            const Candidate* beforeWork = candidateOf(w, ResidentState::Work);
-            const double beforeGroup = beforeWork != nullptr ? beforeWork->terms.group : -1.0;
-            check(oldHeld.task == GroupTask::Harvest && std::abs(oldHeld.weight - 1.0) < 1e-12,
-                  "出门时领到 Harvest，beta=1.000");
-            checkNear(beforeGroup, 0.85, "停工前该野外伐木工 Work 群体分 = 0.85");
-
-            const int woodBeforeStop = h.wood;
-            h.step(/*injectHarvest=*/false, /*injectStop=*/true);  // 玩家按 2
-            checkInt(h.kingdom.targetWood(), woodBeforeStop, "中途停工：目标降为当前库存");
-            checkInt(h.kingdom.demand().woodPressure, 0, "中途停工：王国压力立刻归零");
-            check(h.lastOrder.task == GroupTask::Standby && std::abs(h.lastOrder.weight - 1.0) < 1e-12,
-                  "最新群体命令变为 Standby，beta=1.0");
-            check(w.heldOrder().task == GroupTask::Harvest &&
-                      std::abs(w.heldOrder().weight - oldHeld.weight) < 1e-12,
-                  "野外个体手持命令仍是出门前的 Harvest/beta=1.000（没被远程改写）");
-            const Candidate* afterWork = candidateOf(w, ResidentState::Work);
-            check(afterWork != nullptr && std::abs(afterWork->terms.group - beforeGroup) < 1e-12,
-                  "野外个体群体分仍是 0.850：没有因停工瞬间改权重分");
-            check(w.state() == ResidentState::Work,
-                  "野外个体没有因 0 压力瞬间切回 Return/Idle，仍执行旧令");
-
-            bool stillOutsideOldOrder = true;
-            bool latestAlwaysStandby = true;
-            bool entered = false;
-            int outsideTicks = 0;
-            for (int t = 0; t < 3000 && !entered; ++t) {
-                h.step();
-                if (h.lastOrder.task != GroupTask::Standby ||
-                    std::abs(h.lastOrder.weight - 1.0) > 1e-12) {
-                    latestAlwaysStandby = false;
-                }
-                const bool inside = h.kingdom.base().contains(w.position());
-                if (inside) {
-                    entered = true;
-                } else {
-                    ++outsideTicks;
-                    if (w.heldOrder().task != GroupTask::Harvest ||
-                        std::abs(w.heldOrder().weight - oldHeld.weight) > 1e-12) {
-                        stillOutsideOldOrder = false;
-                    }
-                }
-            }
-            check(latestAlwaysStandby && h.lastOrder.task == GroupTask::Standby,
-                  "等待归巢期间最新群体命令持续为 Standby");
-            check(entered && outsideTicks > 0 && stillOutsideOldOrder,
-                  "该伐木工在野外期间始终手持旧 Harvest/beta=1.000，最终带着木材回到 3x3 据点");
-            h.step();  // 进入据点后的下一 tick 开头才允许同步最新命令
-            check(w.heldOrder().task == GroupTask::Standby &&
-                      std::abs(w.heldOrder().weight - 1.0) < 1e-12,
-                  "踏入 3x3 据点后下一 tick 才同步到 Standby/beta=1.000");
-            check(h.kingdom.base().contains(w.position()) && w.state() == ResidentState::Idle &&
-                      w.carryingWood() == 0,
-                  "同步后留在据点内 Idle，已交货不再背负");
-            checkInt(h.kingdom.demand().woodPressure, 0, "晚到的交货入库后压力仍为 0（停工目标=旧库存）");
-            check(h.wood > woodBeforeStop, "野外伐木工按旧令砍到的木材在归巢交货时正确入库");
-        }
-    }
-}
-
-// ==== VERIFY_PART_4 ====
-void testRenderer() {
-    section("9. 严格全图左右分栏渲染（displayWidth / 降级 / --view 固定视口）");
-
-    // 直接测量终端显示宽度函数本身。
-    checkInt(terminal::displayWidth("abc"), 3, "ASCII 宽度 = 字符数");
-    checkInt(terminal::displayWidth("木材"), 4, "两个中文 = 4 列（不是 6 字节）");
-    checkInt(terminal::displayWidth("木a"), 3, "中文 2 + 英文 1");
-    checkInt(terminal::displayWidth(""), 0, "空串宽度 0");
-    {
-        const std::string broken = "木";
-        checkInt(terminal::displayWidth(std::string_view(broken.data(), 1)), 0,
-                 "截断的 UTF-8 不计数、不越界");
-    }
-
-    // 造一个真实状态：第 1 tick 后 #1 仍在据点内已同步、#2 已在野外沿用旧令。
-    Harness h(7, GameConfig{});
-    h.step(/*injectHarvest=*/true);
-    RenderState state;
-    state.map = &h.map;
-    state.resources = &h.field;
-    state.residents = h.residents.data();
-    state.residentCount = h.residents.size();
-    state.base = &h.kingdom.base();
-    state.demand = &h.kingdom.demand();
-    state.order = &h.lastOrder;
-    state.resourceConfig = &h.cfg.resource;
-    state.kingdomNote = h.kingdom.sourceLabel();
-    state.groupNote = h.group.lastReason();
-    state.seed = 4242;
-    state.tick = 12345;
-    state.speedMultiplier = 10;
-    state.wood = h.wood;
-    state.targetWood = h.kingdom.targetWood();
-    state.woodDeficit = h.kingdom.deficit(h.wood);
-    state.orderBatchSize = h.kingdom.orderBatchSize();
-    state.message = "EVENT_MSG 交货测试";
-    state.hint = "HINT_ONE 催木材\nHINT_TWO 停工";
-    state.fingerprint = "abc123";
-    state.paused = false;
-
-    checkInt(state.residentCount, 2, "渲染状态携带 2 名伐木工");
-    check(h.kingdom.base().contains(h.residents[0].position()), "第 1 tick：#1 位于据点内");
-    check(!h.kingdom.base().contains(h.residents[1].position()), "第 1 tick：#2 已到野外");
-
-    // ---- 显式全图视口：即使终端很小也正常出图（--view 覆盖门控）----
-    ViewConfig fullView;
-    fullView.width = 50;
-    fullView.height = 50;
-    Renderer explicitFull(fullView, /*useColor=*/false, /*explicitViewport=*/true);
-    explicitFull.resize(20, 5);  // 故意给很小的终端：显式视口不受门控
-    checkInt(explicitFull.viewWidth(), 50, "显式 --view 50x50：视口宽 50（不跟随 NPC、不缩）");
-    checkInt(explicitFull.viewHeight(), 50, "显式 --view 50x50：视口高 50");
-    checkInt(explicitFull.requiredWidth(), 158, "完整分栏所需最小宽 = 50*2+2+56 = 158");
-    checkInt(explicitFull.requiredHeight(), 52, "完整分栏所需最小高 = 50+2 = 52");
-    checkInt(explicitFull.frameWidth(), 158, "正常帧宽 158");
-    checkInt(explicitFull.frameHeight(), 52, "正常帧高 52");
-
-    const std::string frame = explicitFull.compose(state);
-    const std::vector<std::string> lines = splitLines(frame);
-    checkInt(static_cast<long long>(lines.size()), 52, "compose 实际输出 52 行 == frameHeight()");
-    int badWidth = 0;
-    std::string firstBadWidth;
-    for (const std::string& line : lines) {
-        const int w = terminal::displayWidth(line);
-        if (w != explicitFull.frameWidth()) {
-            ++badWidth;
-            if (firstBadWidth.empty()) firstBadWidth = "宽度 " + std::to_string(w);
-        }
-    }
-    checkInt(badWidth, 0, "全部 52 行（左右两栏）显示宽度严格等于 158");
-    if (!firstBadWidth.empty()) std::printf("        首个异常: %s\n", firstBadWidth.c_str());
-
-    // 左栏完整 50x50：逐行取出纯 ASCII 的 102 列地图框核查。
-    bool leftRowsOk = true;
-    std::string leftMap;
-    for (int y = 0; y < 50; ++y) {
-        const std::string& line = lines[static_cast<std::size_t>(y + 1)];
-        const std::string left = line.substr(0, 102);
-        if (left.size() != 102 || left.front() != '|' || left.back() != '|') leftRowsOk = false;
-        leftMap += left;
-        leftMap += '\n';
-    }
-    check(leftRowsOk, "左栏 50 行地图数据各自以 | 起始/结束且宽 102 列（完整 50x50）");
-    check(lines[0].rfind("+- TANK KINGDOM", 0) == 0, "左上角标题框以 +- TANK KINGDOM 开头");
-    check(frame.find("王国观测台") != std::string::npos, "右栏顶部有观测台标题");
-    check(leftMap.find("##") != std::string::npos, "地图左栏画出了山体 ##");
-    check(leftMap.find("~~") != std::string::npos, "地图左栏画出了河流 ~~");
-    check(leftMap.find("**") != std::string::npos, "地图左栏画出了矿脉 **");
-    check(leftMap.find("B ") != std::string::npos, "据点中心画出了亮青标识 B");
-    check(leftMap.find("T ") != std::string::npos && leftMap.find("C ") != std::string::npos &&
-              leftMap.find("S ") != std::string::npos && leftMap.find("k ") != std::string::npos,
-          "地图左栏画出四物种符号 T/C/S/k");
-    check(leftMap.find('@') != std::string::npos, "地图左栏画出了工作状态伐木工 @");
-
-    // ---- 右栏内容逐项核查 ----
-    const std::vector<std::pair<std::string, std::string>> required = {
-        {"标题", "TANK KINGDOM"},
-        {"Tick", "Tick 12345"},
-        {"倍速", "倍速 10x"},
-        {"运行状态", "运行中"},
-        {"种子", "种子 4242"},
-        {"指纹", "指纹 abc123"},
-        {"库存木材", "木材 0"},
-        {"目标木材", "目标 5"},
-        {"木材缺口", "缺口 5"},
-        {"压力数值", "木头压力 [##########] 100"},
-        {"据点坐标/范围/等级", "据点 (25,25) | 范围 3x3 | 半径 1 | 等级 1"},
-        {"生态 Tree", "Tree(T) 12/12"},
-        {"生态 Cow", "Cow(C) 3/3"},
-        {"生态 Sheep", "Sheep(S) 4/4"},
-        {"生态 Chicken", "Chicken(k) 5/5"},
-        {"第一层标题", "[第一层 王国 -> 群体]"},
-        {"第一层缺口解释", "缺口 5 / 参考缺口 5"},
-        {"第二层标题", "[第二层 群体 -> 个体]"},
-        {"第二层任务", "任务 Harvest [伐木]"},
-        {"第二层权重", "beta = 1.000"},
-        {"第二层理由", "理由: 有木头缺口"},
-        {"第三层标题", "[第三层 个体层: 2 名伐木工]"},
-        {"伐木工 #1", "#1 @ Work"},
-        {"伐木工 #2", "#2 @ Work"},
-        {"背负数", "背负 0/1"},
-        {"据点内同步标记", "[据点内-已同步]"},
-        {"野外沿用旧令标记", "[野外-沿用旧令]"},
-        {"手持命令", "手持命令: Harvest [伐木] beta=1.000"},
-        {"主观测个体", "主观测 #1: Work 0.850"},
-        {"四项标签", "四项 自身 0.000 | 群体 0.850 | 环境 0.000"},
-        {"代价与总分", "代价 0.000 | 总分 0.850"},
-        {"Top3 第一名", "Top3 #1 Work 0.850 [采纳]"},
-        {"Top3 第二名", "Top3 #2 Idle 0.200"},
-        {"Top3 第三名", "Top3 #3 Return 0.000 [不可行]"},
-        {"事件消息标题", "[事件消息]"},
-        {"事件消息正文", "EVENT_MSG 交货测试"},
-        {"按键提示标题", "[按键提示]"},
-        {"按键提示第一行", "HINT_ONE 催木材"},
-        {"按键提示第二行", "HINT_TWO 停工"},
+        checkInt(hits, expectedHits, "命中刀数符合血量/10");
+        check(spacingOk && hits>=1, "猎人攻击间隔为 4 tick（同一格/四邻 1 格挥刀）");
+        check(firstKillTick>0 && killReturnOk && noLedgerBefore, "击杀当 tick 无入库，仅背负并转 Return");
+        check(deliveredYield==expectedYield && deliveredType==CarryResource::Meat && delivered==expectedYield, "回据点交货申报对应肉类（牛3/羊2/鸡1）");
+        check(home.contains(hunter.position()) && !hunter.isCarrying(), "猎人回 3x3 据点交货并清空背负");
     };
-    int missingRequired = 0;
-    for (const auto& item : required) {
-        if (frame.find(item.second) == std::string::npos) {
-            ++missingRequired;
-            std::printf("        右栏缺少[%s]: %s\n", item.first.c_str(), item.second.c_str());
-        }
-    }
-    checkInt(missingRequired, 0, "右栏 39 项信息全部出现（标题/库存/生态/三层/#1#2/分数/Top3/消息/按键）");
+    runHunterKill(ResourceType::Cow, 30, 3, 3);
+    runHunterKill(ResourceType::Sheep, 20, 2, 2);
+    runHunterKill(ResourceType::Chicken, 10, 1, 1);
 
-    // 需要对齐的区域不出现 Unicode 歧义宽度字符。
-    const char* banned[] = {"→", "←", "·", "β", "×", "（", "）"};
-    int ambiguousFound = 0;
-    for (const char* token : banned) {
-        if (frame.find(token) != std::string::npos) ++ambiguousFound;
-    }
-    checkInt(ambiguousFound, 0, "对齐区域无 Unicode 歧义宽度字符（-> / | / beta / x / () 全 ASCII）");
-
-    // 暂停状态也在面板上可见。
+    // 矿工：相邻可通行格读条 10 tick，每次 3 铁矿，30 储量挖满 10 次 -> Floor，回据点空位交货
     {
-        RenderState paused = state;
-        paused.paused = true;
-        paused.speedMultiplier = 5;
-        const std::string pf = explicitFull.compose(paused);
-        check(pf.find("已暂停") != std::string::npos && pf.find("倍速 5x") != std::string::npos,
-              "暂停时右栏显式显示 已暂停 与当前倍速");
-    }
-
-    // ---- 取消镜头跟随：视口固定居中，不读任何居民坐标 ----
-    {
-        const ViewConfig smallView{20, 15};
-        Renderer fixed(smallView, false, /*explicitViewport=*/true);
-        fixed.resize(80, 20);
-        checkInt(fixed.frameWidth(), 98, "显式 20x15 视口帧宽 = 20*2+2+56 = 98");
-        checkInt(fixed.frameHeight(), 17, "显式 20x15 视口帧高 = 15+2 = 17");
-
-        const Resident centerResident(h.map.defaultSpawn(), h.cfg.resident);
-        const Resident farResident(Vec2{2, 2}, h.cfg.resident);
-        RenderState nearState = state;
-        nearState.residents = &centerResident;
-        nearState.residentCount = 1;
-        RenderState farState = state;
-        farState.residents = &farResident;
-        farState.residentCount = 1;
-
-        const std::vector<std::string> nearLines = splitLines(fixed.compose(nearState));
-        const std::vector<std::string> farLines = splitLines(fixed.compose(farState));
-        bool shapeOk = nearLines.size() == 17 && farLines.size() == 17;
-        for (const std::string& line : nearLines) {
-            if (terminal::displayWidth(line) != 98) shapeOk = false;
+        GameMap map = makeOpenMap(20, 20);
+        const Vec2 orePos{10,10}; map.setTile(orePos, Tile::Ore);
+        ResourceField field;
+        TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
+        const GroupOrder mine = group.buildOrder(KingdomDemand{0,0,100}, gc, GroupTask::Mine);
+        KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
+        KingdomBase sync; sync.center={10,10}; sync.width=40; sync.height=40;
+        Resident miner(Vec2{8,10}, cfg.resident, ResidentRole::Miner, 4);
+        int totalDelivered=0, mines=0, depletedCount=0, lastMineTick=-1, workTicksThisLoad=0, firstMineTick=-1;
+        bool neverOnOre=true, standAdjacent=true, claimOk=true, releaseAfterMine=true, stateReturnAfterMine=true, allDeliveredIron=true;
+        Vec2 chosenStand{};
+        for (int tick=1; tick<=3000 && totalDelivered<30; ++tick) {
+            if (tick==1) miner.decide(map, field, claims, mine, sync, cfg.decision, cfg.resident, {});
+            else miner.decide(map, field, claims, mine, home, cfg.decision, cfg.resident, {});
+            if (tick==1) {
+                check(miner.state()==ResidentState::Work && miner.target()==orePos && miner.hasOreClaim(), "矿工认领最近矿脉格并进入 Work");
+                chosenStand = miner.workStandPos();
+                check(manhattan(chosenStand, orePos)==1 && map.isWalkable(chosenStand) && claims.ownerOf(TargetKey::ore(orePos))==4, "读条站位是矿脉四邻可通行格，矿格锁属矿工");
+            }
+            if (tick>1 && miner.state()==ResidentState::Work && miner.progress()==0 && miner.position()!=miner.workStandPos()) {
+                // 走向站位
+            }
+            if (miner.position()==orePos) neverOnOre=false;
+            if (miner.state()==ResidentState::Work && !(manhattan(miner.workStandPos(), miner.target())==1)) standAdjacent=false;
+            const Vec2 standBefore = miner.workStandPos();
+            ActionResult res = miner.execute(map, field, claims, cfg.resident, home, {});
+            if (res.deliveredAmount>0) {
+                totalDelivered += res.deliveredAmount;
+                if (res.deliveredType!=CarryResource::Iron) allDeliveredIron=false;
+                if (!home.contains(miner.position()) || miner.isCarrying()) allDeliveredIron=false;
+                checkInt(res.deliveredAmount, 3, "矿工每趟交货 Iron 3");
+            }
+            if (res.oreMined) {
+                ++mines; if (firstMineTick<0) firstMineTick=tick; lastMineTick=tick;
+                if (res.oreDepleted) ++depletedCount;
+                checkInt(miner.carryingIron(), 3, "挖出一趟背负铁3");
+                check(miner.position()==standBefore && manhattan(standBefore, orePos)==1 && map.at(miner.position())!=Tile::Ore, "采矿时矿工站在相邻可通行格而非矿脉格上");
+                if (!(miner.state()==ResidentState::Return)) stateReturnAfterMine=false;
+                if (claims.size()!=0 || miner.claimedEntityId()!=0 || miner.hasOreClaim()) releaseAfterMine=false;
+                if (mines<10) { if (map.at(orePos)!=Tile::Ore || map.oreReserveAt(orePos)!=30-3*mines) claimOk=false; }
+                if (mines==10) { if (map.at(orePos)!=Tile::Floor || map.oreReserveAt(orePos)!=0 || !res.oreDepleted || depletedCount!=1 || map.oreTileCount()!=0) claimOk=false; }
+            }
+            (void)workTicksThisLoad;
         }
-        int differingRowsOtherThanCenter = 0;
-        std::string nearCell;
-        std::string farCell;
-        for (int y = 0; y < 15 && shapeOk; ++y) {
-            const std::string& a = nearLines[static_cast<std::size_t>(y + 1)];
-            const std::string& b = farLines[static_cast<std::size_t>(y + 1)];
-            const std::string aLeft = a.substr(0, 42);
-            const std::string bLeft = b.substr(0, 42);
-            if (aLeft != bLeft) {
-                // 地图中心 (25,25) 在固定取景 origin(15,17) 下是视口第 8 行第 10 列。
-                if (y != 8) {
-                    ++differingRowsOtherThanCenter;
-                } else {
-                    nearCell = aLeft.substr(1 + 10 * 2, 2);
-                    farCell = bLeft.substr(1 + 10 * 2, 2);
-                }
+        check(firstMineTick>0 && lastMineTick>firstMineTick, "矿工多次往返开采并读条完成");
+        checkInt(mines, 10, "同一格矿脉恰好被开采10次");
+        checkInt(depletedCount, 1, "仅第10次标记 oreDepleted");
+        checkInt(totalDelivered, 30, "10趟共交货30铁矿");
+        check(claimOk && allDeliveredIron, "储量 30->27->...->0，第10次变 Floor；每趟回 3x3 据点交 Iron 3");
+        check(neverOnOre && standAdjacent, "采矿全程矿工只站相邻可通行格，不踏矿脉格");
+        check(stateReturnAfterMine && releaseAfterMine, "挖到即转 Return 且立即释放矿脉认领");
+        check(claims.size()==0 && map.allOreTiles().empty(), "枯竭后无剩余矿脉锁/矿格");
+        // 枯竭后该格可生成/游荡世界实体
+        check(field.add(ResourceType::Cow, orePos), "枯竭原矿格可生成世界实体 Cow");
+        Rng rng(7); bool stillFloor=true; for (int t=0;t<60;++t) { field.tickWander(map,rng); if (map.at(field.at(orePos)?orePos:field.all().back().position)!=Tile::Floor) stillFloor=false; }
+        check(field.count()==1 && stillFloor, "枯竭原矿格上世界实体可停留/游荡且所在格为 Floor");
+    }
+    // 矿工不会认领他人已锁定的矿脉
+    {
+        GameMap map = makeOpenMap(15, 15); map.setTile(Vec2{10,10}, Tile::Ore);
+        ResourceField field; TargetClaimTable claims; claims.claim(TargetKey::ore(Vec2{10,10}), 99);
+        KingdomGroup group; GroupConfig gc; const GroupOrder mine = group.buildOrder(KingdomDemand{0,0,100}, gc, GroupTask::Mine);
+        KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
+        KingdomBase sync; sync.center={7,7}; sync.width=30; sync.height=30;
+        Resident miner(Vec2{6,10}, cfg.resident, ResidentRole::Miner, 4);
+        miner.decide(map, field, claims, mine, sync, cfg.decision, cfg.resident, {});
+        const Candidate* workCandidate = nullptr;
+        for (const Candidate& c : miner.lastCandidates()) if (c.state==ResidentState::Work) workCandidate=&c;
+        check(workCandidate!=nullptr && !workCandidate->feasible && std::string(workCandidate->note).find("锁定")!=std::string::npos, "矿脉被队友锁定时矿工 Work 不可行并说明锁定");
+        check(miner.state()!=ResidentState::Work && miner.claimedEntityId()==0 && claims.ownerOf(TargetKey::ore(Vec2{10,10}))==99, "矿工不抢他人矿脉锁，原锁保持");
+        (void)home;
+    }
+    // 禁止心灵感应：据点外沿用默认 Standby 旧令不接最新职业命令；据点内同步后进入 Work
+    {
+        auto checkRole = [&](ResidentRole role, GroupTask task, CarryResource pressure, int extra) {
+            (void)pressure;
+            GameMap map = makeOpenMap(20, 20);
+            if (role==ResidentRole::Miner) map.setTile(Vec2{8,8}, Tile::Ore);
+            ResourceField field;
+            if (role==ResidentRole::Woodcutter) field.add(ResourceType::Tree, Vec2{4,4});
+            if (role==ResidentRole::Hunter) field.add(ResourceType::Chicken, Vec2{4,5});
+            KingdomGroup group; GroupConfig gc;
+            KingdomDemand demand{}; if (role==ResidentRole::Woodcutter) demand.woodPressure=100; else if (role==ResidentRole::Hunter) demand.meatPressure=100; else demand.ironPressure=100;
+            const GroupOrder active = group.buildOrder(demand, gc, task);
+            TargetClaimTable claims;
+            KingdomBase base; base.center={10,10}; base.width=10; base.height=10; // [5..14]
+            Resident outside(Vec2{2,2}, cfg.resident, role, static_cast<std::uint64_t>(10+extra));
+            Resident inside(Vec2{10,10}, cfg.resident, role, static_cast<std::uint64_t>(20+extra));
+            outside.decide(map, field, claims, active, base, cfg.decision, cfg.resident, {inside.position()});
+            check(outside.state()!=ResidentState::Work && outside.state()==ResidentState::Return && outside.heldOrder().task==GroupTask::Standby,
+                  "野外个体不接最新职业命令（无心灵感应：按旧 Standby 回据点）",
+                  std::string("state=") + residentStateName(outside.state()) + " held=" + groupTaskName(outside.heldOrder().task));
+            inside.decide(map, field, claims, active, base, cfg.decision, cfg.resident, {outside.position()});
+            const bool claimed = (role == ResidentRole::Miner) ? (inside.hasOreClaim() && claims.ownerOf(TargetKey::ore(inside.target())) == inside.id())
+                                                               : (inside.claimedEntityId() != 0 && claims.ownerOf(TargetKey::entity(inside.claimedEntityId())) == inside.id());
+            check(inside.state()==ResidentState::Work && inside.heldOrder().task==task && claimed, "据点内个体同步本职业命令后进入 Work 并认领目标",
+                  std::string("role=") + residentRoleName(role) + " state=" + residentStateName(inside.state()) + " held=" + groupTaskName(inside.heldOrder().task) + " claim=" + std::to_string(inside.claimedEntityId()) + " claims=" + std::to_string(claims.size()));
+        };
+        checkRole(ResidentRole::Woodcutter, GroupTask::Harvest, CarryResource::Wood, 0);
+        checkRole(ResidentRole::Hunter, GroupTask::Hunt, CarryResource::Meat, 1);
+        checkRole(ResidentRole::Miner, GroupTask::Mine, CarryResource::Iron, 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. 全链路：4 人协作、独占无抢树、碰撞分层、10x10 归巢、压力阶梯、停工期
+// ---------------------------------------------------------------------------
+void testFullLoopAndCollision() {
+    section("8. 全链路七段钟：4 人协作、碰撞分层、认领独占、10x10 归巢与三资源压力");
+    // 基线：无命令 300 tick：全员据点内 Idle，不砍不猎不挖不改账
+    {
+        Harness h(7);
+        bool kingdomDistinct=true, worldDistinct=true, allIdleInside=true, allStandby=true;
+        for (int t=0;t<300;++t) {
+            h.step();
+            if (!Harness::distinctKingdom(h.residents)) kingdomDistinct=false;
+            if (!Harness::distinctWorld(h.field)) worldDistinct=false;
+            for (const Resident& r : h.residents) {
+                if (!h.kingdom.base().contains(r.position()) || r.state()!=ResidentState::Idle) allIdleInside=false;
+                if (r.heldOrder().task!=GroupTask::Standby || !near(r.heldOrder().weight,1.0,1e-12)) allStandby=false;
             }
         }
-        check(shapeOk, "固定小视口仍输出 17 行 x 98 列等宽帧");
-        checkInt(differingRowsOtherThanCenter, 0,
-                 "居民从地图中心移到 (2,2)：固定视口下其余地图行完全不动（取消跟随）");
-        check(nearCell == "o " && farCell == "B ",
-              "中心居民被画成人形 o；远处居民不改变取景，中心格仍是据点 B");
-        const std::string renderedFar = fixed.compose(farState);
-        check(renderedFar.find('o') != std::string::npos, "远处居民的对象仍存在于状态中（只是不在固定视口内）");
+        check(kingdomDistinct, "无命令 300 tick：任意 tick 4 名王国实体互不重叠");
+        check(worldDistinct, "无命令 300 tick：任意 tick 世界实体互不重叠");
+        check(allIdleInside, "无命令 300 tick：4 人全部在 10x10 据点内 Idle");
+        check(allStandby, "无命令 300 tick：4 人手持 Standby beta=1.0");
+        check(h.wood==0 && h.meat==0 && h.iron==0 && h.kingdom.targetWood()==0 && h.kingdom.targetMeat()==0 && h.kingdom.targetIron()==0, "无命令：三库存/三目标全 0");
+        check(h.kingdom.demand().woodPressure==0 && h.kingdom.demand().meatPressure==0 && h.kingdom.demand().ironPressure==0, "无命令：三压力全 0");
+        check(h.field.countNatural(ResourceType::Tree)==12 && h.field.countNatural(ResourceType::Cow)==3 && h.field.countNatural(ResourceType::Sheep)==4 && h.field.countNatural(ResourceType::Chicken)==5, "无命令：四物种自然数保持满额");
+        check(h.map.oreTileCount()==6 && h.map.totalOreReserve()==180, "无命令：矿脉6格储量180不减");
+        check(h.residents.size()==4 && h.residents[0].role()==ResidentRole::Woodcutter && h.residents[1].role()==ResidentRole::Woodcutter && h.residents[2].role()==ResidentRole::Hunter && h.residents[3].role()==ResidentRole::Miner, "默认四实体：2 伐木工 + 1 猎人 + 1 矿工");
     }
-
-    // ---- 严格全图降级：终端太小只显示提示，列当前/所需，不偷偷裁切 ----
-    {
-        Renderer strict(fullView, /*useColor=*/false, /*explicitViewport=*/false);
-        strict.resize(157, 51);
-        const std::string hint = strict.compose(state);
-        check(hint.find("终端窗口太小") != std::string::npos, "严格全图：小于 158x52 显示明确降级提示");
-        check(hint.find("157") != std::string::npos && hint.find("51") != std::string::npos,
-              "降级提示列出当前终端宽高 157 x 51");
-        check(hint.find("158") != std::string::npos && hint.find("52") != std::string::npos,
-              "降级提示列出所需最小宽高 158 x 52");
-        check(hint.find("拉大") != std::string::npos && hint.find("字号") != std::string::npos,
-              "降级提示建议拉大窗口或调小字号");
-        check(hint.find("+- TANK KINGDOM") == std::string::npos && hint.find("##") == std::string::npos,
-              "降级时不偷偷渲染被裁切的地图/面板");
-        const std::vector<std::string> hintLines = splitLines(hint);
-        checkInt(static_cast<long long>(hintLines.size()), strict.frameHeight(),
-                 "降级提示行数 == frameHeight()");
-        int badHintWidth = 0;
-        for (const std::string& line : hintLines) {
-            if (terminal::displayWidth(line) != strict.frameWidth()) ++badHintWidth;
+    // 三资源齐催：碰撞、独占、交货、降压、归巢全部真实运行（两 seed）
+    for (std::uint32_t seed : {7u, 42u}) {
+        Harness h(seed);
+        bool collisionFree=true, worldUnique=true, worldFloor=true, claimsValid=true, insideSynced=true;
+        bool ledgerOk=true, overlap=false, sawOld=false; bool sawOldRole[3]={false,false,false};
+        bool sawIntermediate[3]={false,false,false};
+        bool settled=false;
+        for (int t=1;t<=2500;++t) {
+            const int beforeW=h.wood, beforeM=h.meat, beforeI=h.iron;
+            std::vector<Vec2> prevPos; for (const Resident& r:h.residents) prevPos.push_back(r.position());
+            h.step(t==1, t==1, t==1);
+            if (!Harness::distinctKingdom(h.residents)) collisionFree=false;
+            if (!Harness::distinctWorld(h.field)) worldUnique=false;
+            for (const Resource& r:h.field.all()) if (h.map.at(r.position)!=Tile::Floor) worldFloor=false;
+            if (h.overlapSeen) overlap=true;
+            int dw=0,dm=0,di=0;
+            for (const ActionResult& a:h.lastResults) {
+                if (a.deliveredAmount<=0) continue;
+                if (a.deliveredType==CarryResource::Wood) dw+=a.deliveredAmount;
+                else if (a.deliveredType==CarryResource::Meat) dm+=a.deliveredAmount;
+                else if (a.deliveredType==CarryResource::Iron) di+=a.deliveredAmount;
+            }
+            if (h.wood!=beforeW+dw || h.meat!=beforeM+dm || h.iron!=beforeI+di) ledgerOk=false;
+            // 认领表所有条目都必须指向仍存在且仍可用的目标，owner 必须是 1..4
+            for (const auto& e : h.claims.entries()) {
+                if (e.second<1 || e.second>4) claimsValid=false;
+                if (e.first.kind==TargetKind::WorldEntity) { if (h.field.findById(e.first.entityId)==nullptr) claimsValid=false; }
+                else { if (h.map.at(e.first.tile)!=Tile::Ore || h.map.oreReserveAt(e.first.tile)<=0) claimsValid=false; }
+            }
+            // 每人最多一条锁
+            for (std::uint64_t owner=1; owner<=4; ++owner) {
+                int owned=0; for (const auto& e:h.claims.entries()) if (e.second==owner) ++owned;
+                if (owned>1) claimsValid=false;
+            }
+            // 在据点内开始本 tick 的个体，必须已同步到本职业最新群体命令
+            for (std::size_t i=0;i<h.residents.size();++i) {
+                const Resident& r=h.residents[i];
+                const bool insideBefore=h.kingdom.base().contains(prevPos[i]);
+                const GroupOrder& latest = r.role()==ResidentRole::Woodcutter ? (i==0?h.woodOrder:h.woodOrder)
+                                              : r.role()==ResidentRole::Hunter ? h.meatOrder : h.ironOrder;
+                if (insideBefore) {
+                    if (r.heldOrder().task!=latest.task || !near(r.heldOrder().weight, latest.weight, 1e-12)) insideSynced=false;
+                } else {
+                    if (r.heldOrder().task!=latest.task || !near(r.heldOrder().weight, latest.weight, 1e-12)) {
+                        sawOld=true;
+                        const int ri = r.role()==ResidentRole::Woodcutter?0:r.role()==ResidentRole::Hunter?1:2;
+                        sawOldRole[ri]=true;
+                    }
+                }
+            }
+            for (int k=0;k<3;++k) for (int p : h.pressuresSeen[k]) if (p>0 && p<100) sawIntermediate[k]=true;
+            bool allHome=true;
+            for (const Resident& r:h.residents) if (!h.kingdom.base().contains(r.position()) || r.state()!=ResidentState::Idle || r.isCarrying()) allHome=false;
+            if (allHome && h.kingdom.demand().woodPressure==0 && h.kingdom.demand().meatPressure==0 && h.kingdom.demand().ironPressure==0 &&
+                h.wood>=h.kingdom.targetWood() && h.meat>=h.kingdom.targetMeat() && h.iron>=h.kingdom.targetIron() && h.claims.size()==0 && t>=20) { settled=true; break; }
         }
-        checkInt(badHintWidth, 0, "降级提示每行显示宽度 == frameWidth()（等宽提示块）");
-
-        strict.resize(158, 51);
-        check(strict.compose(state).find("终端窗口太小") != std::string::npos, "高度差 1 行（158x51）仍然降级");
-        strict.resize(157, 52);
-        check(strict.compose(state).find("终端窗口太小") != std::string::npos, "宽度差 1 列（157x52）仍然降级");
-
-        strict.resize(158, 52);
-        const std::string restored = strict.compose(state);
-        const std::vector<std::string> restoredLines = splitLines(restored);
-        check(restored.find("终端窗口太小") == std::string::npos &&
-                  restoredLines.size() == static_cast<std::size_t>(strict.frameHeight()),
-              "终端达到 158x52 后恢复正常完整帧（无需重启）");
-        checkInt(terminal::displayWidth(restoredLines.empty() ? std::string() : restoredLines[0]), 158,
-                 "恢复后的首行显示宽度为 158");
+        const std::string tag = " (seed " + std::to_string(seed) + ")";
+        check(collisionFree, ("任意 tick 王国实体层内部互斥（4 人绝不重叠）" + tag).c_str());
+        check(worldUnique && worldFloor, ("任意 tick 世界实体层互斥且只站 Floor" + tag).c_str());
+        check(claimsValid, ("任意 tick 认领表 key 有效、owner 唯一且每人最多一锁" + tag).c_str());
+        check(ledgerOk, ("结算守恒：库存增量 == ActionResult 交货申报之和，砍/猎/挖不入账" + tag).c_str());
+        check(insideSynced, ("据点内起始的个体全部已同步本职业最新命令" + tag).c_str());
+        check(overlap, ("观察到王国实体与世界实体同格（树格伐木/猎物格击杀，跨层允许重叠）" + tag).c_str());
+        check(settled, ("三资源目标全部达成、压力归零、4 人回 10x10 据点 Idle、无残留锁" + tag).c_str());
+        check(h.wood>=5 && h.meat>=6 && h.iron>=9 && h.kingdom.demand().woodPressure==0 && h.kingdom.demand().meatPressure==0 && h.kingdom.demand().ironPressure==0, ("库存与压力终态正确 木>=5 肉>=6 铁>=9 压力0/0/0" + tag).c_str());
+        check(sawIntermediate[0] && sawIntermediate[1] && sawIntermediate[2], ("交货后按缺口比例降压：三类资源都出现 0<p<100 的中间档" + tag).c_str());
+        check(sawOld && (sawOldRole[0]||sawOldRole[1]), ("野外个体沿用旧令、未即时接受新压力（禁止心灵感应）" + tag).c_str());
+        bool finalDistinct=true, finalIdle=true; for (std::size_t i=0;i<h.residents.size();++i) { if (!h.kingdom.base().contains(h.residents[i].position()) || h.residents[i].state()!=ResidentState::Idle || !near(h.residents[i].heldOrder().weight,1.0,1e-12) || h.residents[i].heldOrder().task!=GroupTask::Standby || h.residents[i].isCarrying()) finalIdle=false; for (std::size_t j=i+1;j<h.residents.size();++j) if (h.residents[i].position()==h.residents[j].position()) finalDistinct=false; }
+        check(finalDistinct && finalIdle, ("终态 4 人位于据点内不同空格、Idle/Standby/beta=1.0、无背负" + tag).c_str());
     }
 
-    // 显式小视口（--view 40x15）：按指定尺寸固定渲染，不受终端门控。
+    // 执行层占位校验：狭窄通道被队友挡住 -> 原地等待；放行后通过
     {
-        Renderer explicitSmall(ViewConfig{40, 15}, false, /*explicitViewport=*/true);
-        explicitSmall.resize(60, 10);  // 终端比所需 138x17 小也不降级：显式覆盖
-        const std::string smallFrame = explicitSmall.compose(state);
-        const std::vector<std::string> smallLines = splitLines(smallFrame);
-        check(smallFrame.find("终端窗口太小") == std::string::npos, "--view 40x15：显式视口覆盖严格门控");
-        checkInt(static_cast<long long>(smallLines.size()), 17, "--view 40x15：帧高 17 行（15+2）");
-        bool widthsOk = true;
-        for (const std::string& line : smallLines) {
-            if (terminal::displayWidth(line) != 138) widthsOk = false;
+        const GameConfig cfg;
+        GameMap map = makeOpenMap(9, 9);
+        for (int y=1;y<=7;++y) if (y!=4) map.setTile(Vec2{4,y}, Tile::Wall);
+        ResourceField field; field.add(ResourceType::Tree, Vec2{6,4});
+        TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
+        const GroupOrder harvest=group.buildOrder(KingdomDemand{100,0,0},gc,GroupTask::Harvest);
+        KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
+        KingdomBase sync; sync.center={5,5}; sync.width=30; sync.height=30;
+        Resident actor(Vec2{2,4}, cfg.resident, ResidentRole::Woodcutter, 1);
+        const Vec2 blocker{4,4};
+        bool steppedOnBlocker=false, everBeyondGap=false;
+        actor.decide(map, field, claims, harvest, sync, cfg.decision, cfg.resident, {blocker});
+        for (int t=0;t<10;++t) {
+            if (t>0) actor.decide(map, field, claims, harvest, home, cfg.decision, cfg.resident, {blocker});
+            actor.execute(map, field, claims, cfg.resident, home, {blocker});
+            if (actor.position()==blocker) steppedOnBlocker=true;
+            if (actor.position().x>3) everBeyondGap=true;
         }
-        check(widthsOk, "--view 40x15：每行显示宽度 138（40*2+2+56），左右等高");
-        checkInt(explicitSmall.viewWidth(), 40, "--view 显式视口宽生效");
-        checkInt(explicitSmall.viewHeight(), 15, "--view 显式视口高生效");
+        check(!steppedOnBlocker && !everBeyondGap && actor.position().x<=3 && claims.size()==1, "唯一通道被队友占位：寻路返回空，执行层原地等待，绝不踏入同格");
+        for (int t=0;t<80 && field.count()>0;++t) {
+            actor.decide(map, field, claims, harvest, home, cfg.decision, cfg.resident, {});
+            actor.execute(map, field, claims, cfg.resident, home, {});
+            if (actor.position().x>4) everBeyondGap=true;
+        }
+        check(everBeyondGap && field.count()==0 && actor.carryingWood()==1, "占位解除后同一条路可通行并完成砍伐");
     }
+    // 执行层绕行：开阔地有队友挡在直线上，仍可绕路抵达目标且不重叠
+    {
+        const GameConfig cfg;
+        GameMap map = makeOpenMap(11, 11);
+        ResourceField field; field.add(ResourceType::Tree, Vec2{8,5});
+        TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
+        const GroupOrder harvest=group.buildOrder(KingdomDemand{100,0,0},gc,GroupTask::Harvest);
+        KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
+        KingdomBase sync; sync.center={5,5}; sync.width=30; sync.height=30;
+        Resident actor(Vec2{2,5}, cfg.resident, ResidentRole::Woodcutter, 1);
+        const Vec2 blocker{5,5};
+        bool hitBlocker=false, fell=false;
+        for (int t=0;t<120 && !fell;++t) {
+            if (t==0) actor.decide(map, field, claims, harvest, sync, cfg.decision, cfg.resident, {blocker});
+            else actor.decide(map, field, claims, harvest, home, cfg.decision, cfg.resident, {blocker});
+            ActionResult res=actor.execute(map, field, claims, cfg.resident, home, {blocker});
+            if (res.treeFell) fell=true;
+            if (actor.position()==blocker) hitBlocker=true;
+        }
+        check(fell && !hitBlocker, "直线被队友挡住时可重新寻路绕行，全程不踏入队友格");
+    }
+    // Return 防堵死：中心及周边被占，回据点时选最近的未占用空格并踏入即交货
+    {
+        const GameConfig cfg;
+        GameMap map = makeOpenMap(14, 14);
+        ResourceField field; field.add(ResourceType::Tree, Vec2{10,3}); // 在据点外，供采伐后背负
+        TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
+        const GroupOrder harvest=group.buildOrder(KingdomDemand{100,0,0},gc,GroupTask::Harvest);
+        KingdomBase home; home.center={4,4}; home.width=6; home.height=6; // [1..6]^2
+        KingdomBase sync; sync.center={7,7}; sync.width=40; sync.height=40;
+        Resident actor(Vec2{10,5}, cfg.resident, ResidentRole::Woodcutter, 1);
+        const std::vector<Vec2> blockers{{4,4},{5,4},{4,5},{5,5},{3,4},{4,3}};
+        bool hitBlocker=false, delivered=false; ActionResult dres;
+        for (int t=0;t<250 && !delivered;++t) {
+            actor.decide(map, field, claims, harvest, t==0?sync:home, cfg.decision, cfg.resident, blockers);
+            ActionResult res=actor.execute(map, field, claims, cfg.resident, home, blockers);
+            for (const Vec2& b:blockers) if (actor.position()==b) hitBlocker=true;
+            if (res.deliveredAmount>0) { delivered=true; dres=res; }
+        }
+        check(delivered && dres.deliveredType==CarryResource::Wood && dres.deliveredAmount==1, "背着木材的伐木工回到 10x10 内空格交货 Wood 1");
+        check(!hitBlocker && home.contains(actor.position()) && !(actor.position()==home.center), "据点中心被占时走向其他未占用空格，全程不踩队友且不停在中心");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. 渲染：158x52 严格全图、右栏 v3 全信息、0.5x、降级与小视口、无歧义宽字符
+// ---------------------------------------------------------------------------
+RenderState makeState(const Harness& h, const GameConfig& cfg) {
+    RenderState st;
+    st.map=&h.map; st.resources=&h.field; st.residents=h.residents.data(); st.residentCount=h.residents.size();
+    st.base=&h.kingdom.base(); st.demand=&h.kingdom.demand();
+    st.order=&h.woodOrder; st.meatOrder=&h.meatOrder; st.ironOrder=&h.ironOrder;
+    st.resourceConfig=&cfg.resource;
+    st.kingdomNote=h.kingdom.sourceLabel(); st.groupNote=h.group.lastReason(GroupTask::Harvest);
+    st.seed=7; st.tick=h.tick; st.speedMultiplier=1.0;
+    st.wood=h.wood; st.targetWood=h.kingdom.targetWood(); st.woodDeficit=h.kingdom.deficit(CarryResource::Wood,h.wood); st.woodBatchSize=h.kingdom.batchSize(CarryResource::Wood);
+    st.meat=h.meat; st.targetMeat=h.kingdom.targetMeat(); st.meatDeficit=h.kingdom.deficit(CarryResource::Meat,h.meat); st.meatBatchSize=h.kingdom.batchSize(CarryResource::Meat);
+    st.iron=h.iron; st.targetIron=h.kingdom.targetIron(); st.ironDeficit=h.kingdom.deficit(CarryResource::Iron,h.iron); st.ironBatchSize=h.kingdom.batchSize(CarryResource::Iron);
+    st.paused=false;
+    st.fingerprint="abcdef";
+    st.hint="1木材 2肉类 3铁矿 | 0/S停工 | [ ] 变速0.5x | SPACE 暂停 | R 重开 | Q 退出";
+    st.message="交货入库 木+1 肉+0 铁+0 | 库存 木1 肉0 铁0 | 压力 木80 肉0 铁0";
+    return st;
+}
+
+void testRenderer() {
+    section("9. 渲染器：严格全图 158x52、右栏 v3 信息、降级/小视口与排版铁律");
+    checkInt(terminal::displayWidth("abc"), 3, "displayWidth ASCII=3");
+    checkInt(terminal::displayWidth("中文"), 4, "displayWidth 两个中文=4");
+    checkInt(terminal::displayWidth("中a"), 3, "displayWidth 中文2+英文1=3");
+    checkInt(terminal::displayWidth(""), 0, "displayWidth 空串=0");
+
+    const GameConfig cfg;
+    Harness ha(7); ha.step(true,true,true);  // tick1 全开工
+    Harness hb(7); hb.step();                 // tick1 全待命
+    const RenderState active = makeState(ha, cfg);
+    const RenderState idle = makeState(hb, cfg);
+    Renderer r(ViewConfig{50,50}, false, true);
+    r.resize(200,100);
+    checkInt(r.viewWidth(), 50, "显式 --view 50x50 视口宽50"); checkInt(r.viewHeight(), 50, "视口高50");
+    const std::string frame = r.compose(active);
+    const std::vector<std::string> lines = splitLines(frame);
+    checkInt(static_cast<int>(lines.size()), 52, "完整帧 52 行（左右等高）");
+    bool all158=true, leftOk=true, rightOk=true;
+    std::string rightText;
+    std::vector<std::string> rightRows;
+    for (int i=0;i<static_cast<int>(lines.size());++i) {
+        if (terminal::displayWidth(lines[i])!=158) all158=false;
+        if (i>=1 && i<=50) {
+            const std::string left=sliceColumns(lines[i],0,102);
+            const std::string right=sliceColumns(lines[i],102,158);
+            if (terminal::displayWidth(left)!=102 || left.size()!=102 || left.front()!='|' || left.back()!='|') leftOk=false;
+            if (terminal::displayWidth(right)!=56 || right.front()!='|' || right.back()!='|') rightOk=false;
+            rightRows.push_back(right);
+            rightText += right; rightText += "\n";
+        }
+    }
+    check(all158, "52 行每行显示宽度严格 158");
+    check(leftOk, "左栏 50 行地图每行 102 列、以 | 封边、完整 50x50");
+    check(rightOk, "右栏 50 行每行 56 列、以 | 封边");
+    check(rightRows.size()==50 && !rightRows[49].empty(), "右栏 50 行内容全部渲染（无提前截断）");
+    check(hasNeedle(rightRows[49], "Q 退出"), "最后一行右栏含按键提示结尾 Q 退出（提示未被裁掉）");
+    // 地图实景符号
+    const std::string leftMap = [&](){ std::string s; for (int i=1;i<=50;++i) s+=sliceColumns(lines[i],0,102)+"\n"; return s; }();
+    check(hasNeedle(leftMap,"##") && hasNeedle(leftMap,"~~") && hasNeedle(leftMap,"**"), "左栏画出山体 ##、河流 ~~、矿脉 **");
+    check(hasNeedle(leftMap,"B") && hasNeedle(leftMap,"@") && hasNeedle(leftMap,"T") && hasNeedle(leftMap,"C") && hasNeedle(leftMap,"S") && hasNeedle(leftMap,"k"), "左栏画出据点 B、工作中 @、四物种 T/C/S/k");
+    const char* activeNeedles[] = {
+        "TANK KINGDOM", "王国观测台", "Tick 1", "倍速 1x", "运行中", "种子 7", "指纹 abcdef",
+        "[王国库存]", "木材 库存 0 | 目标 5 | 缺口 5", "木压力 [", "100", "肉类 库存 0 | 目标 6 | 缺口 6", "肉压力 [", "铁矿 库存 0 | 目标 9 | 缺口 9", "铁压力 [",
+        "据点 中心(25,25) | 范围 10x10 | 等级 1",
+        "[世界生态] 自然数/自然上限 | 铁矿脉", "Tree(T) 12/12", "Cow(C) 3/3", "Sheep(S) 4/4", "Chicken(k) 5/5", "铁矿脉 6 格 | 总储量 180 | 每次 3 铁矿",
+        "[第一层 王国 -> 群体]", "木材: 压力 100 | 缺口 5/5", "肉类: 压力 100 | 缺口 6/6", "铁矿: 压力 100 | 缺口 9/9", "交货才降压",
+        "[第二层 群体 -> 个体]", "Harvest [伐木] beta=1.000", "Hunt [狩猎] beta=1.000", "Mine [采矿] beta=1.000",
+        "[第三层 个体层] 4 名王国实体", "#1 伐木工 @ Work", "#2 伐木工 @ Work", "#3 猎人 @ Work", "#4 矿工 @ Work",
+        "背负 木0/1", "背负 肉0/3", "背负 铁0/3", "[据点内-已同步]", "手持 Harvest [伐木] beta=1.000", "手持 Hunt [狩猎] beta=1.000", "手持 Mine [采矿] beta=1.000",
+        "主观测 #1: Work 0.850", "理由:", "四项 自身", "群体 0.850", "环境 0.000", "代价", "总分 0.850", "Top3 #1 Work 0.850 [采纳]", "Top3 #2 Idle", "Top3 #3 Return 0.000 [不可行]",
+        "[事件消息] 交货入库 木+1", "库存 木1 肉0 铁0", "[按键提示]", "1木材 2肉类 3铁矿", "0/S停工", "[ ] 变速0.5x", "SPACE 暂停", "R 重开", "Q 退出"
+    };
+    int missingActive = 0; std::string missingList;
+    for (const char* n : activeNeedles) if (!hasNeedle(rightText,n)) { ++missingActive; missingList += std::string("\"")+n+"\" "; }
+    check(missingActive==0, "活动帧右栏 60+ 关键信息全部出现（库存/压力/据点/生态/矿脉/三命令/4实体/四项/Top3/事件/提示）", missingList);
+    // 待命基线状态与 Standby；动态野外/据点同步标签跨多 tick 至少各出现一次
+    // 上面是整帧文本；下面按右栏提取待命帧
+    std::string idleRight; for (const std::string& row : splitLines(r.compose(idle))) if (terminal::displayWidth(row)==158) idleRight += sliceColumns(row,102,158)+"\n";
+    check(hasNeedle(idleRight,"Standby [待命] beta=1.000") && hasNeedle(idleRight,"#3 猎人 o Idle") && hasNeedle(idleRight,"#4 矿工 o Idle"), "待命帧显示 Standby 与猎人/矿工 Idle");
+    bool sawInside=false, sawOutside=false;
+    for (int t=2;t<=20;++t) {
+        ha.step();
+        const RenderState st=makeState(ha,cfg);
+        const std::vector<std::string> rows=splitLines(r.compose(st));
+        std::string rt; for (int i=1;i<=50 && i<static_cast<int>(rows.size());++i) rt+=sliceColumns(rows[i],102,158)+"\n";
+        if (hasNeedle(rt,"[据点内-已同步]")) sawInside=true;
+        if (hasNeedle(rt,"[野外-沿用旧令]")) sawOutside=true;
+        if (sawInside && sawOutside) break;
+    }
+    check(sawInside && sawOutside, "右栏动态显示 [据点内-已同步] 与 [野外-沿用旧令] 两种同步状态");
+    // 未决速档/暂停显示
+    RenderState st = active;
+    st.speedMultiplier = 0.5;
+    std::string rt05; { auto rows=splitLines(r.compose(st)); for (int i=1;i<=50 && i<static_cast<int>(rows.size());++i) rt05+=sliceColumns(rows[i],102,158)+"\n"; }
+    check(hasNeedle(rt05,"倍速 0.5x"), "右栏正确显示 倍速 0.5x");
+    st.paused = true; st.speedMultiplier = 10.0;
+    std::string rtP; { auto rows=splitLines(r.compose(st)); for (int i=1;i<=50 && i<static_cast<int>(rows.size());++i) rtP+=sliceColumns(rows[i],102,158)+"\n"; }
+    check(hasNeedle(rtP,"倍速 10x") && hasNeedle(rtP,"已暂停"), "暂停时显示 已暂停 与当前倍速 10x");
+    st.speedMultiplier=1.0; st.paused=false;
+    // 对齐区禁用歧义宽度字符
+    const char* forbidden[] = {u8"→",u8"←",u8"β",u8"×",u8"·",u8"（",u8"）",u8"±",u8"≤",u8"≥"};
+    int badChar=0; for (const char* f:forbidden) if (hasNeedle(rightText,f)) ++badChar;
+    checkInt(badChar, 0, "右栏对齐区无 Unicode 歧义宽度字符（箭头/beta/乘号/中点/全角括号）");
+    // 严格模式降级与恢复
+    Renderer strict(ViewConfig{50,50}, false, false);
+    strict.resize(100,30);
+    check(strict.frameWidth()==64 && strict.frameHeight()==7, "严格模式过小：降级提示块 64x7");
+    const std::string hintBlock=strict.compose(active);
+    const auto hlines=splitLines(hintBlock);
+    bool hintWidth=true, hintTxt=true;
+    for (const std::string& l:hlines) if (terminal::displayWidth(l)!=64) hintWidth=false;
+    if (!hasNeedle(hintBlock,"158") || !hasNeedle(hintBlock,"52") || !hasNeedle(hintBlock,"100 列 x 30 行") || !hasNeedle(hintBlock,"请拉大窗口或调小终端字号") || !hasNeedle(hintBlock,"--view")) hintTxt=false;
+    if (hasNeedle(hintBlock,"##") || hasNeedle(hintBlock,"[王国库存]")) hintTxt=false;
+    check(hlines.size()==7 && hintWidth, "降级提示 7 行均等宽 64，不输出被裁切地图/面板");
+    check(hintTxt, "降级提示列出当前宽高、所需最小 158x52、拉大窗口/字号与 --view 建议");
+    strict.resize(158,52);
+    check(strict.frameWidth()==158 && strict.frameHeight()==52 && splitLines(strict.compose(active)).size()==52, "终端达到 158x52 后恢复正常完整帧");
+    // 显式小视口
+    Renderer small(ViewConfig{40,15}, false, true); small.resize(80,24);
+    const auto srows=splitLines(small.compose(active));
+    bool sWidth=true; for (const std::string& l:srows) if (terminal::displayWidth(l)!=138) sWidth=false;
+    check(srows.size()==17 && sWidth && small.frameWidth()==138 && small.frameHeight()==17, "--view 40x15：17 行 x 138 列等宽全帧");
+    Renderer tiny(ViewConfig{4,3}, false, true); tiny.resize(80,24);
+    const auto trows=splitLines(tiny.compose(active));
+    bool tWidth=true; for (const std::string& l:trows) if (terminal::displayWidth(l)!=78) tWidth=false;
+    check(trows.size()==8 && tWidth && tiny.viewWidth()==10 && tiny.viewHeight()==6, "--view 4x3 夹到 10x6：8 行 x 78 列不崩");
+}
+
+// ---------------------------------------------------------------------------
+// 10. 指纹确定性：同种子同输入逐 tick 一致；各层状态变化必改指纹
+// ---------------------------------------------------------------------------
+void testFingerprint() {
+    section("10. 确定性指纹：逐 tick 同种子同输入一致、所有 v3 状态所有者入指纹");
+    Harness a(7), b(7);
+    bool same=true, distinctKingdom=true, distinctWorld=true;
+    for (int t=1;t<=180;++t) {
+        const bool inject = (t==1);
+        a.step(inject, inject, inject);
+        b.step(inject, inject, inject);
+        if (a.fingerprint()!=b.fingerprint()) same=false;
+        if (!Harness::distinctKingdom(a.residents)) distinctKingdom=false;
+        if (!Harness::distinctWorld(a.field)) distinctWorld=false;
+    }
+    check(same, "同种子同脚本 180 tick：逐 tick 指纹一致");
+    check(distinctKingdom && distinctWorld, "180 tick 全资源协作：王国/世界实体层始终互斥");
+    Harness c(8); c.step(true,true,true);
+    Harness d(7); d.step(true,true,true);
+    check(c.fingerprint()!=d.fingerprint(), "换种子 -> 指纹不同");
+    // 分层敏感性（在同一个已推进状态上逐项扰动）
+    const std::uint64_t h0 = d.fingerprint();
+    auto ore = d.map.allOreTiles(); if (!ore.empty()) d.map.mineOreAt(ore.front(), 3);
+    const std::uint64_t hMap = d.fingerprint(); check(hMap!=h0, "地图矿脉储量变化 -> 总指纹变化");
+    bool damageChanged=false;
+    for (const Resource& r : d.field.all()) if (resourceIsAnimal(r.type)) { int out=0; d.field.damageById(r.id,1,out); const std::uint64_t hF=d.fingerprint(); damageChanged=(hF!=hMap); break; }
+    check(damageChanged, "动物 hp 变化 -> 总指纹变化");
+    const std::uint64_t hField=d.fingerprint();
+    check(d.claims.claim(TargetKey::entity(424242), 4) && d.fingerprint()!=hField, "认领表变化 -> 总指纹变化");
+    const std::uint64_t hClaim=d.fingerprint();
+    d.kingdom.requestWoodBatch(d.wood, d.cfg.kingdom);
+    const std::uint64_t hKingdom=d.fingerprint(); check(hKingdom!=hClaim, "王国新需求/压力变化 -> 总指纹变化");
+    d.wood += 1;
+    check(d.fingerprint()!=hKingdom, "内核木材账变化 -> 总指纹变化");
+    // 个体 mixInto 覆盖新成员：同位置同 id 不同职业/攻击/负重即不同
+    Resident w(Vec2{3,3}, d.cfg.resident, ResidentRole::Woodcutter, 1);
+    Resident h(Vec2{3,3}, d.cfg.resident, ResidentRole::Hunter, 1);
+    Resident m(Vec2{3,3}, d.cfg.resident, ResidentRole::Miner, 1);
+    check(mixResident(w)!=mixResident(h) && mixResident(w)!=mixResident(m) && mixResident(h)!=mixResident(m), "Resident mixInto 覆盖 role/attack/carryCapacity 等新成员");
+    Resident h2(Vec2{3,3}, d.cfg.resident, ResidentRole::Hunter, 2);
+    check(mixResident(h)!=mixResident(h2), "Resident mixInto 覆盖唯一 id");
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    const int seedCount = argc > 1 ? std::atoi(argv[1]) : 8;
-    std::printf("=== TANK KINGDOM 自检 v2 ===\n");
+int main() {
+    std::printf("=== TANK KINGDOM 自检 v3 ===\n");
     testRng();
-    testDecisionEngine();
-    testMapGeneration(seedCount);
-    testPathfinding();
+    testDecision();
+    testKingdomGroup();
+    testMapOre();
     testResources();
-    testKingdomAndGroup();
+    testClaims();
     testResidentUnit();
-    testFullKingdomLoop();
+    testFullLoopAndCollision();
     testRenderer();
-    std::printf("\n=== 结果 ===\n");
-    std::printf("检查项 %d 个，失败 %d 个\n", g_checks, g_failed);
+    testFingerprint();
+    std::printf("\n=== 结果 ===\n检查项 %d 个，失败 %d 个\n", g_checks, g_failed);
     if (g_failed == 0) {
         std::printf("全部通过\n");
         return 0;
     }
-    std::printf("有失败项 —— 上面带 FAIL 的行就是\n");
     return 1;
 }

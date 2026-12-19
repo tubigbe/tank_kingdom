@@ -28,6 +28,7 @@ add_executable(tank_kingdom
     main.cpp
     src/map.cpp
     src/resource.cpp
+    src/claim.cpp
     src/decision.cpp
     src/kingdom.cpp
     src/group.cpp
@@ -58,11 +59,13 @@ add_executable(verify EXCLUDE_FROM_ALL
     tools/verify.cpp
     src/map.cpp
     src/resource.cpp
+    src/claim.cpp
     src/decision.cpp
     src/kingdom.cpp
     src/group.cpp
     src/resident.cpp
     src/fingerprint.cpp
+    src/input.cpp
     src/renderer.cpp
     src/terminal.cpp
 )

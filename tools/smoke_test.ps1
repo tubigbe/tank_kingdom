@@ -1,315 +1,368 @@
-﻿<#
-    smoke_test.ps1 —— TANK KINGDOM v2 无人值守端到端回归
-
-    用法：
-        .\build.ps1
-        cmake --build build --target verify
-        .\tools\smoke_test.ps1
-
-    覆盖：严格全图双栏版式与降级、--view 覆盖、四物种/交货/降压/回归据点、
-          禁止心灵感应、确定性（重复运行 / turbo / 1x 与 10x / 显示模式）、
-          映射边界、--trace / --help、重开换种子。
-    注意：本文件必须保留 UTF-8 BOM + CRLF；Windows PowerShell 5.1 没有 BOM 会按 ANSI 解码。
-#>
+﻿# ============================================================================
+# tools/smoke_test.ps1 —— TANK KINGDOM v3 端到端回归（PowerShell 5.1）
+# 覆盖：verify 门控 / 确定性(0.5x,1x,10x,turbo) / 严格全图与右栏 / 三资源 E2E
+#       (伐木-猎人-矿工-协作-停工) / 基线 / 边界与重开 / --help
+# 运行：.\tools\smoke_test.ps1      或  .\tools\smoke_test.ps1 -Seeds 8
+# ============================================================================
 [CmdletBinding()]
 param(
     [string]$Exe = "",
     [string]$Verify = "",
     [int]$Seeds = 8
 )
-
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $Exe)    { $Exe    = Join-Path $root "build/bin/tank_kingdom.exe" }
-if (-not $Verify) { $Verify = Join-Path $root "build/bin/verify.exe" }
-
-if (-not (Test-Path $Exe)) { throw "找不到 $Exe，先跑 .\build.ps1" }
-
-$tmp = Join-Path $root "build/_smoke"
-New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-
-$script:total = 0
+if ([string]::IsNullOrWhiteSpace($Exe)) { $Exe = Join-Path $root "build\bin\tank_kingdom.exe" }
+if ([string]::IsNullOrWhiteSpace($Verify)) { $Verify = Join-Path $root "build\bin\verify.exe" }
+$tmp = Join-Path $root "build\_smoke"
+if (!(Test-Path $tmp)) { New-Item -ItemType Directory -Path $tmp -Force | Out-Null }
+$script:pass = 0
 $script:fail = 0
-function Check([string]$name, [bool]$ok, [string]$detail = "") {
-    $script:total++
-    if ($ok) {
-        Write-Host ("  [PASS] " + $name) -ForegroundColor Green
+$script:outFile = Join-Path $tmp "stdout.txt"
+$script:errFile = Join-Path $tmp "stderr.txt"
+
+function Write-Section([string]$Title) { Write-Host "`n=== $Title ===" -ForegroundColor Cyan }
+function Check([bool]$Condition, [string]$Name, [string]$Detail = "") {
+    if ($Condition) {
+        $script:pass++
+        Write-Host "  [PASS] $Name" -ForegroundColor Green
     } else {
-        Write-Host ("  [FAIL] " + $name + $(if ($detail) { "  " + $detail } else { "" })) -ForegroundColor Red
         $script:fail++
+        $msg = "  [FAIL] $Name"
+        if ($Detail -ne "") { $msg += "  << $Detail" }
+        Write-Host $msg -ForegroundColor Red
     }
 }
-
-# 一段文本在终端里占几列。规则必须和 tk::terminal::displayWidth() 一致：
-# CJK / 全角算 2 列，其余算 1 列（含 Unicode 歧义宽度字符，所以对齐区不用它们）。
-function Get-DisplayWidth([string]$s) {
+function Get-DisplayWidth([string]$Text) {
     $w = 0
-    foreach ($ch in $s.ToCharArray()) {
-        $c = [int]$ch
-        if (($c -ge 0x1100 -and $c -le 0x115F) -or
-            ($c -ge 0x2E80 -and $c -le 0x303E) -or
-            ($c -ge 0x3041 -and $c -le 0x33FF) -or
-            ($c -ge 0x3400 -and $c -le 0x4DBF) -or
-            ($c -ge 0x4E00 -and $c -le 0x9FFF) -or
-            ($c -ge 0xA000 -and $c -le 0xA4CF) -or
-            ($c -ge 0xAC00 -and $c -le 0xD7A3) -or
-            ($c -ge 0xF900 -and $c -le 0xFAFF) -or
-            ($c -ge 0xFE30 -and $c -le 0xFE6F) -or
-            ($c -ge 0xFF00 -and $c -le 0xFF60) -or
-            ($c -ge 0xFFE0 -and $c -le 0xFFE6)) { $w += 2 }
-        else { $w += 1 }
+    foreach ($ch in $Text.ToCharArray()) {
+        $c = [int][char]$ch
+        if (($c -ge 0x1100 -and $c -le 0x115F) -or ($c -ge 0x2E80 -and $c -le 0xA4CF) -or
+            ($c -ge 0xAC00 -and $c -le 0xD7A3) -or ($c -ge 0xF900 -and $c -le 0xFAFF) -or
+            ($c -ge 0xFE30 -and $c -le 0xFE6F) -or ($c -ge 0xFF00 -and $c -le 0xFF60) -or
+            ($c -ge 0xFFE0 -and $c -le 0xFFE6)) { $w += 2 } else { $w += 1 }
     }
     return $w
 }
-
-# 用 Start-Process 分别重定向 stdout/stderr：避免 PowerShell 5.1 把原生命令的 stderr
-# 包成 ErrorRecord、按宿主宽度折断 --trace 行。所有脚本参数都不含空格。
-function Invoke-GameRaw([string[]]$GameArgs, [string]$Tag = "run") {
-    $out = Join-Path $tmp ("run_" + $Tag + ".out.txt")
-    $err = Join-Path $tmp ("run_" + $Tag + ".err.txt")
-    $proc = Start-Process -FilePath $Exe -ArgumentList $GameArgs -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -Wait -PassThru
-    $lines = @()
-    if (Test-Path $out) { $lines = @(Get-Content -Encoding UTF8 $out) }
-    $errLines = @()
-    if (Test-Path $err) { $errLines = @(Get-Content -Encoding UTF8 $err) }
-    return [pscustomobject]@{ ExitCode = [int]$proc.ExitCode; Lines = $lines; ErrLines = $errLines }
+function Invoke-GameRaw([string]$ExePath, [string[]]$Arguments) {
+    if (Test-Path $script:outFile) { Remove-Item -Force $script:outFile }
+    if (Test-Path $script:errFile) { Remove-Item -Force $script:errFile }
+    $sp = @{ FilePath = $ExePath; NoNewWindow = $true; Wait = $true; PassThru = $true; RedirectStandardOutput = $script:outFile; RedirectStandardError = $script:errFile }
+    if ($Arguments -and $Arguments.Count -gt 0) { $sp.ArgumentList = $Arguments }
+    $p = Start-Process @sp
+    $stdout = ""
+    $stderr = ""
+    if (Test-Path $script:outFile) { $stdout = [System.IO.File]::ReadAllText($script:outFile, [System.Text.Encoding]::UTF8) }
+    if (Test-Path $script:errFile) { $stderr = [System.IO.File]::ReadAllText($script:errFile, [System.Text.Encoding]::UTF8) }
+    $lines = @($stdout -split "`r?`n")
+    while ($lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq "") { $lines = $lines[0..($lines.Count - 2)] }
+    return [pscustomobject]@{ ExitCode = $p.ExitCode; StdOut = $stdout; StdErr = $stderr; Lines = $lines }
 }
-
-function Get-Fingerprint([string[]]$GameArgs) {
-    $r = Invoke-GameRaw $GameArgs "finger"
-    $hit = @($r.Lines | Select-String -Pattern '^状态指纹\s*:\s*([0-9a-f]{16})')
-    if ($hit.Count -eq 0) { return "<无指纹>" }
-    return $hit[0].Matches[0].Groups[1].Value
+function Run-Game([string[]]$Arguments) { return Invoke-GameRaw $Exe $Arguments }
+function Get-SummaryInt([string]$Text, [string]$Label) {
+    $m = [regex]::Match($Text, "(?m)^\s*" + [regex]::Escape($Label) + "\s*:\s*(-?\d+)")
+    if ($m.Success) { return [int]$m.Groups[1].Value }
+    return -999999
 }
-
-function Get-SummaryInt([object[]]$Lines, [string]$Pattern) {
-    $hit = @($Lines | Select-String -Pattern $Pattern)
-    if ($hit.Count -eq 0) { return -999 }
-    return [int]$hit[0].Matches[0].Groups[1].Value
+function Get-Fingerprint([string]$Text) {
+    $m = [regex]::Match($Text, "状态指纹\s*:\s*([0-9a-f]{16})")
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ""
 }
-
-function Get-LastFrame([object[]]$Lines, [string]$StartPattern, [int]$Height) {
-    $hit = @($Lines | Select-String -Pattern $StartPattern | Select-Object -Last 1)
-    if ($hit.Count -eq 0) { return @() }
-    $start = $hit[0].LineNumber - 1
-    $end = [Math]::Min($Lines.Count - 1, $start + $Height - 1)
-    if ($end -lt $start) { return @() }
-    return @($Lines[$start..$end])
+function Get-LastFrame([string]$Text, [int]$Height) {
+    $all = @($Text -split "`r?`n")
+    $start = -1
+    for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i].StartsWith("+- TANK KINGDOM")) { $start = $i } }
+    if ($start -lt 0 -or $start + $Height -gt $all.Count) { return @() }
+    return @($all[$start..($start + $Height - 1)])
 }
-
-function Get-MissingNeedles([string]$Text, [string[]]$Needles) {
-    $missing = @()
-    foreach ($needle in $Needles) {
-        if (-not $Text.Contains($needle)) { $missing += $needle }
+function Get-RightText([string[]]$FrameLines, [int]$ViewW, [int]$ViewH) {
+    $leftW = $ViewW * 2 + 2
+    $sb = New-Object System.Text.StringBuilder
+    for ($i = 1; $i -le $ViewH; $i++) {
+        $line = $FrameLines[$i]
+        if ($line.Length -ge $leftW) { [void]$sb.AppendLine($line.Substring($leftW)) }
     }
-    return $missing
+    return $sb.ToString()
 }
-
-Write-Host ""
-Write-Host "=== 1. 模块层自检（verify.exe）===" -ForegroundColor Cyan
-if (Test-Path $Verify) {
-    $vout = @(& $Verify $Seeds 2>&1)
-    $summary = @($vout | Select-String -Pattern '检查项 (\d+) 个，失败 (\d+) 个')
-    if ($summary.Count -gt 0) {
-        $vtotal = [int]$summary[0].Matches[0].Groups[1].Value
-        $vbad = [int]$summary[0].Matches[0].Groups[2].Value
-        Check "verify.exe 输出完整摘要（$vtotal 项）" ($vtotal -ge 300) "实际 $vtotal"
-        Check "verify.exe $vtotal 项断言全部通过" ($vbad -eq 0) "失败 $vbad 项"
-        $vfailLines = @($vout | Select-String -Pattern '^\s*FAIL\s')
-        Check "verify.exe 输出没有 FAIL 行" ($vfailLines.Count -eq 0) "FAIL 行 $($vfailLines.Count)"
-        if ($vbad -gt 0) { $vfailLines | ForEach-Object { Write-Host "    $($_.Line)" } }
-    } else {
-        Check "verify.exe 正常输出摘要" $false
+function Test-FrameShape([string[]]$Frame, [int]$ViewW, [int]$ViewH, [string]$Label) {
+    $wantLines = $ViewH + 2
+    $wantWidth = $ViewW * 2 + 2 + 56
+    Check ($Frame.Count -eq $wantLines) "$Label : 帧高 $wantLines 行（${ViewH}地图+上下框）" "got=$($Frame.Count)"
+    $widthOk = $true
+    foreach ($line in $Frame) { if ((Get-DisplayWidth $line) -ne $wantWidth) { $widthOk = $false } }
+    Check $widthOk "$Label : 全部行显示宽度严格 $wantWidth"
+    $leftW = $ViewW * 2 + 2
+    $leftOk = $true
+    for ($i = 1; $i -le $ViewH; $i++) {
+        $l = $Frame[$i]
+        if ($l.Length -lt $leftW) { $leftOk = $false; break }
+        $left = $l.Substring(0, $leftW)
+        if ($left.Length -ne $leftW -or $left[0] -ne '|' -or $left[$leftW - 1] -ne '|') { $leftOk = $false }
     }
-} else {
-    Write-Host "  [SKIP] 没找到 verify.exe（cmake --build build --target verify）" -ForegroundColor Yellow
+    Check $leftOk "$Label : 左栏 $ViewH 行地图每行 $leftW 列且以 | 封边"
+}
+function Test-HomeIdle([string]$Text, [string]$Label) {
+    $rs = [regex]::Matches($Text, "(?m)^居民 #\d+\s+:\s+.*$")
+    Check ($rs.Count -eq 4) "$Label : 摘要列出 4 名王国实体" "got=$($rs.Count)"
+    $allIdle = $true; $distinct = @{}; $insideOk = $true; $hunterOk = $false; $othersAtk0 = $true
+    foreach ($m in $rs) {
+        $line = $m.Value
+        if ($line -notmatch "状态=Idle") { $allIdle = $false }
+        if ($line -notmatch "手持=Standby" -or $line -notmatch "beta=1\.000" -or $line -notmatch "背负=None 0/") { $allIdle = $false }
+        if ($line -notmatch "据点内-已同步") { $insideOk = $false }
+        $cm = [regex]::Match($line, "\((\d+),(\d+)\)")
+        if (!$cm.Success) { $insideOk = $false; continue }
+        $x = [int]$cm.Groups[1].Value; $y = [int]$cm.Groups[2].Value
+        if ($x -lt 20 -or $x -gt 29 -or $y -lt 20 -or $y -gt 29) { $insideOk = $false }
+        $key = "$x,$y"; if ($distinct.ContainsKey($key)) { $distinct[$key]++ } else { $distinct[$key] = 1 }
+        if ($line -match "猎人" -and $line -match "攻击=10") { $hunterOk = $true }
+        if ($line -match "伐木工|矿工" -and $line -notmatch "攻击=0") { $othersAtk0 = $false }
+    }
+    Check $allIdle "$Label : 4 名实体全部 Idle/Standby/beta=1.000/无背负"
+    Check ($insideOk -and $distinct.Count -eq 4) "$Label : 4 名实体均在 10x10 据点内不同格子" "distinct=$($distinct.Count)"
+    Check ($hunterOk -and $othersAtk0) "$Label : 仅猎人攻击力10，伐木工/矿工攻击力0"
+}
+function Get-TracePressure([string]$ErrText, [int]$Component) {
+    $seq = New-Object System.Collections.Generic.List[int]
+    $last = -1
+    foreach ($m in [regex]::Matches($ErrText, "press=(\d+)/(\d+)/(\d+)")) {
+        $v = [int]$m.Groups[$Component + 1].Value
+        if ($v -ne $last) { $seq.Add($v); $last = $v }
+    }
+    return $seq.ToArray()
+}
+function Get-TraceTicks([string]$ErrText) {
+    $m = [regex]::Matches($ErrText, "(?m)^# tick=")
+    return $m.Count
 }
 
-Write-Host ""
-Write-Host "=== 2. 确定性：同种子 + 同输入 -> 同指纹 ===" -ForegroundColor Cyan
-$demoScript = ("1" + "." * 60 + "2" + "." * 40 + "q")
-$demoArgs = @("--seed", "4242", "--script", $demoScript, "--frames", "110", "--turbo", "--plain")
-$fp1 = Get-Fingerprint $demoArgs
-$fp2 = Get-Fingerprint $demoArgs
-$fp3 = Get-Fingerprint $demoArgs
-Write-Host "        指纹 = $fp1"
-Check "连跑三次指纹一致" ($fp1 -eq $fp2 -and $fp2 -eq $fp3) "$fp1 / $fp2 / $fp3"
-Check "指纹格式为 16 位小写十六进制" ($fp1 -match '^[0-9a-f]{16}$') $fp1
+Write-Host "TANK KINGDOM v3 端到端回归" -ForegroundColor Cyan
+Write-Host "游戏: $Exe`n自检: $Verify`n临时: $tmp" -ForegroundColor DarkGray
 
-$fpSlow = Get-Fingerprint @("--seed", "4242", "--script", $demoScript, "--frames", "110", "--plain")
-Check "turbo 与非 turbo 指纹一致（逻辑与现实时间解耦）" ($fp1 -eq $fpSlow) "$fp1 vs $fpSlow"
+# ===========================================================================
+Write-Section "1. 模块层自检（verify.exe 门控）"
+# ===========================================================================
+$vr = Invoke-GameRaw $Verify @()
+$vTotal = -999; $vFail = -999
+$vm = [regex]::Match($vr.StdOut, "检查项\s*(\d+)\s*个，失败\s*(\d+)\s*个")
+if ($vm.Success) { $vTotal = [int]$vm.Groups[1].Value; $vFail = [int]$vm.Groups[2].Value }
+Check ($vr.ExitCode -eq 0) "verify.exe 退出码 0" "exit=$($vr.ExitCode)"
+Check ($vr.StdOut -match "全部通过") "verify.exe 输出 全部通过"
+Check ($vTotal -ge 300) "verify.exe 断言项数达到 v3 规模（>=300）" "total=$vTotal"
+Check ($vFail -eq 0) "verify.exe 失败 0 项" "fail=$vFail"
+Check ($vr.StdOut -notmatch "(?m)^\s*FAIL\b") "verify.exe 输出没有 FAIL 行"
+Check ($vr.StdOut -match "TargetClaimTable" -and $vr.StdOut -match "铁矿脉" -and $vr.StdOut -match "确定性") "verify.exe 覆盖认领表/铁矿脉/确定性三块 v3 断言"
 
-# 1x：110 帧 x1 tick；10x：11 帧 x10 tick —— 脚本按 tick 消费，输入时间线相同。
-$fpFast = Get-Fingerprint @("--seed", "4242", "--script", $demoScript, "--frames", "11", "--speed", "10", "--turbo", "--plain")
-Check "倍速 1x 与 10x 指纹一致（倍速不改变世界）" ($fp1 -eq $fpFast) "$fp1 vs $fpFast"
+# ===========================================================================
+Write-Section "2. 确定性：0.5x / 1x / 10x / --turbo 同 tick 序列指纹逐位一致"
+# ===========================================================================
+$demo = "1" + ("." * 14) + "2" + ("." * 15)   # 30 tick：tick1 催木，tick16 催肉
+$r1 = Run-Game @("--seed","4242","--script",$demo,"--frames","30","--speed","1","--turbo","--plain","--view","10x6")
+$r2 = Run-Game @("--seed","4242","--script",$demo,"--frames","30","--speed","1","--plain","--view","10x6")
+$r3 = Run-Game @("--seed","4242","--script",$demo,"--frames","30","--speed","0.5","--plain","--view","10x6")
+$r4 = Run-Game @("--seed","4242","--script",$demo,"--frames","30","--speed","0.5","--turbo","--plain","--view","10x6")
+$r5 = Run-Game @("--seed","4242","--script",$demo,"--frames","3","--speed","10","--turbo","--plain","--view","10x6")
+$r6 = Run-Game @("--seed","4242","--script",$demo,"--frames","30","--speed","1","--turbo","--plain")  # 严格模式降级输出也不改世界
+$fp1 = Get-Fingerprint $r1.StdOut; $fp2 = Get-Fingerprint $r2.StdOut; $fp3 = Get-Fingerprint $r3.StdOut
+$fp4 = Get-Fingerprint $r4.StdOut; $fp5 = Get-Fingerprint $r5.StdOut; $fp6 = Get-Fingerprint $r6.StdOut
+Check ($r1.ExitCode -eq 0 -and $r2.ExitCode -eq 0 -and $r3.ExitCode -eq 0 -and $r4.ExitCode -eq 0 -and $r5.ExitCode -eq 0 -and $r6.ExitCode -eq 0) "六种运行方式退出码均为 0"
+Check ($fp1 -match '^[0-9a-f]{16}$') "指纹格式为 16 位小写十六进制" "fp=$fp1"
+Check ($fp1 -ne "" -and $fp1 -eq $fp2 -and $fp1 -eq $fp3 -and $fp1 -eq $fp4 -and $fp1 -eq $fp5 -and $fp1 -eq $fp6) "0.5x(sleep)/1x(sleep)/0.5x(turbo)/1x(turbo)/10x(turbo)/默认严格降级 指纹逐位一致" "$fp1 $fp2 $fp3 $fp4 $fp5 $fp6"
+Check ((Get-SummaryInt $r3.StdOut "经过 tick") -eq 30 -and (Get-SummaryInt $r5.StdOut "经过 tick") -eq 30) "0.5x 30帧 / 10x 3帧都恰好推进 30 tick"
+$f10 = Get-LastFrame $r1.StdOut 8; $f05 = Get-LastFrame $r3.StdOut 8; $f10x = Get-LastFrame $r5.StdOut 8
+Check ((($f10 -join "`n") -match "倍速 1x") -and (($f05 -join "`n") -match "倍速 0\.5x") -and (($f10x -join "`n") -match "倍速 10x")) "右栏倍速分别显示 1x / 0.5x / 10x"
+$time05 = Measure-Command { $script:timing05 = Run-Game @("--seed","4242","--script",$demo,"--frames","20","--speed","0.5","--plain","--view","10x6") }
+Check ($time05.TotalMilliseconds -ge 1200) "0.5x 非 turbo 真实帧间睡眠翻倍（20帧耗时明显 >1.2s）" "ms=$([int]$time05.TotalMilliseconds)"
+# [ 从 1x 降到 0.5x
+$down = "[" + ("." * 29)
+$rd = Run-Game @("--seed","4242","--script",$down,"--frames","30","--speed","1","--turbo","--plain","--view","10x6")
+Check ($rd.ExitCode -eq 0 -and ((Get-LastFrame $rd.StdOut 8) -join "`n") -match "倍速 0\.5x") "[ 从默认 1x 降到 0.5x，右栏显示 倍速 0.5x"
+# --speed 小数解析与最近档位/夹取
+$r06 = Run-Game @("--seed","1","--speed","0.6","--script",".","--frames","1","--turbo","--plain","--view","10x6")
+$r999 = Run-Game @("--seed","1","--speed","999","--script",".","--frames","1","--turbo","--plain","--view","10x6")
+Check ($r06.ExitCode -eq 0 -and ((Get-LastFrame $r06.StdOut 8) -join "`n") -match "倍速 0\.5x") "--speed 0.6 取最近档 0.5x"
+Check ($r999.ExitCode -eq 0 -and ((Get-LastFrame $r999.StdOut 8) -join "`n") -match "倍速 500x") "--speed 999 夹到最高档 500x"
+$rs = Run-Game @("--seed","999","--script",$demo,"--frames","30","--speed","1","--turbo","--plain","--view","10x6")
+Check ($rs.ExitCode -eq 0 -and (Get-Fingerprint $rs.StdOut) -ne "" -and (Get-Fingerprint $rs.StdOut) -ne $fp1) "换种子 4242->999 -> 指纹不同"
+$other = "1" + ("." * 14) + "3" + ("." * 15)
+$ro = Run-Game @("--seed","4242","--script",$other,"--frames","30","--speed","1","--turbo","--plain","--view","10x6")
+Check ($ro.ExitCode -eq 0 -and (Get-Fingerprint $ro.StdOut) -ne "" -and (Get-Fingerprint $ro.StdOut) -ne $fp1) "同一 tick 输入由催肉改成催铁 -> 指纹不同"
 
-$fpView = Get-Fingerprint @("--seed", "4242", "--script", $demoScript, "--frames", "110", "--turbo", "--plain", "--view", "50x50")
-Check "严格降级提示模式与 --view 50x50 全图模式指纹一致（显示不改变世界）" ($fp1 -eq $fpView) "$fp1 vs $fpView"
+# ===========================================================================
+Write-Section "3. 严格全图 158x52、右栏 v3 观测台、降级与 --view"
+# ===========================================================================
+$strict = Run-Game @("--seed","7","--script","q","--frames","3","--turbo","--plain")
+Check ($strict.ExitCode -eq 0) "严格模式重定向终端过小：退出码 0"
+# stdout = 提示块（7行，位于摘要之前） + 摘要；只检查帧部分
+$strictFrameText = ($strict.StdOut -split "===== 这一局 =====")[0]
+$hb = @($strictFrameText -split "`r?`n" | Where-Object { $_.Trim() -ne "" -and $_ -notmatch "^===== 新的一局 =====$" })
+$hintOk = ($hb.Count -eq 7); foreach ($l in $hb) { if ((Get-DisplayWidth $l) -ne 64) { $hintOk = $false } }
+Check $hintOk "严格模式降级提示块恰好 7 行 x 64 列等宽" "lines=$($hb.Count)"
+Check ($strictFrameText -match "158" -and $strictFrameText -match "52" -and $strictFrameText -match "当前终端" -and $strictFrameText -match "请拉大窗口或调小终端字号" -and $strictFrameText -match "--view") "降级提示含当前宽高/所需最小 158x52/拉大窗口/--view"
+Check ($strictFrameText -notmatch "\[王国库存\]" -and $strictFrameText -notmatch "##") "降级时不偷偷输出被裁切的地图/面板"
 
-$fpOther = Get-Fingerprint @("--seed", "999", "--script", $demoScript, "--frames", "110", "--turbo", "--plain")
-Check "换种子 -> 换指纹" ($fp1 -ne $fpOther) "$fp1 vs $fpOther"
+# 完整帧：tick1 初始（待命）
+$full = Run-Game @("--seed","7","--script",".","--frames","1","--speed","1","--turbo","--plain","--view","50x50")
+$ff = Get-LastFrame $full.StdOut 52
+Check ($full.ExitCode -eq 0 -and $ff.Count -eq 52) "--view 50x50：退出码0，完整帧 52 行"
+Test-FrameShape $ff 50 50 "完整帧"
+$rtFull = Get-RightText $ff 50 50
+$leftFull = ($ff[1..50] | ForEach-Object { $_.Substring(0, 102) }) -join "`n"
+Check ($leftFull -match "##" -and $leftFull -match "~~" -and $leftFull -match "\*\*") "左栏画出山体 ## / 河流 ~~ / 矿脉 **"
+Check ($leftFull -match "B" -and $leftFull -match "T" -and $leftFull -match "C" -and $leftFull -match "S" -and $leftFull -match "k") "左栏画出据点 B 与四物种 T/C/S/k"
+$needlesBase = @("TANK KINGDOM", "王国观测台", "Tick 1", "倍速 1x", "运行中", "种子 7", "指纹", "[王国库存]", "木材 库存 0 | 目标 0 | 缺口 0", "木压力 [", "肉类 库存 0 | 目标 0 | 缺口 0", "肉压力 [", "铁矿 库存 0 | 目标 0 | 缺口 0", "铁压力 [", "据点 中心(25,25) | 范围 10x10 | 等级 1", "[世界生态] 自然数/自然上限 | 铁矿脉", "Tree(T) 12/12", "Cow(C) 3/3", "Sheep(S) 4/4", "Chicken(k) 5/5", "铁矿脉 6 格 | 总储量 180 | 每次 3 铁矿", "[第一层 王国 -> 群体]", "[第二层 群体 -> 个体]", "[第三层 个体层] 4 名王国实体", "#1 伐木工 o Idle", "#2 伐木工 o Idle", "#3 猎人 o Idle", "#4 矿工 o Idle", "Standby [待命] beta=1.000", "[事件消息]", "[按键提示]", "主观测 #1:")
+$miss = @($needlesBase | Where-Object { $rtFull.IndexOf($_) -lt 0 })
+Check ($miss.Count -eq 0) "待命帧右栏 v3 关键信息齐全（三资源/10x10/生态/矿脉/三命令/4实体/消息/提示）" ($miss -join " , ")
+$rightRows = @(); for ($i=1; $i -le 50; $i++) { $rightRows += $ff[$i].Substring(102) }
+$nonEmptyRight = @($rightRows | Where-Object { $_.Trim() -ne "|" -and $_.Trim() -ne "" })
+Check ($nonEmptyRight.Count -eq 50 -and $rightRows[49] -match "Q 退出") "右栏 50 行内容全部输出，最后一行含 Q 退出（无裁切）"
+$badChars = @("→","←","β","×","·","（","）","±","≤","≥")
+$badPresent = @($badChars | Where-Object { $rtFull.IndexOf($_) -ge 0 })
+Check ($badPresent.Count -eq 0) "右栏对齐区无 Unicode 歧义宽度字符（箭头/beta/乘号/中点/全角括号）" ($badPresent -join " ")
 
-$fpShort = Get-Fingerprint @("--seed", "4242", "--script", "1", "--frames", "20", "--turbo", "--plain")
-Check "换输入 -> 换指纹" ($fp1 -ne $fpShort) "$fp1 vs $fpShort"
+# 活动帧 tick10：三资源全催，出现 Harvest/Hunt/Mine、Work、四项分解、Top3
+$act = Run-Game @("--seed","7","--speed","10","--script",("123" + ("." * 10)),"--frames","1","--turbo","--plain","--view","50x50")
+$af = Get-LastFrame $act.StdOut 52
+$art = Get-RightText $af 50 50
+Check ($act.ExitCode -eq 0 -and $af.Count -eq 52) "活动帧（10 tick）输出完整 52 行"
+$needlesActive = @("木材 库存 0 | 目标 5 | 缺口 5", "肉类 库存 0 | 目标 6 | 缺口 6", "铁矿 库存 0 | 目标 9 | 缺口 9", "木材: 压力 100 | 缺口 5/5", "肉类: 压力 100 | 缺口 6/6", "铁矿: 压力 100 | 缺口 9/9", "Harvest [伐木] beta=1.000", "Hunt [狩猎] beta=1.000", "Mine [采矿] beta=1.000", "背负 木0/1", "背负 肉0/3", "背负 铁0/3", "Harvest [伐木] beta=1.000", "Hunt [狩猎] beta=1.000", "Mine [采矿] beta=1.000", "[据点内-已同步]", "主观测 #1:", "理由:", "四项 自身", "群体", "环境", "代价", "总分", "Top3 #1", "Top3 #2", "Top3 #3")
+$missA = @($needlesActive | Where-Object { $art.IndexOf($_) -lt 0 })
+Check ($missA.Count -eq 0) "活动帧右栏含三资源目标缺口/三职业激活命令/Work/四项分解/Top3" ($missA -join " , ")
 
-Write-Host ""
-Write-Host "=== 3. 严格全图左右分栏、降级提示与 --view ===" -ForegroundColor Cyan
-# 未传 --view、stdout 被重定向：terminal::size() 返回 100x30，小于 158x52 -> 只显示提示。
-$strictRun = Invoke-GameRaw @("--seed", "42", "--trees", "8", "--script", ("1" + "." * 40), "--frames", "45", "--turbo", "--plain") "strict"
-$strictText = $strictRun.Lines -join [Environment]::NewLine
-Check "默认严格全图：终端过小时退出码 0 并显示太小提示" ($strictRun.ExitCode -eq 0 -and $strictText -match '终端窗口太小') "exit=$($strictRun.ExitCode)"
-Check "降级提示列出当前终端宽高 100 列 x 30 行" ($strictText -match '当前终端:\s*100\s*列\s*x\s*30\s*行')
-Check "降级提示列出所需最小宽高 158 列 x 52 行" ($strictText -match '所需最小:\s*158\s*列\s*x\s*52\s*行')
-Check "降级提示建议拉大窗口或调小字号" (($strictText -match '拉大窗口') -and ($strictText -match '调小终端字号'))
-Check "降级时不偷偷输出被裁切的地图/面板" (@($strictRun.Lines | Select-String -Pattern '^\+- TANK KINGDOM').Count -eq 0)
-$hintBlock = @($strictRun.Lines | Where-Object { $_ -match '^[\+\|]' } | Select-Object -First 7)
-$hintWidths = @($hintBlock | ForEach-Object { Get-DisplayWidth $_ } | Select-Object -Unique)
-Check "降级提示是 7 行 x 64 列等宽提示块" ($hintBlock.Count -eq 7 -and $hintWidths.Count -eq 1 -and $hintWidths[0] -eq 64) "行=$($hintBlock.Count) 宽=$($hintWidths -join ',')"
+# --view 40x15 与 --view 4x3
+$small = Run-Game @("--seed","7","--script",".","--frames","1","--turbo","--plain","--view","40x15")
+$sf = Get-LastFrame $small.StdOut 17
+Check ($small.ExitCode -eq 0 -and $sf.Count -eq 17) "--view 40x15：显式小视口 17 行"
+Test-FrameShape $sf 40 15 "--view 40x15"
+$tiny = Run-Game @("--seed","7","--script",".","--frames","1","--turbo","--plain","--view","4x3")
+$tf = Get-LastFrame $tiny.StdOut 8
+Check ($tiny.ExitCode -eq 0 -and $tf.Count -eq 8) "--view 4x3 夹取到 10x6：8 行"
+Test-FrameShape $tf 10 6 "--view 4x3->10x6"
 
-# 显式 --view 50x50：一张完整 52 行 x 158 列、左右等高的全图帧。
-$fullRun = Invoke-GameRaw @("--seed", "7", "--script", "1", "--frames", "1", "--turbo", "--plain", "--view", "50x50") "full"
-$fullFrame = Get-LastFrame $fullRun.Lines '^\+- TANK KINGDOM' 52
-$fullText = $fullFrame -join [Environment]::NewLine
-Check "--view 50x50：退出码 0" ($fullRun.ExitCode -eq 0) "exit=$($fullRun.ExitCode)"
-Check "完整帧共 52 行（= 50 行地图 + 上下边框）" ($fullFrame.Count -eq 52) "实际 $($fullFrame.Count)"
-$frameWidths = @($fullFrame | ForEach-Object { Get-DisplayWidth $_ } | Select-Object -Unique)
-Check "完整帧 52 行显示宽度全部相等且为 158（左102 + 右56）" ($frameWidths.Count -eq 1 -and $frameWidths[0] -eq 158) "宽度=$($frameWidths -join ',')"
-$leftOkay = $true
-for ($i = 1; $i -le 50; $i++) {
-    $line = [string]$fullFrame[$i]
-    if ($line.Length -lt 102) { $leftOkay = $false; break }
-    $left = $line.Substring(0, 102)
-    if ($left.Length -ne 102 -or -not $left.StartsWith("|") -or -not $left.EndsWith("|")) { $leftOkay = $false; break }
-}
-Check "左栏 50 行地图框逐行宽 102 列且以 | 封边（完整 50x50，未裁切）" $leftOkay
-$leftText = ($fullFrame[1..50] -join "")
-$glyphsOk = $leftText.Contains("##") -and $leftText.Contains("~~") -and $leftText.Contains("**") -and $leftText.Contains("B ") -and $leftText.Contains("@")
-Check "左栏画出山体 ## / 河流 ~~ / 矿脉 ** / 据点 B / 伐木工 @" $glyphsOk
-$speciesGlyphs = $leftText.Contains("T ") -and $leftText.Contains("C ") -and $leftText.Contains("S ") -and $leftText.Contains("k ")
-Check "左栏画出四物种符号 Tree T / Cow C / Sheep S / Chicken k" $speciesGlyphs
+# ===========================================================================
+Write-Section "4. 端到端 v3：催木材 -> 砍树背负 -> 回 10x10 交货降压 -> 全员归巢"
+# ===========================================================================
+$woodScript = "1" + ("." * 239)
+$wood = Run-Game @("--seed","7","--frames","24","--speed","10","--turbo","--plain","--view","50x50","--trace","1","--script",$woodScript)
+$wOut = $wood.StdOut
+Check ($wood.ExitCode -eq 0) "伐木 E2E 240 tick：退出码 0"
+Check ((Get-SummaryInt $wOut "木材") -ge 5 -and (Get-SummaryInt $wOut "目标木材") -eq 5 -and (Get-SummaryInt $wOut "木材缺口") -eq 0 -and (Get-SummaryInt $wOut "木头压力") -eq 0) "伐木：木材>=目标5，缺口0，木压力0"
+Check ((Get-SummaryInt $wOut "肉类") -eq 0 -and (Get-SummaryInt $wOut "铁矿") -eq 0 -and (Get-SummaryInt $wOut "目标肉类") -eq 0 -and (Get-SummaryInt $wOut "目标铁矿") -eq 0) "只催木材：肉类/铁矿账本与目标保持 0"
+Test-HomeIdle $wOut "伐木完成"
+$wPress = Get-TracePressure $wood.StdErr 0
+$wExpect = @(100,80,60,40,20,0)
+$wHasAll = $true; foreach ($p in $wExpect) { if ($wPress -notcontains $p) { $wHasAll = $false } }
+Check ($wHasAll) "伐木 trace 木压力按缺口比例逐档下降 100->80->60->40->20->0" ($wPress -join ",")
+Check ((Get-TraceTicks $wood.StdErr) -eq 24 -and $wood.StdErr -match "residents=4" -and $wood.StdErr -match "Woodcutter") "--trace 1 在倍速10下每帧末输出一行到 stderr（24 帧 -> 24 行），含 4 实体/职业"
+Check ($wOut -match "\[事件消息\] 交货入库") "真实动态事件消息：右栏显示 [事件消息] 交货入库"
+Check ($wOut -match "交货入库 木\+\d+") "交货消息含木材入库数量"
 
-$missingBasic = Get-MissingNeedles $fullText @("王国观测台", "Tick 1", "倍速 1x", "运行中", "种子 7", "指纹", "木材 0 | 目标 5 | 缺口 5", "木头压力 [##########] 100", "据点 (25,25) | 范围 3x3 | 半径 1 | 等级 1")
-Check "右栏总览与王国库存：标题/Tick/倍速/运行/种子/指纹/木材/目标/缺口/压力条/据点范围等级" ($missingBasic.Count -eq 0) ($missingBasic -join " | ")
-$missingEco = Get-MissingNeedles $fullText @("Tree(T) 12/12", "Cow(C) 3/3", "Sheep(S) 4/4", "Chicken(k) 5/5")
-Check "右栏世界生态实时显示 Tree/Cow/Sheep/Chicken 自然数/自然上限" ($missingEco.Count -eq 0) ($missingEco -join " | ")
-$missingLayers = Get-MissingNeedles $fullText @("[第一层 王国 -> 群体]", "木头压力 = 100 | 缺口 5 / 参考缺口 5", "[第二层 群体 -> 个体]", "任务 Harvest [伐木]", "beta = 1.000", "理由: 有木头缺口", "[第三层 个体层: 2 名伐木工]")
-Check "右栏三层都在：第一层压力/缺口、第二层 Harvest+beta+理由、第三层 2 名伐木工" ($missingLayers.Count -eq 0) ($missingLayers -join " | ")
-$missingWorkers = Get-MissingNeedles $fullText @("#1 @ Work", "#2 @ Work", "背负 0/1", "[据点内-已同步]", "[野外-沿用旧令]", "手持命令: Harvest [伐木] beta=1.000")
-Check "第三层分别展示 #1/#2 的状态/坐标/背负/同步标记/手持命令与 beta" ($missingWorkers.Count -eq 0) ($missingWorkers -join " | ")
-$missingScore = Get-MissingNeedles $fullText @("主观测 #1: Work 0.850", "四项 自身 0.000 | 群体 0.850 | 环境 0.000", "代价 0.000 | 总分 0.850", "Top3 #1 Work 0.850 [采纳]", "Top3 #2 Idle 0.200", "Top3 #3 Return 0.000 [不可行]")
-Check "主观测 #1 四项分数分解（自身/群体/环境/代价）与候选 Top3 排行完整" ($missingScore.Count -eq 0) ($missingScore -join " | ")
-$missingTail = Get-MissingNeedles $fullText @("[事件消息]", "seed=7", "[按键提示]", "SPACE 暂停", "[ ] 变速", "R 重开", "Q 退出")
-Check "右栏底部事件消息区与两行按键提示齐全" ($missingTail.Count -eq 0) ($missingTail -join " | ")
-$ambiguous = @("→", "←", "·", "β", "×", "（", "）") | Where-Object { $fullText.Contains($_) }
-Check "对齐区域没有 Unicode 歧义宽度字符（箭头/beta/乘号/括号全 ASCII）" (@($ambiguous).Count -eq 0) ($ambiguous -join " ")
+# 肉类 E2E
+$meatScript = "2" + ("." * 149)
+$meat = Run-Game @("--seed","7","--frames","15","--speed","10","--turbo","--plain","--view","10x6","--trace","1","--script",$meatScript)
+$mOut = $meat.StdOut
+Check ($meat.ExitCode -eq 0) "狩猎 E2E 150 tick：退出码 0"
+Check ((Get-SummaryInt $mOut "肉类") -ge 6 -and (Get-SummaryInt $mOut "目标肉类") -eq 6 -and (Get-SummaryInt $mOut "肉类缺口") -eq 0 -and (Get-SummaryInt $mOut "肉类压力") -eq 0) "狩猎：肉类>=目标6，缺口0，肉压力0"
+Check ((Get-SummaryInt $mOut "木材") -eq 0 -and (Get-SummaryInt $mOut "铁矿") -eq 0) "只催肉类：木材/铁矿保持 0"
+Test-HomeIdle $mOut "狩猎完成"
+$mPress = Get-TracePressure $meat.StdErr 1
+$mMid = @($mPress | Where-Object { $_ -gt 0 -and $_ -lt 100 })
+Check (($mPress -contains 100) -and ($mPress[-1] -eq 0) -and $mMid.Count -ge 1) "狩猎 trace 肉压力从100降到0，并出现中间比例档" ($mPress -join ",")
+Check ($mOut -match "猎人.*攻击=10" -and $mOut -match "伐木工.*攻击=0" -and $mOut -match "矿工.*攻击=0") "摘要只有猎人 attack=10，伐木工/矿工 attack=0"
+Check (($meat.StdErr -match "Hunter") -and ($meat.StdErr -match "Meat")) "trace 出现猎人/肉背负"
 
-# 显式 --view 40x15：固定视口尺寸，仍可小窗口调试。
-$smallRun = Invoke-GameRaw @("--seed", "7", "--script", "1", "--frames", "1", "--turbo", "--plain", "--view", "40x15") "smallview"
-$smallFrame = Get-LastFrame $smallRun.Lines '^\+- TANK KINGDOM' 17
-$smallWidths = @($smallFrame | ForEach-Object { Get-DisplayWidth $_ } | Select-Object -Unique)
-Check "--view 40x15：不降级，输出 17 行 x 138 列等宽帧（40*2+2+56）" ($smallFrame.Count -eq 17 -and $smallWidths.Count -eq 1 -and $smallWidths[0] -eq 138) "行=$($smallFrame.Count) 宽=$($smallWidths -join ',')"
-$smallText = $smallFrame -join [Environment]::NewLine
-Check "--view 40x15：小视口仍显示标题/库存/生态/第一层等实时信息" ($smallText.Contains("王国观测台") -and $smallText.Contains("Tree(T) 12/12") -and $smallText.Contains("[第一层 王国 -> 群体]"))
+# 铁矿 E2E
+$ironScript = "3" + ("." * 299)
+$iron = Run-Game @("--seed","7","--frames","30","--speed","10","--turbo","--plain","--view","10x6","--trace","1","--script",$ironScript)
+$iOut = $iron.StdOut
+$ironQty = Get-SummaryInt $iOut "铁矿"
+$ironRes = -999; $ironTiles = -999
+$im = [regex]::Match($iOut, "铁矿脉\s*:\s*(\d+)\s*格\s*\|\s*总储量\s*(\d+)")
+if ($im.Success) { $ironTiles = [int]$im.Groups[1].Value; $ironRes = [int]$im.Groups[2].Value }
+Check ($iron.ExitCode -eq 0) "采矿 E2E 300 tick：退出码 0"
+Check ($ironQty -ge 9 -and (Get-SummaryInt $iOut "目标铁矿") -eq 9 -and (Get-SummaryInt $iOut "铁矿缺口") -eq 0 -and (Get-SummaryInt $iOut "铁矿压力") -eq 0) "采矿：铁矿>=目标9，缺口0，铁压力0"
+Check ((Get-SummaryInt $iOut "木材") -eq 0 -and (Get-SummaryInt $iOut "肉类") -eq 0) "只催铁矿：木材/肉类保持 0"
+Check ($ironTiles -eq 6 -and $ironRes -eq (180 - $ironQty)) "矿脉6格总储量=180-已交铁矿（实采与交货守恒）" "tiles=$ironTiles reserve=$ironRes qty=$ironQty"
+Test-HomeIdle $iOut "采矿完成"
+$iPress = Get-TracePressure $iron.StdErr 2
+Check (($iPress -contains 100) -and ($iPress[-1] -eq 0) -and ($iPress -contains 66) -and ($iPress -contains 33)) "采矿 trace 铁压力 100->66->33->0（每趟3/批次9）" ($iPress -join ",")
+Check ($iron.StdErr -match "Miner" -and $iron.StdErr -match "Iron") "trace 出现矿工/铁矿背负"
 
-$tinyViewRun = Invoke-GameRaw @("--seed", "1", "--view", "4x3", "--script", "q", "--frames", "3", "--turbo", "--plain") "tinyview"
-$tinyFrame = Get-LastFrame $tinyViewRun.Lines '^\+- TANK KINGDOM' 8
-$tinyWidths = @($tinyFrame | ForEach-Object { Get-DisplayWidth $_ } | Select-Object -Unique)
-Check "--view 4x3 被夹到最小 10x6 视口：输出 8 行 x 78 列正常帧而不崩" ($tinyViewRun.ExitCode -eq 0 -and $tinyFrame.Count -eq 8 -and $tinyWidths.Count -eq 1 -and $tinyWidths[0] -eq 78) "exit=$($tinyViewRun.ExitCode) 行=$($tinyFrame.Count) 宽=$($tinyWidths -join ',')"
+# 三资源协作
+$allScript = "123" + ("." * 297)
+$all = Run-Game @("--seed","7","--frames","30","--speed","10","--turbo","--plain","--view","10x6","--script",$allScript)
+$aOut = $all.StdOut
+Check ($all.ExitCode -eq 0) "三资源协作 300 tick：退出码 0"
+Check ((Get-SummaryInt $aOut "木材") -ge 5 -and (Get-SummaryInt $aOut "肉类") -ge 6 -and (Get-SummaryInt $aOut "铁矿") -ge 9 -and (Get-SummaryInt $aOut "木材缺口") -eq 0 -and (Get-SummaryInt $aOut "肉类缺口") -eq 0 -and (Get-SummaryInt $aOut "铁矿缺口") -eq 0 -and (Get-SummaryInt $aOut "木头压力") -eq 0 -and (Get-SummaryInt $aOut "肉类压力") -eq 0 -and (Get-SummaryInt $aOut "铁矿压力") -eq 0) "协作：三资源达标/缺口0/三压力0"
+Test-HomeIdle $aOut "三资源协作完成"
+$aRes = [regex]::Match($aOut, "铁矿脉\s*:\s*(\d+)\s*格\s*\|\s*总储量\s*(\d+)")
+Check ($aRes.Success -and [int]$aRes.Groups[2].Value -eq (180 - (Get-SummaryInt $aOut "铁矿"))) "协作：矿脉总储量与交铁守恒"
 
-Write-Host ""
-Write-Host "=== 4. 端到端：催木材 -> 砍倒背负 -> 回据点交货 -> 缺口降压 -> 全员归巢 ===" -ForegroundColor Cyan
-$harvestScript = "1" + "." * 700
-$hr = Invoke-GameRaw @("--seed", "7", "--script", $harvestScript, "--frames", "700", "--turbo", "--plain", "--trace", "1") "harvest"
-$hl = $hr.Lines
-$trace = $hr.ErrLines
-$traceText = $trace -join [Environment]::NewLine
-$wood = Get-SummaryInt $hl '^木材\s*:\s*(\d+)'
-$target = Get-SummaryInt $hl '^目标木材\s*:\s*(\d+)'
-$gap = Get-SummaryInt $hl '^木材缺口\s*:\s*(\d+)'
-$pressure = Get-SummaryInt $hl '^木头压力\s*:\s*(\d+)'
-$treeNum = Get-SummaryInt $hl '^剩余树\s*:\s*(\d+)'
-Check "催木材 700 tick：退出码 0，库存达到/超过目标 5，缺口 0，压力 0" ($hr.ExitCode -eq 0 -and $target -eq 5 -and $wood -ge 5 -and $gap -eq 0 -and $pressure -eq 0) "exit=$($hr.ExitCode) wood=$wood target=$target gap=$gap pressure=$pressure"
-$sumText = $hl -join [Environment]::NewLine
-$res1ok = $sumText -match '居民 #1\s*:\s*Idle \([^\)]+\) 背负 0/1 手持 Standby beta=1\.000 \[据点内-已同步\]'
-$res2ok = $sumText -match '居民 #2\s*:\s*Idle \([^\)]+\) 背负 0/1 手持 Standby beta=1\.000 \[据点内-已同步\]'
-Check "无命令后 2 名伐木工全部回到 3x3 据点并稳定 Idle/Standby/beta=1.000/carry 0" ($res1ok -and $res2ok) "r1=$res1ok r2=$res2ok"
-$ecoOk = ($sumText -match '生态 Tree\s*:\s*11/12') -and ($sumText -match '生态 Cow\s*:\s*3/3') -and ($sumText -match '生态 Sheep\s*:\s*4/4') -and ($sumText -match '生态 Chicken\s*:\s*5/5')
-Check "世界生态四物种实时统计：Tree 11/12（自然刷新补回 1）、Cow 3/3、Sheep 4/4、Chicken 5/5" $ecoOk
-Check "剩余树统计与自然 Tree 数一致（没有凭空多出的树）" ($treeNum -eq 11) "剩余树=$treeNum"
+# ===========================================================================
+Write-Section "5. 中途停工：0 全部停工、S 全部停工；野外旧令完成，晚到交货仍入账不反弹"
+# ===========================================================================
+$stop0 = Run-Game @("--seed","7","--frames","10","--speed","10","--turbo","--plain","--view","10x6","--script",("2" + ("." * 38) + "0" + ("." * 80)))
+$s0 = $stop0.StdOut
+Check ($stop0.ExitCode -eq 0) "按 0 停工 100 tick：退出码0"
+$s0Target = Get-SummaryInt $s0 "目标肉类"; $s0Meat = Get-SummaryInt $s0 "肉类"
+Check ($s0Target -ge 1 -and $s0Meat -gt $s0Target) "中途按0：肉目标=停工当时库存(>=1)，晚到在途肉仍入账且库存超过目标" "target=$s0Target meat=$s0Meat"
+Check ((Get-SummaryInt $s0 "肉类缺口") -eq 0 -and (Get-SummaryInt $s0 "肉类压力") -eq 0 -and (Get-SummaryInt $s0 "木头压力") -eq 0 -and (Get-SummaryInt $s0 "铁矿压力") -eq 0) "按0停工：三压力恒0，晚到交货不反弹"
+Check ((Get-SummaryInt $s0 "木材") -eq 0 -and (Get-SummaryInt $s0 "铁矿") -eq 0 -and (Get-SummaryInt $s0 "目标木材") -eq 0 -and (Get-SummaryInt $s0 "目标铁矿") -eq 0) "只催过肉：木/铁目标与库存保持0"
+Test-HomeIdle $s0 "按0停工归巢"
+$stopS = Run-Game @("--seed","7","--frames","20","--speed","10","--turbo","--plain","--view","10x6","--script",("123" + ("." * 86) + "S" + ("." * 110)))
+$sS = $stopS.StdOut
+Check ($stopS.ExitCode -eq 0) "按 S 全部停工 200 tick：退出码0"
+$sw = Get-SummaryInt $sS "目标木材"; $sm = Get-SummaryInt $sS "目标肉类"; $si = Get-SummaryInt $sS "目标铁矿"
+$wk = Get-SummaryInt $sS "木材"; $mk = Get-SummaryInt $sS "肉类"; $ik = Get-SummaryInt $sS "铁矿"
+Check ($sw -eq 2 -and $sm -eq 3 -and $si -eq 0) "按S：三项目标降为当时库存 木2/肉3/铁0" "$sw/$sm/$si"
+Check ($wk -gt $sw -and $mk -gt $sm -and $ik -gt $si) "按S后晚到的木/肉/铁在途交货全部正确入账" "stocks=$wk/$mk/$ik targets=$sw/$sm/$si"
+Check ((Get-SummaryInt $sS "木材缺口") -eq 0 -and (Get-SummaryInt $sS "肉类缺口") -eq 0 -and (Get-SummaryInt $sS "铁矿缺口") -eq 0 -and (Get-SummaryInt $sS "木头压力") -eq 0 -and (Get-SummaryInt $sS "肉类压力") -eq 0 -and (Get-SummaryInt $sS "铁矿压力") -eq 0) "按S停工后三缺口/三压力全0"
+Test-HomeIdle $sS "按S全部停工归巢"
 
-Check "--trace 每 tick 往 stderr 输出一行（700 行），不污染 stdout 画面" ($trace.Count -eq 700 -and @($hl | Select-String -Pattern '^# tick=').Count -eq 0) "stderr=$($trace.Count)"
-Check "trace 行格式：tick + 16 位指纹 + 库存/目标/压力/树/两名伐木工" ($trace.Count -gt 0 -and $trace[0] -match '^# tick=\d+\s+hash=[0-9a-f]{16}\s+wood=\d+\s+target=\d+\s+pressure=\d+')
-$seenPressures = @()
-foreach ($pv in @(100, 80, 60, 40, 20, 0)) {
-    if ($traceText -match ("pressure=" + $pv + " ")) { $seenPressures += $pv }
-}
-Check "交货后压力按剩余缺口比例逐档下降：100 -> 80 -> 60 -> 40 -> 20 -> 0 全在 trace 出现" ($seenPressures.Count -eq 6) "实际 $($seenPressures -join ',')"
-$returnSeen = @($trace | Select-String -Pattern '^# tick=\d+.*wood=1\s+target=5\s+pressure=80 .*Return/Harvest')
-Check "真正出现 Return 状态并回据点交货：首笔交货时 trace 为 wood=1, pressure=80, Return/Harvest" ($returnSeen.Count -ge 1)
-$noTelepathyHarvest = @($trace | Select-String -Pattern '^# tick=\d+.*target=5\s+pressure=0 .*r2=\([^\)]*\)/Work/Harvest')
-Check "已降压到 0 后，仍在野外的 #2 仍手持 Harvest 执行旧令（无心灵感应），最终才归巢" ($noTelepathyHarvest.Count -ge 1 -and $trace[$trace.Count - 1] -match 'r1=.*Idle/Standby r2=.*Idle/Standby')
+# ===========================================================================
+Write-Section "6. 不开工基线：300 tick 无命令，4 人据点待命，生态/矿脉满额静止账本"
+# ===========================================================================
+$baseRun = Run-Game @("--seed","7","--frames","30","--speed","10","--turbo","--plain","--view","10x6","--script",("." * 300))
+$bOut = $baseRun.StdOut
+Check ($baseRun.ExitCode -eq 0) "无命令 300 tick：退出码0"
+Check ((Get-SummaryInt $bOut "木材") -eq 0 -and (Get-SummaryInt $bOut "肉类") -eq 0 -and (Get-SummaryInt $bOut "铁矿") -eq 0 -and (Get-SummaryInt $bOut "目标木材") -eq 0 -and (Get-SummaryInt $bOut "目标肉类") -eq 0 -and (Get-SummaryInt $bOut "目标铁矿") -eq 0 -and (Get-SummaryInt $bOut "手动注入") -eq 0) "无命令：三库存/三目标全0，手动注入0次"
+Check ((Get-SummaryInt $bOut "木头压力") -eq 0 -and (Get-SummaryInt $bOut "肉类压力") -eq 0 -and (Get-SummaryInt $bOut "铁矿压力") -eq 0) "无命令：三压力全0"
+Check ($bOut -match "生态 Tree : 12/12" -and $bOut -match "生态 Cow : 3/3" -and $bOut -match "生态 Sheep : 4/4" -and $bOut -match "生态 Chicken : 5/5" -and (Get-SummaryInt $bOut "剩余树") -eq 12) "无命令：四物种自然数保持满额 Tree12/Cow3/Sheep4/Chicken5"
+Check ($bOut -match "铁矿脉\s*:\s*6 格 \| 总储量 180") "无命令：矿脉6格总储量180分毫未动"
+Test-HomeIdle $bOut "无命令基线"
+Check ($baseRun.StdErr -eq "") "未加 --trace 时 stderr 为空"
 
-Write-Host ""
-Write-Host "=== 5. 中途停工：野外沿用旧令；回据点才同步；晚到木材仍正确入库 ===" -ForegroundColor Cyan
-$stopScript = "12" + "." * 498
-$sr = Invoke-GameRaw @("--seed", "7", "--script", $stopScript, "--frames", "500", "--turbo", "--plain", "--trace", "1") "stop"
-$sl = $sr.Lines
-$st = $sr.ErrLines
-$tick2 = @($st | Select-String -Pattern '^# tick=2\s')
-Check "第 2 tick 按 2 停工：目标立刻降为库存 0，压力立刻归零" ($tick2.Count -eq 1 -and $tick2[0].Line -match 'wood=0\s+target=0\s+pressure=0')
-Check "第 2 tick：#1 在据点内同步到 Standby，而野外 #2 仍沿用旧 Harvest（禁止心灵感应）" ($tick2.Count -eq 1 -and $tick2[0].Line -match 'r1=\([^\)]*\)/Work/Standby r2=\([^\)]*\)/Work/Harvest')
-$sw = Get-SummaryInt $sl '^木材\s*:\s*(\d+)'
-$starget = Get-SummaryInt $sl '^目标木材\s*:\s*(\d+)'
-$sp = Get-SummaryInt $sl '^木头压力\s*:\s*(\d+)'
-$ssum = $sl -join [Environment]::NewLine
-$sIdle = ($ssum -match '居民 #1\s*:\s*Idle \([^\)]+\) 背负 0/1 手持 Standby beta=1\.000 \[据点内-已同步\]') -and ($ssum -match '居民 #2\s*:\s*Idle \([^\)]+\) 背负 0/1 手持 Standby beta=1\.000 \[据点内-已同步\]')
-Check "停工后野外者完成旧令才归巢：最终 2 人都在据点内 Idle，手持 Standby/beta=1.000" $sIdle
-Check "停工目标保持旧库存 0、压力一直为 0；晚到交货仍入账（木材 $sw）且不反弹压力" ($starget -eq 0 -and $sp -eq 0 -and $sw -ge 1) "wood=$sw target=$starget pressure=$sp"
+# ===========================================================================
+Write-Section "7. 边界 / 重开 / --help"
+# ===========================================================================
+$tinyMap = Run-Game @("--seed","1","--width","5","--height","5","--trees","0","--script",".","--frames","1","--turbo","--plain")
+Check ($tinyMap.ExitCode -eq 0 -and $tinyMap.StdOut -match "地图\s*:\s*5 x 5" -and $tinyMap.StdOut -match "Tree : 0/0") "5x5 极小球地图不崩（0 树）"
+$walls = Run-Game @("--seed","1","--walls","60","--script",".","--frames","1","--turbo","--plain","--view","10x6")
+Check ($walls.ExitCode -eq 0 -and $walls.StdOut -match "地图\s*:\s*50 x 50" -and $walls.StdOut -match "状态=Idle") "60% 高密度山体不崩，四实体正常"
+$noTree = Run-Game @("--seed","1","--trees","0","--frames","15","--speed","10","--turbo","--plain","--view","10x6","--script",("1" + ("." * 149)))
+$nt = $noTree.StdOut
+Check ($noTree.ExitCode -eq 0 -and (Get-SummaryInt $nt "木材") -eq 0 -and (Get-SummaryInt $nt "目标木材") -eq 5 -and (Get-SummaryInt $nt "木材缺口") -eq 5 -and (Get-SummaryInt $nt "木头压力") -eq 100 -and $nt -match "剩余树\s*:\s*0") "0 棵树催木材不崩：目标5/缺口5/压力100，木材0且无人白跑"
+$manyTrees = Run-Game @("--seed","1","--trees","999","--script",".","--frames","1","--turbo","--plain","--view","10x6")
+Check ($manyTrees.ExitCode -eq 0 -and (Get-SummaryInt $manyTrees.StdOut "剩余树") -eq 999 -and $manyTrees.StdOut -match "Tree : 999/999") "要 999 棵树：全部合法落地，数量999不崩"
+$maxSpeed = Run-Game @("--seed","1","--speed","999","--frames","1","--turbo","--plain","--view","10x6","--script",("." * 600))
+Check ($maxSpeed.ExitCode -eq 0 -and (Get-SummaryInt $maxSpeed.StdOut "经过 tick") -eq 500 -and (((Get-LastFrame $maxSpeed.StdOut 8) -join "`n") -match "倍速 500x")) "--speed 999 夹到 500x：一帧500 tick，面板显示 倍速 500x"
+$restart = Run-Game @("--seed","11","--script","r....q","--frames","12","--speed","1","--turbo","--plain","--view","10x6")
+$markerCount = ([regex]::Matches($restart.StdOut, "===== 新的一局 =====")).Count
+Check ($restart.ExitCode -eq 0 -and $markerCount -eq 2) "重开触发新一局标记（首次 + 重开 = 2）" "markers=$markerCount"
+Check ((Get-SummaryInt $restart.StdOut "种子") -eq 1032213998) "重开后种子按 LCG 变化（11 -> 1032213998）"
+$help = Run-Game @("--help")
+Check ($help.ExitCode -eq 0 -and $help.StdOut -match "--speed" -and $help.StdOut -match "0\.5" -and $help.StdOut -match "--view" -and $help.StdOut -match "--seed" -and $help.StdOut -match "--turbo") "--help 列出 --seed/--view/--speed(含0.5)/--turbo"
+Check ($help.StdOut -match "1/w" -and $help.StdOut -match "2 催肉类" -and $help.StdOut -match "3 催铁矿" -and $help.StdOut -match "0/S" -and $help.StdOut -match "0\.5x") "--help 列出 v3 按键 1/2/3/0/S 与 0.5x 档位"
 
-Write-Host ""
-Write-Host "=== 6. 不开工基线：没有命令就完全不砍树，四物种满额静止 ===" -ForegroundColor Cyan
-$nr = Invoke-GameRaw @("--seed", "7", "--trees", "6", "--walls", "0", "--script", ("." * 300), "--frames", "300", "--turbo", "--plain") "nocommand"
-$nl = $nr.Lines
-$nsum = $nl -join [Environment]::NewLine
-Check "无命令 300 tick：退出码 0，木材 0、目标 0、压力 0" ($nr.ExitCode -eq 0 -and (Get-SummaryInt $nl '^木材\s*:\s*(\d+)') -eq 0 -and (Get-SummaryInt $nl '^目标木材\s*:\s*(\d+)') -eq 0 -and (Get-SummaryInt $nl '^木头压力\s*:\s*(\d+)') -eq 0)
-Check "无命令：2 名伐木工都留在据点内 Idle，未被派活" ($nsum -match '居民 #1\s*:\s*Idle \([^\)]+\) 背负 0/1 手持 Standby beta=1\.000 \[据点内-已同步\]' -and $nsum -match '居民 #2\s*:\s*Idle \([^\)]+\) 背负 0/1 手持 Standby beta=1\.000 \[据点内-已同步\]')
-Check "空地(--walls 0) 6 棵树一棵不少，Cow/Sheep/Chicken 自然数满额" ($nsum -match '生态 Tree\s*:\s*6/6' -and $nsum -match '生态 Cow\s*:\s*3/3' -and $nsum -match '生态 Sheep\s*:\s*4/4' -and $nsum -match '生态 Chicken\s*:\s*5/5')
-
-Write-Host ""
-Write-Host "=== 7. 参数边界 / 重开 / --help ===" -ForegroundColor Cyan
-$tinyMap = Invoke-GameRaw @("--seed", "1", "--width", "5", "--height", "5", "--trees", "0", "--script", "q", "--frames", "3", "--turbo", "--plain") "tiny"
-Check "5x5 极小球地图不崩" ($tinyMap.ExitCode -eq 0 -and (($tinyMap.Lines -join [Environment]::NewLine) -match '地图\s*:\s*5 x 5'))
-$dense = Invoke-GameRaw @("--seed", "1", "--walls", "60", "--script", "q", "--frames", "3", "--turbo", "--plain") "dense"
-Check "60% 高密度山体经过元胞自动机/剪枝不崩" ($dense.ExitCode -eq 0 -and (($dense.Lines -join [Environment]::NewLine) -match '种子\s*:\s*1'))
-$zero = Invoke-GameRaw @("--seed", "1", "--trees", "0", "--script", ("1" + "." * 60 + "q"), "--frames", "70", "--turbo", "--plain") "zero"
-$zeroText = $zero.Lines -join [Environment]::NewLine
-Check "一棵树都没有时催木材也不崩：木材 0、压力 100、工作候选不可行路径安全" ($zero.ExitCode -eq 0 -and (Get-SummaryInt $zero.Lines '^木材\s*:\s*(\d+)') -eq 0 -and $zeroText -match '生态 Tree\s*:\s*0/0')
-$many = Invoke-GameRaw @("--seed", "1", "--trees", "999", "--script", "q", "--frames", "3", "--turbo", "--plain") "many"
-$manyLines = $many.Lines
-$manyTrees = Get-SummaryInt $manyLines '^剩余树\s*:\s*(\d+)'
-Check "要 999 棵树也不会崩：只放在合法平地，数量不超过请求" ($many.ExitCode -eq 0 -and $manyTrees -gt 0 -and $manyTrees -le 999) "剩余树=$manyTrees"
-$speed = Invoke-GameRaw @("--seed", "1", "--speed", "999999", "--script", "q", "--frames", "3", "--turbo", "--plain") "speed"
-Check "--speed 超大值被夹到最高档 500x，不会假装卡死" ($speed.ExitCode -eq 0 -and (($speed.Lines -join [Environment]::NewLine) -match '种子\s*:\s*1'))
-
-$restart = Invoke-GameRaw @("--seed", "11", "--script", "r....q", "--frames", "12", "--turbo", "--plain") "restart"
-$restartText = $restart.Lines -join [Environment]::NewLine
-$newGames = @($restart.Lines | Select-String -Pattern '^===== 新的一局 =====$').Count
-Check "重开触发新一局标记（至少 2 次：首次 + 重开）" ($restart.ExitCode -eq 0 -and $newGames -ge 2) "标记数=$newGames"
-$seedLine = @($restart.Lines | Select-String -Pattern '^种子\s*:' | Select-Object -Last 1)
-Check "重开后种子变了（$($seedLine.Line.Trim())）" ($seedLine.Count -eq 1 -and $seedLine[0].Line -notmatch ':\s*11\s*$')
-
-$help = @(& $Exe --help 2>&1)
-$helpText = $help -join [Environment]::NewLine
-Check "--help 正常输出程序名与严格全图说明" ($helpText -match 'TANK KINGDOM' -and $helpText -match '严格全图' -and $helpText -match '158')
-Check "--help 列出 --trees / --speed / --view 与三层关键选项" ($helpText -match '--trees' -and $helpText -match '--speed' -and $helpText -match '--view' -and $helpText -match '--turbo')
-
-Write-Host ""
-$passed = $script:total - $script:fail
-Write-Host ("端到端回归结果：通过 $passed / $($script:total) 项，失败 $($script:fail) 项") -ForegroundColor Cyan
+# ===========================================================================
+Write-Host "`n===== 端到端回归结果 =====" -ForegroundColor Cyan
+$total = $script:pass + $script:fail
 if ($script:fail -eq 0) {
+    Write-Host "通过 $($script:pass) / $total 项，失败 0 项" -ForegroundColor Green
     Write-Host "全部通过" -ForegroundColor Green
     exit 0
 } else {
-    Write-Host "$($script:fail) 项失败" -ForegroundColor Red
+    Write-Host "通过 $($script:pass) / $total 项，失败 $($script:fail) 项" -ForegroundColor Red
     exit 1
 }

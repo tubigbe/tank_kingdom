@@ -2,16 +2,17 @@
 // input.cpp
 // ----------------------------------------------------------------------------
 // 脚本字符约定（同时也是 --script 的语法）：
-//   1 / w     王国注入"缺木头"（木头压力拉满）
-//   2 / s     王国注入"不缺了"（木头压力清零）
-//   [ / ]     减速 / 加速
+//   1 / w     王国注入"缺木材"（木材目标 + 一批）
+//   2         王国注入"缺肉"（肉类目标 + 一批）
+//   3         王国注入"缺铁矿"（铁矿目标 + 一批）
+//   0 / S / s 全部停工（三项目标=当前库存，三压力归零）
+//   [ / ]     减速 / 加速（[ 从 1x 可降到 0.5x）
 //   空格      暂停 / 继续
 //   r         重开
 //   q         退出
 //   .         空等一帧
 //
-// 为什么 'w' / 's' 也能当命令：脚本可读性。
-//   --script "wwww......ssss" 比 "--script \"1111......2222\"" 好读得多。
+// 为什么 'w' 也能当命令：脚本可读性。
 // ============================================================================
 #include "input.h"
 
@@ -80,7 +81,9 @@ InputState Input::poll() {
 
         switch (ch) {
             case '1': case 'w': case 'W': state.demandWood = true; break;
-            case '2': case 's': case 'S': state.demandStop = true; break;
+            case '2': state.demandMeat = true; break;
+            case '3': state.demandIron = true; break;
+            case '0': case 's': case 'S': state.demandStop = true; break;
             case '[': case '{': state.speedDown = true; break;
             case ']': case '}': state.speedUp = true; break;
             case ' ': state.togglePause = true; break;
@@ -119,7 +122,9 @@ InputState Input::poll() {
 
         switch (ch) {
             case '1': case 'w': case 'W': state.demandWood = true; break;
-            case '2': case 's': case 'S': state.demandStop = true; break;
+            case '2': state.demandMeat = true; break;
+            case '3': state.demandIron = true; break;
+            case '0': case 's': case 'S': state.demandStop = true; break;
             case '[': case '{': state.speedDown = true; break;
             case ']': case '}': state.speedUp = true; break;
             case ' ': state.togglePause = true; break;

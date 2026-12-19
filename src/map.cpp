@@ -10,6 +10,8 @@
 #include <queue>
 #include <utility>
 
+#include "fingerprint.h"
+
 namespace tk {
 namespace {
 
@@ -23,8 +25,9 @@ bool blocksSight(Tile t) { return t == Tile::Wall || t == Tile::Ore; }
 GameMap::GameMap(int width, int height)
     // 下限 5x5：再小的话"边框 + 出生区留空"就把地图填满了。
     : width_(width > 4 ? width : 5), height_(height > 4 ? height : 5) {
-    tiles_.assign(static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_),
-                  Tile::Floor);
+    const std::size_t cells = static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_);
+    tiles_.assign(cells, Tile::Floor);
+    oreReserve_.assign(cells, 0);
 }
 
 bool GameMap::inBounds(const Vec2& p) const {
@@ -43,7 +46,11 @@ bool GameMap::isWalkable(const Vec2& p) const {
 }
 
 void GameMap::setTile(const Vec2& p, Tile t) {
-    if (inBounds(p)) tiles_[index(p)] = t;
+    if (!inBounds(p)) return;
+    const std::size_t i = index(p);
+    tiles_[i] = t;
+    // 任何写入 Ore 的路径都从地图配置的默认储量起步；改成非 Ore 则清零。
+    oreReserve_[i] = (t == Tile::Ore) ? std::max(0, oreReservePerTile_) : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -52,8 +59,11 @@ void GameMap::setTile(const Vec2& p, Tile t) {
 void GameMap::generate(const MapConfig& cfg, Rng& rng) {
     width_ = std::max(5, cfg.width);
     height_ = std::max(5, cfg.height);
-    tiles_.assign(static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_),
-                  Tile::Floor);
+    const std::size_t cells = static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_);
+    tiles_.assign(cells, Tile::Floor);
+    oreReserve_.assign(cells, 0);
+    oreReservePerTile_ = std::max(0, cfg.oreReservePerTile);
+    oreYieldPerMine_ = std::max(0, cfg.oreYieldPerMine);
 
     // ① 封闭边界
     carveBorders();
@@ -63,14 +73,15 @@ void GameMap::generate(const MapConfig& cfg, Rng& rng) {
         growMountains(cfg.wallDensityPercent, cfg.wallSmoothingIterations, rng);
     }
 
-    // ③ 随机河流（可配置关闭；永不动外边框与中心据点）
+    // ③ 随机河流（可配置关闭；永不动外边框、10x10 据点矩形及出生保护带）
     if (cfg.generateRiver) carveRiver(cfg, rng);
 
-    // ④ 据点 / 出生区保护：至少覆盖 3x3 据点与 spawnClearRadius
+    // ④ 据点 / 出生区保护：整个 width x height 据点矩形强制 Floor，再叠旧 radius。
     const Vec2 spawn = defaultSpawn();
+    clearRect(spawn, cfg.baseWidth, cfg.baseHeight);
     clearArea(spawn, std::max(1, cfg.spawnClearRadius));
 
-    // ⑤ 矿脉替换山体边缘（在地图种子内固定，不参与自然刷新）
+    // ⑤ 矿脉替换山体边缘；每个 Ore 格由 setTile 写入 oreReservePerTile_ 初始储量。
     replaceOre(spawn, cfg, rng);
 
     // ⑥ 最后剪枝：从出生点走不到的可通行格（Floor/Water）变回山体。
@@ -139,9 +150,10 @@ void GameMap::growMountains(int densityPercent, int iterations, Rng& rng) {
 //   * lateral 是侧向中心；drift ∈ {-1,0,1} 是动量。每步大概率保持原动量，
 //     否则重新掷一个；撞到河岸走廊边界就反弹。整数坐标、整数步长。
 //   * 河宽 1~3，初始随机，每一步以 25% 概率在 ±1 内轻微变化。
-//   * 为了既不碰中心 3x3 又被后续 clearArea(spawnClearRadius) 不被截断，
-//     侧向走廊整体避开中心方形 ±(max(1,spawnClearRadius)+1)，并给河宽留 1 格。
-//     默认 50x50、半径3 时：北侧走廊 y∈[2,20]，南侧 y∈[30,47]。
+//   * v3：侧向走廊同时避开 10x10 据点矩形（含河宽 ±1 与 1 格缓冲）和
+//     圆形出生保护带 spawnClearRadius。默认 50x50、据点 [20..29]^2、半径3：
+//     横向河侧向中心 y 只能落在 [2..18] 或 [31..47]（河宽最多占 y±1 => 水在
+//     [1..19] 或 [30..48]），绝不进入据点 y∈[20..29]；纵向河同理避开 x。
 //   * 只在内部格落 Water，不覆盖外边框，因此四边仍然封闭。
 // 全程只调用传入的 Rng，无其它随机源。
 void GameMap::carveRiver(const MapConfig& cfg, Rng& rng) {
@@ -151,15 +163,22 @@ void GameMap::carveRiver(const MapConfig& cfg, Rng& rng) {
     const Vec2 center = defaultSpawn();
     const int lane = horizontal ? center.y : center.x;
     const int clearR = std::max(1, cfg.spawnClearRadius);
-    const int guard = clearR + 1;
 
     // 宽度最多 3（中心 ±1），所以中心坐标至少离内部边界 1 格。
     const int minLateral = 2;
     const int maxLateral = lateralLen - 3;
     if (maxLateral < minLateral || primaryLen < 5) return;  // 地图太小，不强行放河
 
-    const int lowMax = std::min(maxLateral, lane - guard - 1);
-    const int highMin = std::max(minLateral, lane + guard + 1);
+    // 两条避让带都要留 1 格缓冲：
+    //   * 旧的圆形出生保护带：河宽中心 ±1 在 lane ±(clearR+1) 之外；
+    //   * 10x10 据点矩形：横向河必须整条河宽都在 [baseMinY, baseMaxY] 之外；
+    //     纵向河同理避开 [baseMinX, baseMaxX]。width=10 默认 y/x∈[20..29]。
+    const int bw = std::max(1, cfg.baseWidth);
+    const int bh = std::max(1, cfg.baseHeight);
+    const int baseMinAcross = horizontal ? center.y - bh / 2 : center.x - bw / 2;
+    const int baseMaxAcross = baseMinAcross + (horizontal ? bh : bw) - 1;
+    const int lowMax = std::min(maxLateral, std::min(lane - clearR - 2, baseMinAcross - 2));
+    const int highMin = std::max(minLateral, std::max(lane + clearR + 2, baseMaxAcross + 2));
     const bool hasLow = minLateral <= lowMax;
     const bool hasHigh = highMin <= maxLateral;
     if (!hasLow && !hasHigh) return;
@@ -219,7 +238,24 @@ void GameMap::carveRiver(const MapConfig& cfg, Rng& rng) {
     }
 }
 
-// ④ 出生点 / 据点周围强制留空。只改内部格，绝不破坏外边框。
+// ④a 据点矩形强制留空：与 KingdomBase 完全相同的整数分界。
+// minX = center.x - width/2, maxX = minX + width - 1（y 同理）；只改内部格，不破边框。
+void GameMap::clearRect(const Vec2& center, int width, int height) {
+    const int w = std::max(0, width);
+    const int h = std::max(0, height);
+    if (w == 0 || h == 0) return;
+    const int minX = center.x - w / 2;
+    const int maxX = minX + w - 1;
+    const int minY = center.y - h / 2;
+    const int maxY = minY + h - 1;
+    for (int y = std::max(1, minY); y <= std::min(height_ - 2, maxY); ++y) {
+        for (int x = std::max(1, minX); x <= std::min(width_ - 2, maxX); ++x) {
+            setTile(Vec2{x, y}, Tile::Floor);
+        }
+    }
+}
+
+// ④b 旧 radius 出生点留空（额外保护带）；同样只改内部格。
 void GameMap::clearArea(const Vec2& center, int radius) {
     const int r = std::max(0, radius);
     for (int y = std::max(1, center.y - r); y <= std::min(height_ - 2, center.y + r); ++y) {
@@ -368,8 +404,68 @@ void GameMap::pruneUnreachable(const Vec2& from) {
                     }
                 }
             }
-            if (!hasRockNeighbor) tiles_[index(p)] = Tile::Floor;
+            if (!hasRockNeighbor) setTile(p, Tile::Floor);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 铁矿脉有限储量
+// ---------------------------------------------------------------------------
+int GameMap::oreReserveAt(const Vec2& p) const {
+    if (!inBounds(p) || at(p) != Tile::Ore) return 0;
+    return oreReserve_[index(p)];
+}
+
+int GameMap::oreTileCount() const {
+    int count = 0;
+    for (std::size_t i = 0; i < tiles_.size(); ++i) {
+        if (tiles_[i] == Tile::Ore && oreReserve_[i] > 0) ++count;
+    }
+    return count;
+}
+
+int GameMap::totalOreReserve() const {
+    int total = 0;
+    for (std::size_t i = 0; i < tiles_.size(); ++i) {
+        if (tiles_[i] == Tile::Ore) total += std::max(0, oreReserve_[i]);
+    }
+    return total;
+}
+
+std::vector<Vec2> GameMap::allOreTiles() const {
+    std::vector<Vec2> out;
+    for (int y = 0; y < height_; ++y) {
+        for (int x = 0; x < width_; ++x) {
+            const std::size_t i = index(Vec2{x, y});
+            if (tiles_[i] == Tile::Ore && oreReserve_[i] > 0) out.push_back(Vec2{x, y});
+        }
+    }
+    return out;
+}
+
+int GameMap::mineOreAt(const Vec2& p, int yieldAmount) {
+    if (yieldAmount <= 0 || !inBounds(p) || at(p) != Tile::Ore) return 0;
+    const std::size_t i = index(p);
+    if (oreReserve_[i] <= 0) return 0;
+    const int actual = std::min(oreReserve_[i], yieldAmount);
+    oreReserve_[i] -= actual;
+    if (oreReserve_[i] == 0) {
+        // 枯竭：矿脉变普通平地，之后可通行，世界生态的生成/游荡都可落在此格。
+        tiles_[i] = Tile::Floor;
+    }
+    return actual;
+}
+
+void GameMap::mixInto(Fingerprint& fp) const {
+    fp.mix(width_);
+    fp.mix(height_);
+    fp.mix(oreReservePerTile_);
+    fp.mix(oreYieldPerMine_);
+    fp.mix(static_cast<std::uint64_t>(tiles_.size()));
+    for (std::size_t i = 0; i < tiles_.size(); ++i) {
+        fp.mix(static_cast<int>(tiles_[i]));
+        fp.mix(oreReserve_[i]);
     }
 }
 

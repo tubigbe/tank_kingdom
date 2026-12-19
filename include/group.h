@@ -1,38 +1,44 @@
 // ============================================================================
-// group.h —— 群体层：把王国的木头压力翻译成群体命令
+// group.h —— 群体层：把木/肉/铁压力按职业翻译成群体命令（v3）
 // ----------------------------------------------------------------------------
-// 群体层仍是无记忆的纯函数：输入 KingdomDemand，输出 GroupOrder。
-//   * pressure == 0                 -> Standby，weight = 1.0
-//   * pressure 达到阈值（默认 1）  -> Harvest，weight = clamp01(pressure / 100)
-// weight 就是个体效用公式里 beta 的动态部分；它随交货后的缺口下降而下降，
-// 且只有在个体回到据点同步命令后才会影响该个体的评分。
-//
-// 契合度表见 group.cpp：Standby {Idle .70, Work .00, Return 1.00, Rest .40}；
-// Harvest {Idle .20, Work .85, Return 1.00, Rest .00}。
-// 表列顺序与 ResidentState 枚举顺序严格一致。
+// 群体层仍是无记忆纯函数：KingdomDemand + GroupConfig + 职业任务 -> GroupOrder。
+//   * 对应压力 == 0 或 < 阈值 -> Standby，weight=1.0
+//   * 对应压力 > 0 且 >= 阈值 -> Harvest/Hunt/Mine，weight=clamp01(pressure/100.0)
+// 契合度表四行：Standby {.70,.00,1.00,.40}；
+//                Harvest/Hunt/Mine 同样 {.20,.85,1.00,.00}。
+// 表列顺序严格对应 ResidentState: Idle, Work, Return, Rest。
 // ============================================================================
 #pragma once
+
+#include <cstddef>
 
 #include "config.h"
 #include "contract.h"
 
 namespace tk {
 
-class WoodcutterGroup {
+class KingdomGroup {
 public:
-    // 一局开始时清空面板理由。群体没有行为状态，因此不进指纹。
     void reset();
 
-    // 纯函数：只读需求，返回值类型 GroupOrder（含任务、契合度表和 beta）。
+    // duty ∈ {Harvest, Hunt, Mine} 决定读哪一项压力；其它值按 Harvest 处理。
+    [[nodiscard]] GroupOrder buildOrder(const KingdomDemand& demand, const GroupConfig& cfg,
+                                        GroupTask duty) const;
+    // 旧接口：等价于 duty=Harvest（木材）。
     [[nodiscard]] GroupOrder buildOrder(const KingdomDemand& demand,
-                                        const GroupConfig& cfg) const;
+                                        const GroupConfig& cfg) const {
+        return buildOrder(demand, cfg, GroupTask::Harvest);
+    }
 
-    // 上一次判断的理由（面板用；观测信息，不属于世界状态）。
-    const char* lastReason() const { return reason_; }
+    // 面板用：某一职业最近一次判断理由。lastReason() 返回木材（Harvest）理由。
+    const char* lastReason() const { return lastReason(GroupTask::Harvest); }
+    const char* lastReason(GroupTask duty) const;
 
 private:
-    // mutable 只为记录面板理由，不改变纯函数的输出。
-    mutable const char* reason_ = "";
+    // mutable 只记面板理由，不改变纯函数输出，不进指纹。
+    mutable const char* reasons_[4] = {nullptr, nullptr, nullptr, nullptr};
 };
+
+using WoodcutterGroup = KingdomGroup;
 
 }  // namespace tk

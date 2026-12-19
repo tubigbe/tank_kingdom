@@ -1,25 +1,23 @@
 // ============================================================================
-// map.h —— 地图：客观地形生成 + 查询 + 寻路
+// map.h —— 地图：客观地形生成 + 查询 + 寻路 + 铁矿脉有限储量（v3）
 // ----------------------------------------------------------------------------
-// 【职责边界】
-// GameMap 只知道地形本身：Floor / Wall / Water / Ore。
-// 它不知道居民、速度或任务；"水比地慢一倍"是伐木工传入的代价函数，
-// 不是地图写死的规则。寻路算法只负责在给定单格代价下找最小总代价路径。
+// 【职责边界】GameMap 只认识地形：Floor / Wall / Water / Ore 与每格铁矿储量。
+// 它不知道居民、速度、王国据点或生态；"水比地慢一倍"由居民传入代价回调。
 //
 // 【生成管线（确定性，只用传入的 Rng）】
-//   1) carveBorders   四周封闭山体
-//   2) mountains      初始按密度撒墙 + 2~3 轮元胞自动机聚成山体
-//   3) river          带惯性的整数随机游走，从一侧流到对侧，避开中心据点
-//   4) clearArea      据点 3x3 与 spawnClearRadius 强制为 Floor
-//   5) ore            把贴着可通行格的山体边缘替换为矿脉（地图固有地质）
-//   6) pruneUnreachable 从出生点洪水填充，剪掉不可达的口袋，并把河切开
-//                        或换矿后残留的孤立单格山岩归并为可通行 Floor
+//   1) carveBorders      四周封闭山体
+//   2) growMountains     初始按密度撒墙 + 元胞自动机聚成山体
+//   3) carveRiver        惯性整数随机游走，避开 10x10 据点矩形与出生保护带
+//   4) clearRect/Area    据点 width x height 全置 Floor，另清 spawnClearRadius
+//   5) replaceOre        贴着可达可通行格的山体边缘替换为矿脉并赋予初始储量
+//   6) pruneUnreachable  剪掉不可达格、归并孤立残岩
 //
-// 【寻路】
-// 加权 Dijkstra，四方向固定为 Up, Down, Left, Right；优先队列按
-// (累计代价, 格下标) 排序、只在严格更小时更新前驱，因此同一张图与同一
-// 代价函数永远得到同一条路径。水陆代价由上层传入，寻路与真实移动共用
-// 同一份代价函数，不会出现"算路按 1、走起来按 2"的漂移。
+// 【矿脉储量】oreReserve_ 与 tiles_ 等长：只有 Tile::Ore 的格有剩余储量。
+// mineOreAt 扣减 actual=min(reserve,yieldAmount)；归零立即把该格改成 Floor。
+// GameMap::mixInto 折进全部地形与储量（矿脉会随开采变化 => 必须是行为状态）。
+//
+// 【寻路】加权 Dijkstra，四方向 Up/Down/Left/Right，最小堆键(代价, 行优先下标)，
+// 只在严格更小时更新前驱；回调返回 <=0 即认为不可走（可用于避让队友占位）。
 // ============================================================================
 #pragma once
 
@@ -34,52 +32,58 @@
 namespace tk {
 
 enum class Tile {
-    Floor,  // 普通平地：可通行、不挡视线、所有自然生态只长在这里
-    Wall,   // 高山 / 山体：不可通行、阻挡视线
-    Water,  // 河流：可通行、不挡视线；NPC 是否减速由各自的代价函数决定
-    Ore,    // 矿脉：不可通行、阻挡视线；地图种子固有，不参与自然刷新
+    Floor,  // 普通平地：可通行、不挡视线、世界生态只落在这里
+    Wall,   // 山体：不可通行、挡视线
+    Water,  // 河流：可通行、不挡视线；是否减速由上层代价函数决定
+    Ore,    // 铁矿脉：不可通行、挡视线；带有限储量，枯竭后变 Floor
 };
 
-// 单格代价回调：给定"即将踏入"的格子坐标，返回正整数代价；<=0 视为不可走。
-// GameMap 不关心这个代价来自哪种 NPC —— 它只做最短路。
+// 单格代价回调：给定"即将踏入"的坐标，返回正整数代价；<=0 视为不可走。
 using TileCostFn = std::function<int(const Vec2&)>;
+
+class Fingerprint;
 
 class GameMap {
 public:
-    // 构造函数只做尺寸初始化，地图内容由 generate() 填。
     GameMap(int width, int height);
 
-    // 随机生成地图，顺序见文件头。传入的 Rng 是唯一随机源。
+    // 随机生成地图；同时为每个 Ore 格写入 cfg.oreReservePerTile 点储量。
     void generate(const MapConfig& cfg, Rng& rng);
 
     int width() const { return width_; }
     int height() const { return height_; }
     std::size_t tileCount() const { return tiles_.size(); }
 
-    // 越界查询一律返回 Wall（不可走且挡视线），调用方省掉边界判断。
     bool inBounds(const Vec2& p) const;
     Tile at(const Vec2& p) const;
-    bool isWalkable(const Vec2& p) const;  // Floor 与 Water 为 true
+    bool isWalkable(const Vec2& p) const;  // Floor 与 Water
+    // 写入地形：Ore 自动获得当前默认储量；非 Ore 储量清零。
     void setTile(const Vec2& p, Tile t);
 
-    // 出生点 / 据点中心：地图正中心。generate 保证周围至少 3x3 是 Floor。
+    // 出生点 / 据点中心：地图正中心。
     Vec2 defaultSpawn() const { return Vec2{width_ / 2, height_ / 2}; }
 
-    // 所有可通行格（Floor + Water）。自然生态只取其中的 Floor。
+    // 全部可通行格（Floor + Water），行优先。
     std::vector<Vec2> walkableTiles() const;
 
-    // 默认等权最短路（每次进入可通行格的代价都是 1）。
-    // 返回：不含起点、含终点的路径；不可达或起终点相同返回空 vector。
-    std::vector<Vec2> findPath(const Vec2& from, const Vec2& to) const;
+    // ---- 铁矿脉有限储量接口 ----
+    int oreReserveAt(const Vec2& p) const;        // 非 Ore / 越界返回 0
+    int oreTileCount() const;                     // 仍有储量的 Ore 格数
+    int totalOreReserve() const;                  // 全部 Ore 剩余储量之和
+    std::vector<Vec2> allOreTiles() const;        // 仍有储量的矿脉格，行优先
+    // 开采：校验 at(p)==Ore && reserve>0；扣减 actual=min(reserve,yieldAmount)；
+    // 剩余归零时立刻把该格地形改为 Tile::Floor。返回实际采出数量（非法/空则 0）。
+    int mineOreAt(const Vec2& p, int yieldAmount);
+    int oreYieldPerMine() const { return oreYieldPerMine_; }
 
-    // 自定义单格代价的加权最短路（Dijkstra）。返回不含起点、含终点的
-    // 最小累计代价路径；地图层面只过滤不可通行地形，代价函数可进一步
-    // 把某些格标为不可走（返回 <=0）。不修改地图。
+    std::vector<Vec2> findPath(const Vec2& from, const Vec2& to) const;
     std::vector<Vec2> findPath(const Vec2& from, const Vec2& to,
                                const TileCostFn& tileCostFn) const;
 
-    // 两点之间是否没有山体/矿脉挡着（Bresenham 直线采样，水不挡视线）。
     bool hasLineOfSight(const Vec2& a, const Vec2& b) const;
+
+    // 全部地形与每格剩余储量/生成参数进指纹。
+    void mixInto(Fingerprint& fp) const;
 
 private:
     std::size_t index(const Vec2& p) const {
@@ -91,20 +95,22 @@ private:
                     static_cast<int>(i / static_cast<std::size_t>(width_))};
     }
 
-    // 只读的洪水填充：返回与 from 通过可通行地形（Floor/Water）连通的格集合。
     std::vector<char> reachableFrom(const Vec2& from) const;
 
-    // generate() 的各步骤，拆开是为了每段都能单独读懂。
     void carveBorders();
     void growMountains(int densityPercent, int iterations, Rng& rng);
     void carveRiver(const MapConfig& cfg, Rng& rng);
+    void clearRect(const Vec2& center, int width, int height);
     void clearArea(const Vec2& center, int radius);
     void replaceOre(const Vec2& spawn, const MapConfig& cfg, Rng& rng);
     void pruneUnreachable(const Vec2& from);
 
     int width_ = 0;
     int height_ = 0;
-    std::vector<Tile> tiles_;  // 行优先：tiles_[y * width_ + x]
+    std::vector<Tile> tiles_;       // 行优先：tiles_[y * width_ + x]
+    std::vector<int> oreReserve_;   // 与 tiles_ 等长，仅 Ore 格非零
+    int oreReservePerTile_ = MapConfig{}.oreReservePerTile;
+    int oreYieldPerMine_ = MapConfig{}.oreYieldPerMine;
 };
 
 }  // namespace tk
