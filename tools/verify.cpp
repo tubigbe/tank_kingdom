@@ -62,9 +62,6 @@ struct ResidentFingerprintProbe {
     static int& progress(Resident& r) { return r.progress_; }
     static int& neededTicks(Resident& r) { return r.neededTicks_; }
     static int& moveCooldown(Resident& r) { return r.moveCooldown_; }
-    static int& committedTicks(Resident& r) { return r.committedTicks_; }
-    static bool& stateWasChosen(Resident& r) { return r.stateWasChosen_; }
-    static bool& stateComplete(Resident& r) { return r.stateComplete_; }
     static GroupOrder& heldOrder(Resident& r) { return r.heldOrder_; }
     static CarryResource& carryingType(Resident& r) { return r.carryingType_; }
     static int& carryingAmount(Resident& r) { return r.carryingAmount_; }
@@ -73,6 +70,21 @@ struct ResidentFingerprintProbe {
     static bool& hasOreClaim(Resident& r) { return r.hasOreClaim_; }
     static Vec2& claimedOrePos(Resident& r) { return r.claimedOrePos_; }
     static Vec2& workStandPos(Resident& r) { return r.workStandPos_; }
+    // 只读测试探针：直接调用生产代码的精确往返账本，断言 T_go/T_work/T_back/T_trip/S_req。
+    static Resident::TripQuote quoteTree(const Resident& r, const GameMap& map, const KingdomBase& base,
+                                         const ResidentConfig& rc, const std::vector<Vec2>& occupied,
+                                         std::uint64_t entityId, const Vec2& targetPos,
+                                         const Vec2& standPos) {
+        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, occupied);
+        return r.quoteTrip(map, base, rc, tables, Resident::WorkOption::Kind::Tree, entityId,
+                           targetPos, standPos);
+    }
+    static Resident::TripQuote quoteOre(const Resident& r, const GameMap& map, const KingdomBase& base,
+                                        const ResidentConfig& rc, const std::vector<Vec2>& occupied,
+                                        const Vec2& orePos, const Vec2& standPos) {
+        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, occupied);
+        return r.quoteTrip(map, base, rc, tables, Resident::WorkOption::Kind::Ore, 0, orePos, standPos);
+    }
 };
 
 struct KingdomFingerprintProbe {
@@ -1120,15 +1132,12 @@ void testClaims() {
         check(w2.position()==w2Start, "#2 留在据点原点未白跑");
         // 停工/切离 Work 自动释放
         const GroupOrder standby = group.buildOrder(KingdomDemand{0,0,0}, gc, GroupTask::Harvest);
-        // 迟滞承诺期保留：连续收到 Standby 直到状态真正切离 Work 的那一刻必须释放锁。
-        for (int t = 0; t < 30 && w1.state() == ResidentState::Work; ++t) {
-            w1.decide(map, field, claims, standby, base, cfg.decision, cfg.resident, {w2.position()});
-            if (w1.state() == ResidentState::Work) {
-                check(claims.ownerOf(TargetKey::entity(1)) == 1,
-                      "仍在 Work 承诺期内时保持自己的锁（不会过早释放给队友）");
-            }
-        }
-        check(w1.state()!=ResidentState::Work && claims.ownerOf(TargetKey::entity(1))==0 && claims.size()==0, "#1 切离 Work 立即释放锁");
+        // 无承诺期：收到 Standby 的当 tick 若分数/可行性允许切离，就必须立即切离并释放锁。
+        w1.decide(map, field, claims, standby, base, cfg.decision, cfg.resident, {w2.position()});
+        check(w1.state() == ResidentState::Idle && w1.lastDecision().has_value() &&
+                  w1.lastDecision()->switched && std::string(w1.lastDecision()->reason) == "分数更高",
+              "无承诺期：Work 收到 Standby 后当 tick 即按分数即时切到 Idle（reason=分数更高）");
+        check(claims.ownerOf(TargetKey::entity(1))==0 && claims.size()==0, "#1 切离 Work 当 tick 立即释放锁（无承诺期滞后）");
         check(w1.claimedEntityId()==0, "#1 claimedEntityId 清零");
         // 释放后 #2 可以重新认领
         const GroupOrder order2 = group.buildOrder(KingdomDemand{100,0,0}, gc, GroupTask::Harvest);
@@ -1157,10 +1166,10 @@ void testClaims() {
         check(claims.size()==1, "追踪期间没有多锁/丢锁");
         // 切换离开 Work 释放
         const GroupOrder standby = group.buildOrder(KingdomDemand{0,0,0}, gc, GroupTask::Hunt);
-        for (int t = 0; t < 30 && hunter.state() == ResidentState::Work; ++t) {
-            hunter.decide(map, field, claims, standby, base, cfg.decision, cfg.resident, {});
-        }
-        check(hunter.state()!=ResidentState::Work && claims.ownerOf(TargetKey::entity(cowId))==0 && hunter.claimedEntityId()==0, "猎人离开 Work 立即释放动物锁");
+        hunter.decide(map, field, claims, standby, base, cfg.decision, cfg.resident, {});
+        check(hunter.state() == ResidentState::Idle && hunter.lastDecision().has_value() && hunter.lastDecision()->switched &&
+                  claims.ownerOf(TargetKey::entity(cowId))==0 && hunter.claimedEntityId()==0,
+              "猎人无承诺期：收到 Standby 当 tick 即切 Idle 并立即释放动物锁");
     }
 }
 
@@ -1517,7 +1526,10 @@ void testFullLoopAndCollision() {
             if (actor.position()==blocker) steppedOnBlocker=true;
             if (actor.position().x>3) everBeyondGap=true;
         }
-        check(!steppedOnBlocker && !everBeyondGap && actor.position().x<=3 && claims.size()==1, "唯一通道被队友占位：寻路返回空，执行层原地等待，绝不踏入同格");
+        const Candidate* blockedWork = candidateOf(actor, ResidentState::Work);
+        check(!steppedOnBlocker && !everBeyondGap && actor.position().x<=3 && claims.size()==0 && actor.state()==ResidentState::Idle &&
+                  blockedWork != nullptr && !blockedWork->feasible,
+              "唯一通道被队友占位：前向精确寻路无路可达，Work 不可行且不认领，执行层原地等待绝不踏入同格");
         for (int t=0;t<80 && field.count()>0;++t) {
             actor.decide(map, field, claims, harvest, home, cfg.decision, cfg.resident, {});
             actor.execute(map, field, claims, cfg.resident, home, {});
@@ -1631,7 +1643,15 @@ void testRenderer() {
     // 地图实景符号
     const std::string leftMap = [&](){ std::string s; for (int i=1;i<=50;++i) s+=sliceColumns(lines[i],0,102)+"\n"; return s; }();
     check(hasNeedle(leftMap,"##") && hasNeedle(leftMap,"~~") && hasNeedle(leftMap,"**"), "左栏画出山体 ##、河流 ~~、矿脉 **");
-    check(hasNeedle(leftMap,"B") && hasNeedle(leftMap,"@") && hasNeedle(leftMap,"T") && hasNeedle(leftMap,"C") && hasNeedle(leftMap,"S") && hasNeedle(leftMap,"k"), "左栏画出据点 B、工作中 @、四物种 T/C/S/k");
+    {
+        // B 是据点中心专用标记：活动帧里若有人经过中心会暂时盖住 B，故用同种子待命帧核对 B 的绘制。
+        const std::vector<std::string> idleLines = splitLines(r.compose(idle));
+        std::string idleMap; for (int i=1;i<=50;++i) idleMap += sliceColumns(idleLines[i],0,102) + "\n";
+        std::string missingGlyphs;
+        if (!hasNeedle(idleMap,"B")) missingGlyphs += "idle:B ";
+        for (const char* g : {"@", "T", "C", "S", "k"}) if (!hasNeedle(leftMap, g)) missingGlyphs += std::string(g) + " ";
+        check(missingGlyphs.empty(), "左栏画出据点 B（待命帧中心）、工作中 @ 与四物种 T/C/S/k（活动帧）", missingGlyphs);
+    }
     const char* activeNeedles[] = {
         "TANK KINGDOM", "王国观测台", "Tick 1", "倍速 1x", "运行中", "种子 7", "指纹 abcdef",
         "[王国库存]", "木材 库存 0 | 目标 5 | 缺口 5", "木压力 [", "100", "肉类 库存 0 | 目标 6 | 缺口 6", "肉压力 [", "铁矿 库存 0 | 目标 9 | 缺口 9", "铁压力 [",
@@ -1772,9 +1792,11 @@ void testV4ConfigContract() {
     checkInt(kc.hungerReportThreshold, 80, "hungerReportThreshold 默认 80（上报 sat<=80 算饥饿）");
     checkInt(kc.hungerTargetSatiety, 90, "hungerTargetSatiety 默认 90（补到目标线估算）");
     const DecisionConfig dc;
-    check(near(dc.alpha, 2.0), "DecisionConfig.alpha 精确为 2.0（Stage 2 自身需求权重已开启）");
+    check(near(dc.alpha, 1.5), "DecisionConfig.alpha 精确为 1.5（动态注意力 B2 基础权重）");
     check(dc.beta == 1.0, "DecisionConfig.beta 精确为 1.0（群体任务权重）");
     check(dc.gamma == 0.0 && dc.delta == 0.0, "DecisionConfig.gamma/delta 仍为 0.0");
+    check(near(dc.alphaGroupSuppression, 0.60), "DecisionConfig.alphaGroupSuppression 精确为 0.60（动态注意力压制系数 lambda）");
+    check(near(dc.switchMargin, 1.15), "DecisionConfig.switchMargin 保持 1.15");
 
     // 正交条件枚举与名称
     check(static_cast<int>(ResidentCondition::Healthy) == 0 && static_cast<int>(ResidentCondition::Weakened) == 1, "ResidentCondition 为 Healthy/Weakened 两个正交条件");
@@ -2121,10 +2143,13 @@ void testV4WeakenedBehavior() {
         const std::uint64_t treeId = field.at(Vec2{26, 20})->id;
         TargetClaimTable claims;
         Resident w(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 1);
-        ResidentFingerprintProbe::satiety(w) = 1;
-        ResidentFingerprintProbe::satietyDrainAccum(w) = 14;
+        // 先用充足饱食通过精确门控构造真实 Work+锁；随后模拟本 tick 结算前只剩 sat1/累计14，
+        // 专门验证既有生理规则“Work 中首次饿到0立即弃锁转 Idle”未被门控改写。
+        ResidentFingerprintProbe::satiety(w) = 100;
         w.decide(map, field, claims, harvest, base, DecisionConfig{}, rc, {});
         check(w.state() == ResidentState::Work && w.hasTarget() && w.target() == Vec2{26, 20} && w.claimedEntityId() == treeId && claims.ownerOf(TargetKey::entity(treeId)) == 1 && claims.size() == 1, "伐木工进虚弱前：Work + 持有树目标与认领表独占锁");
+        ResidentFingerprintProbe::satiety(w) = 1;
+        ResidentFingerprintProbe::satietyDrainAccum(w) = 14;
         const Vec2 posBefore = w.position();
         const ActionResult a = w.execute(map, field, claims, rc, base, {});
         check(a.enteredWeakened && w.weakened() && w.state() == ResidentState::Idle && w.position() == posBefore, "伐木工 Work 中饿到0：当 tick enteredWeakened=true，立即退出 Work 到 Idle，原地不动");
@@ -2164,11 +2189,13 @@ void testV4WeakenedBehavior() {
         const Vec2 orePos{26, 20}; map.setTile(orePos, Tile::Ore);
         ResourceField field; TargetClaimTable claims;
         Resident m(Vec2{20, 20}, rc, ResidentRole::Miner, 4);
-        ResidentFingerprintProbe::satiety(m) = 1;
-        ResidentFingerprintProbe::satietyDrainAccum(m) = 14;
+        // 同上：先以充足饱食通过门控建立真实矿脉锁，再注入将耗尽的生理状态验证 Work 中断。
+        ResidentFingerprintProbe::satiety(m) = 100;
         m.decide(map, field, claims, mine, base, DecisionConfig{}, rc, {});
         const Vec2 standBefore = m.workStandPos();
         check(m.state() == ResidentState::Work && m.hasTarget() && m.target() == orePos && m.hasOreClaim() && claims.ownerOf(TargetKey::ore(orePos)) == 4 && claims.size() == 1 && manhattan(standBefore, orePos) == 1, "矿工进虚弱前：Work + 矿脉锁 + 相邻读条站位");
+        ResidentFingerprintProbe::satiety(m) = 1;
+        ResidentFingerprintProbe::satietyDrainAccum(m) = 14;
         const Vec2 posBefore = m.position();
         const ActionResult a = m.execute(map, field, claims, rc, base, {});
         check(a.enteredWeakened && !a.oreMined && m.state() == ResidentState::Idle && !m.hasTarget() && !m.hasOreClaim() && m.target() == Vec2{0, 0} && m.claimedOrePos() == Vec2{0, 0} && m.workStandPos() == Vec2{0, 0}, "矿工 Work 中进虚弱：未采矿、清目标/矿脉认领/站位并退出 Work");
@@ -2909,7 +2936,7 @@ void testV4MeatPressureFormula() {
 // 18. 无按键自发闭环：seed7，600 tick，V4Harness 精确镜像 main v4 ⑥
 // ---------------------------------------------------------------------------
 void testV4ClosedLoop() {
-    section("18. v4 无按键自发闭环（seed7 无任何注入 600 tick，Stage 2）：240tick 平静基线 -> t300 饥饿肉压拉起 -> 猎人自动出猎/交肉/吃肉 -> 肉压回落 -> 交13吃13库存0、终态与 CLI 指纹 861bfa5645444b02 一致");
+    section("18. v4 无按键自发闭环（seed7 无任何注入 600 tick，Stage 2）：240tick 平静基线 -> t300 饥饿肉压拉起 -> 猎人自动出猎/交肉/吃肉 -> 肉压回落 -> 交13吃13库存0、终态与 CLI 指纹 c1ad3b3e3576c953 一致");
     const GameConfig cfg;
     V4Harness h(7);
     check(h.tick == 0 && h.wood == 0 && h.meat == 0 && h.iron == 0 && h.kingdom.reportCount() == 4 && h.residents.size() == 4, "闭环起点：tick0、三库存0、初始上报4条、4名居民");
@@ -3066,14 +3093,14 @@ void testV4ClosedLoop() {
     check(h.residents[0].satiety() == 95 && h.residents[1].satiety() == 80 && h.residents[2].satiety() == 20 && h.residents[3].satiety() == 70 && h.residents[0].hp() == 100 && h.residents[1].hp() == 100 && h.residents[2].hp() == 100 && h.residents[3].hp() == 100, "t600 四居民饱和/血量：[95,80,20,70] / hp 全100");
     check(hr.state() == ResidentState::Return && hr.position() == Vec2{26, 14} && hr.carryingType() == CarryResource::Meat && hr.carryingAmount() == 2 && hr.isCarrying(), "t600 猎人：#3 Return (26,14) 背肉 Meat 2/3（已出猎、尚未入库的背负不计库存）");
     check(h.kingdom.reportCount() == 4 && h.kingdom.reportedHungryCount(cfg.kingdom) == 3 && h.kingdom.reportedWeakenedCount() == 0, "t600 上报：reportCount=4、reportedHungryCount=3、reportedWeakened=0");
-    check(h.fingerprintHex() == "861bfa5645444b02", "V4Harness seed7 600 tick 最终状态指纹 == 实测 CLI 指纹 861bfa5645444b02", h.fingerprintHex());
+    check(h.fingerprintHex() == "c1ad3b3e3576c953", "V4Harness seed7 600 tick 最终状态指纹 == 实测 CLI 指纹 c1ad3b3e3576c953", h.fingerprintHex());
 }
 
 // ---------------------------------------------------------------------------
 // 19. 全字段指纹扰动与确定性
 // ---------------------------------------------------------------------------
 void testV4FingerprintPerturbation() {
-    section("19. v4 全字段指纹扰动与确定性：Resident 生理与行为全字段单改必变、Kingdom lastReports_(含 meatSatietyRestore) 与两路肉压必变；600/1000 tick CLI 指纹 861bfa5645444b02 / b167bf7f878072db");
+    section("19. v4 全字段指纹扰动与确定性：Resident 生理与行为全字段单改必变、Kingdom lastReports_(含 meatSatietyRestore) 与两路肉压必变；600/1000 tick CLI 指纹 c1ad3b3e3576c953 / 35a17a30d91dcc55");
     const GameConfig cfg;
     const ResidentConfig rc = cfg.resident;
     const KingdomConfig kc = cfg.kingdom;
@@ -3099,9 +3126,6 @@ void testV4FingerprintPerturbation() {
         fieldCase("Resident 指纹：armor_ 0->1 必变", [](Resident& x) { ResidentFingerprintProbe::armor(x) = 1; });
         fieldCase("Resident 指纹：attackCooldown_ 0->1 必变", [](Resident& x) { ResidentFingerprintProbe::attackCooldown(x) = 1; });
         fieldCase("Resident 指纹：moveCooldown_ 0->1 必变", [](Resident& x) { ResidentFingerprintProbe::moveCooldown(x) = 1; });
-        fieldCase("Resident 指纹：committedTicks_ 0->1 必变", [](Resident& x) { ResidentFingerprintProbe::committedTicks(x) = 1; });
-        fieldCase("Resident 指纹：stateWasChosen_ false->true 必变", [](Resident& x) { ResidentFingerprintProbe::stateWasChosen(x) = true; });
-        fieldCase("Resident 指纹：stateComplete_ false->true 必变", [](Resident& x) { ResidentFingerprintProbe::stateComplete(x) = true; });
         fieldCase("Resident 指纹：heldOrder_.task Standby->Hunt 必变", [](Resident& x) { ResidentFingerprintProbe::heldOrder(x).task = GroupTask::Hunt; });
         fieldCase("Resident 指纹：heldOrder_.weight 1.0->0.5 必变", [](Resident& x) { ResidentFingerprintProbe::heldOrder(x).weight = 0.5; });
         fieldCase("Resident 指纹：carryingType_ None->Wood 必变", [](Resident& x) { ResidentFingerprintProbe::carryingType(x) = CarryResource::Wood; });
@@ -3169,7 +3193,7 @@ void testV4FingerprintPerturbation() {
             if (t == 1) aTick1 = a.fingerprint();
         }
         check(sameEveryTick, "确定性：两局 V4Harness(seed7) 无注入 600 tick，逐 tick 状态指纹完全一致");
-        check(a.fingerprintHex() == b.fingerprintHex() && a.fingerprintHex() == "861bfa5645444b02", "确定性：两局 600 tick 终态 hex 相同且 == CLI 实测 861bfa5645444b02");
+        check(a.fingerprintHex() == b.fingerprintHex() && a.fingerprintHex() == "c1ad3b3e3576c953", "确定性：两局 600 tick 终态 hex 相同且 == CLI 实测 c1ad3b3e3576c953");
         // 不同输入：同种子 seed7 在 tick1 注入 1/2/3 或仅 2，指纹立刻不同
         V4Harness d(7); d.step(true, true, true);
         check(d.fingerprint() != aTick1, "不同输入：seed7 tick1 注入 1/2/3 全开工 -> 指纹与无注入 tick1 不同");
@@ -3183,7 +3207,7 @@ void testV4FingerprintPerturbation() {
         // 1000 tick 扩展 CLI 对照
         V4Harness longRun(7);
         for (int t = 1; t <= 1000; ++t) longRun.step();
-        check(longRun.fingerprintHex() == "b167bf7f878072db", "确定性扩展：seed7 无注入 1000 tick 终态 hex == 实测 CLI 指纹 b167bf7f878072db", longRun.fingerprintHex());
+        check(longRun.fingerprintHex() == "35a17a30d91dcc55", "确定性扩展：seed7 无注入 1000 tick 终态 hex == 实测 CLI 指纹 35a17a30d91dcc55", longRun.fingerprintHex());
         check(longRun.meatDeliveredTotal == 29 && longRun.meatEatenTotal == 29 && longRun.meat == 0 && longRun.kingdom.hungerMeatPressure() == 100 && longRun.residents[2].hp() == 100 && !longRun.residents[2].weakened() && longRun.residents[2].satiety() == 0, "1000 tick 观测：累计交肉29/吃肉29/库存0/hunger100，猎人 sat0 但免疫虚弱且 hp=100");
     }
 }
@@ -3532,27 +3556,41 @@ void testV4RendererColor() {
         check(weakMarkers == 4, "受控 4 人全虚弱：纯文本帧恰出现 4 个 [虚弱] 标记（每人第二行 1 个）");
     }
 
-    // ---- E. 真实连续催木 600 tick：#1 伐木工野外虚弱（唯一红色居民），#3 猎人免疫绝不染红 ----
+    // ---- E. 真实连续催木 600 tick：非免疫伐木工被精确门控保护，不饿弱、不染红；#3 猎人免疫也不染红 ----
     {
         V4Harness h(7);
-        for (int t = 1; t <= 600; ++t) h.step(t <= 6, false, false, false);
+        bool nonImmuneNeverWeak = true, nonImmuneNeverHurt = true, hunterNeverWeak = true;
+        for (int t = 1; t <= 600; ++t) {
+            h.step(t <= 6, false, false, false);
+            for (int i : {0, 1}) {
+                const Resident& w = h.residents[static_cast<std::size_t>(i)];
+                if (w.weakened() || w.satiety() <= 0) nonImmuneNeverWeak = false;
+                if (w.hp() != 100) nonImmuneNeverHurt = false;
+            }
+            if (h.residents[3].weakened() || h.residents[3].hp() != 100) nonImmuneNeverWeak = false;
+            if (h.residents[2].weakened() || h.residents[2].hp() != 100) hunterNeverWeak = false;
+        }
         const Resident& w1 = h.residents[0];
-        check(h.tick == 600 && w1.weakened() && w1.satiety() == 0 && w1.hp() < 100 && !h.kingdom.base().contains(w1.position()),
-              "连续催木 t600 真实状态：#1 伐木工在野外虚弱掉血（非免疫职业）");
-        check(!h.residents[2].weakened() && h.residents[2].hp() == 100,
-              "连续催木 t600：#3 猎人免疫虚弱且满血");
+        check(h.tick == 600 && nonImmuneNeverWeak && nonImmuneNeverHurt && w1.hp() == 100 && w1.satiety() > 0 &&
+                  h.residents[1].satiety() > 0 && h.residents[3].hp() == 100,
+              "连续催木 600 tick：非免疫伐木工/矿工全程不虚弱、不扣血，t600 血量100且饱食>0（门控生效）");
+        check(hunterNeverWeak,
+              "连续催木 600 tick：#3 猎人免疫虚弱且全程满血");
         const RenderState st = makeV4State(h, cfg);
         const std::string plain = rp.compose(st);
         const std::string colored = rc.compose(st);
         const std::vector<std::string> cl = splitLines(colored);
         const std::vector<std::string> rows = rowsOfPlain(splitLines(plain));
-        const AnsiCell c = cellAt(cl, w1.position());
-        check(c.color == kRed && c.glyph == "o" && hasNeedle(colored, "\x1b[91mo"),
-              "t600 真实野外虚弱 #1：左栏地图格亮红(91) 且保留状态字形 o（Idle）");
-        check(statusColorAt(cl, 0) == kRed && rows.size() == 50 && hasNeedle(rows[31], "[虚弱]"),
-              "t600 右栏 #1 状态行亮红(91) 且第二行带 [虚弱]");
-        check(statusColorAt(cl, 2) != kRed && !hasNeedle(rows[35], "[虚弱]"),
-              "t600 右栏 #3 猎人不误染红、无 [虚弱]");
+        bool residentsNotRed = true, glyphsKeepState = true, statusesNotRed = true;
+        for (int i = 0; i < 4; ++i) {
+            const Resident& rr = h.residents[static_cast<std::size_t>(i)];
+            const AnsiCell c = cellAt(cl, rr.position());
+            if (c.color == kRed) residentsNotRed = false;
+            if (c.glyph != std::string(1, *residentStateGlyph(rr.state()))) glyphsKeepState = false;
+            if (statusColorAt(cl, i) == kRed) statusesNotRed = false;
+        }
+        check(!hasNeedle(plain, "[虚弱]") && residentsNotRed && statusesNotRed && glyphsKeepState && rows.size() == 50,
+              "连续催木 t600 实测渲染：无 [虚弱] 标记，四居民地图格与状态行均不误染红(91)，字形仍按状态 o/@/R/z");
     }
 }
 
@@ -3617,12 +3655,12 @@ void testV4Stage2HunterTraits() {
 }
 
 // ---------------------------------------------------------------------------
-// 23. v4 Stage 2 α=2.0 效用博弈、Rest 可行性与回血退出、野外饥饿自主 Return、完整恢复闭环
+// 23. v4 Stage 2 Round 1：动态注意力 B2 下的 Rest 可行性、B2 满压/半压 Return 博弈、猎人免疫与恢复闭环
 // ---------------------------------------------------------------------------
 void testV4Stage2AlphaAndRest() {
-    section("23. v4 Stage 2 α=2.0 博弈、Rest 可行性/回血/退出、野外饥饿自主 Return 与虚弱->喂肉->回血完整恢复闭环");
+    section("23. v4 Stage 2 Round 1：动态注意力 B2(α=1.5,λ=0.60) 与精确门控下的 Rest 可行性、野外 Return 分数、猎人免疫及完整恢复闭环");
     const ResidentConfig rc;
-    const DecisionConfig dc;  // alpha = 2.0, beta = 1.0
+    const DecisionConfig dc;  // alpha = 1.5, alphaGroupSuppression = 0.60, beta = 1.0
     GameMap map = makeOpenMap(40, 40);
     KingdomBase base; base.center = Vec2{20, 20}; base.width = 10; base.height = 10;  // [15..24]^2
     KingdomGroup group; GroupConfig gc;
@@ -3658,14 +3696,16 @@ void testV4Stage2AlphaAndRest() {
         check(cNoMeat != nullptr && !cNoMeat->feasible && std::string(cNoMeat->note) == "据点内无肉可吃",
               "Rest 矩阵(3)：据点内饥饿满血但仓库无肉 -> Rest 不可行（防空仓躺平死锁）");
 
-        // 4) 据点内饥饿(sat=20, hp=100) + 有肉 -> 可行且凭 α=2.0 战胜满压 Work(0.85)
+        // 4) 据点内 sat=20、hp=100、有肉、满压 Work 可行：B2 满压有效 α=0.60，Rest 自身项仅 0.48 < Work 0.85
         ResourceField fTree; check(fTree.add(ResourceType::Tree, Vec2{28, 20}), "树在据点外");
         Resident rEat(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 1);
-        ResidentFingerprintProbe::satiety(rEat) = 20;  // urgency=0.512 -> 2.0*0.512=1.024 > 0.85*1.15=0.9775
+        ResidentFingerprintProbe::satiety(rEat) = 20;  // 线性 hungry=0.80；effective alpha=1.5*(1-0.6*1)=0.60 -> Rest self=0.48
         rEat.decide(map, fTree, c, harvestFull, base, dc, rc, {}, /*baseHasMeat=*/true);
         const Candidate* cEat = candidateOf(rEat, ResidentState::Rest);
-        check(cEat != nullptr && cEat->feasible && cEat->terms.self > 1.0 && rEat.state() == ResidentState::Rest,
-              "Rest 矩阵(4)：据点内 sat=20 有肉，α·urgency=1.024 压过满压 Work(0.85)，选入 Rest");
+        const Candidate* cWork = candidateOf(rEat, ResidentState::Work);
+        check(cEat != nullptr && cEat->feasible && near(cEat->terms.self, 0.48) && cWork != nullptr && cWork->feasible &&
+                  near(cWork->total(), 0.85) && rEat.state() == ResidentState::Work && rEat.hasTarget(),
+              "Rest 矩阵(4)：据点内 sat=20 有肉，Rest 可行但 B2 满压有效 α=0.60 -> 自身分 0.48 不足压过满压 Work(0.85)，量力而出工");
 
         // 5) 据点内受伤(hp=20, sat=95) + 无肉 -> 可行（无需吃肉也能 Rest 回血）
         Resident rHeal(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 1);
@@ -3686,46 +3726,59 @@ void testV4Stage2AlphaAndRest() {
         check(cSH != nullptr && !cSH->feasible, "Rest 矩阵(6)：sat=0 且无肉时即使受伤 Rest 也不可行");
     }
 
-    // ---- B. 野外空手饥饿自主 Return：α vs β 精确对抗（满压 sat=20 压过 Work；健康 sat=80 继续 Work） ----
+    // ---- B. 野外空手饥饿自主 Return：B2 动态 α 线性分数（满压 sat18 高于门控门槛 -> 听令 Work；sat5 门控拒绝 -> 立即 Return） ----
     {
         ResourceField f; check(f.add(ResourceType::Tree, Vec2{35, 20}), "远处树 (35,20)");
         TargetClaimTable c;
         Resident w(Vec2{28, 20}, rc, ResidentRole::Woodcutter, 1);
         ResidentFingerprintProbe::heldOrder(w) = harvestFull;
         ResidentFingerprintProbe::state(w) = ResidentState::Work;
-        ResidentFingerprintProbe::stateWasChosen(w) = true;
-        ResidentFingerprintProbe::committedTicks(w) = 20;  // 已过承诺期
 
-        // 健康 sat=80：Return 不可行，稳稳保持 Work
+        // 健康 sat=80：Return 不可行，稳稳保持 Work 并认领远树
         ResidentFingerprintProbe::satiety(w) = 80;
         w.decide(map, f, c, harvestFull, base, dc, rc, {}, false);
         const Candidate* ret80 = candidateOf(w, ResidentState::Return);
-        check(w.state() == ResidentState::Work && ret80 != nullptr && !ret80->feasible,
-              "野外空手 sat=80（健康）：Return 不可行，稳稳继续满压 Work");
+        check(w.state() == ResidentState::Work && ret80 != nullptr && !ret80->feasible && c.size() == 1 && w.hasTarget(),
+              "野外空手 sat=80（健康）：Return 不可行，稳稳继续满压 Work 并认领远树");
 
-        // 中度饥饿 sat=35：Return 可行且 group=0，α*urgency(35)=2*0.2746=0.549 < Work(0.85)，满压下继续干活
+        // 中度饥饿 sat=35：Return 可行且 group=0；满压有效 α=0.60，线性 Return self=0.60*0.65=0.39 < Work0.85
         ResidentFingerprintProbe::satiety(w) = 35;
         w.decide(map, f, c, harvestFull, base, dc, rc, {}, false);
         const Candidate* ret35 = candidateOf(w, ResidentState::Return);
         check(ret35 != nullptr && ret35->feasible && near(ret35->terms.group, 0.0) &&
-                  ret35->terms.self > 0.5 && w.state() == ResidentState::Work,
-              "野外空手 sat=35（满压）：Return group 项为 0，α 分 0.549 不足压过满压 Work(0.85)，继续干活");
+                  near(ret35->terms.self, 0.39) && w.state() == ResidentState::Work,
+              "野外空手 sat=35（满压）：Return group 项为 0，B2 线性自身分 0.39 不足压过满压 Work(0.85)，继续干活");
 
-        // 半压(weight=0.5, Work=0.425, 门槛=0.489) 下 sat=35：0.549 > 0.489 -> 主动回巢！
+        // 半压 weight=0.5：有效 α=1.5*(1-0.6*0.5)=1.05，Return self=1.05*0.65=0.6825；Work=0.425，门槛0.48875 -> 主动回巢
         ResidentFingerprintProbe::heldOrder(w) = harvestHalf;
-        ResidentFingerprintProbe::committedTicks(w) = 20;
         w.decide(map, f, c, harvestHalf, base, dc, rc, {}, false);
-        check(w.state() == ResidentState::Return && c.size() == 0 && w.claimedEntityId() == 0,
-              "野外空手 sat=35（半压）：α=0.549 战胜半压 Work 门槛(0.489)，主动切 Return 并立即释放树锁");
+        const Candidate* retHalf = candidateOf(w, ResidentState::Return);
+        const Candidate* workHalf = candidateOf(w, ResidentState::Work);
+        check(w.state() == ResidentState::Return && c.size() == 0 && w.claimedEntityId() == 0 &&
+                  retHalf != nullptr && retHalf->feasible && near(retHalf->terms.self, 0.6825) && near(retHalf->terms.group, 0.0) &&
+                  workHalf != nullptr && near(workHalf->total(), 0.425) && w.lastDecision().has_value() && w.lastDecision()->switched,
+              "野外空手 sat=35（半压50%）：有效 α=1.05 -> Return self=0.6825 压过半压 Work(0.425)，当 tick 主动切 Return 并立即释放树锁");
 
-        // 满压下 sat=18：2.0*(0.82^3)=1.103 > 0.85*1.15=0.9775 -> 违抗满压军令回据点！
-        ResidentFingerprintProbe::heldOrder(w) = harvestFull;
-        ResidentFingerprintProbe::state(w) = ResidentState::Work;
-        ResidentFingerprintProbe::committedTicks(w) = 20;
-        ResidentFingerprintProbe::satiety(w) = 18;
-        w.decide(map, f, c, harvestFull, base, dc, rc, {}, false);
-        check(w.state() == ResidentState::Return && c.size() == 0,
-              "野外空手 sat=18（满压）：α=1.103 压过满压 Work 门槛(0.978)，违抗军令回据点吃饭");
+        // 满压 sat=18：该远树 T_trip=26 -> S_req=6，仍买得起；有效 α=0.60 -> Return self=0.60*0.82=0.492 < Work0.85。
+        // B2 满压不再在健康区间靠饥饿分压过军令，而是由精确门控防止半途饿弱。
+        ResourceField f18; check(f18.add(ResourceType::Tree, Vec2{35, 20}), "sat18 场景远树 (35,20)");
+        TargetClaimTable c18;
+        Resident w18(Vec2{28, 20}, rc, ResidentRole::Woodcutter, 2);
+        ResidentFingerprintProbe::heldOrder(w18) = harvestFull;
+        ResidentFingerprintProbe::state(w18) = ResidentState::Work;
+        ResidentFingerprintProbe::satiety(w18) = 18;
+        w18.decide(map, f18, c18, harvestFull, base, dc, rc, {}, false);
+        const Candidate* ret18 = candidateOf(w18, ResidentState::Return);
+        check(ret18 != nullptr && ret18->feasible && near(ret18->terms.self, 0.492) && near(ret18->terms.group, 0.0) &&
+                  w18.state() == ResidentState::Work && w18.hasTarget() && w18.target() == Vec2{35, 20} && c18.size() == 1,
+              "野外空手 sat=18（满压）：Return 自身分 0.60*0.82=0.492 低于 Work0.85；因 T_trip=26 -> S_req=6 买得起，继续 Work 并持锁");
+        // sat=5 低于 S_req=6：门控判 Work 不可行（精确理由），当 tick 自动切 Return 并释放旧锁。
+        ResidentFingerprintProbe::satiety(w18) = 5;
+        w18.decide(map, f18, c18, harvestFull, base, dc, rc, {}, false);
+        const Candidate* work5 = candidateOf(w18, ResidentState::Work);
+        check(work5 != nullptr && !work5->feasible && std::string(work5->note) == "饱食不足以完成往返" &&
+                  w18.state() == ResidentState::Return && c18.size() == 0 && w18.claimedEntityId() == 0 && !w18.hasTarget(),
+              "野外空手 sat=5（满压，低于 S_req=6）：Work 不可行(饱食不足以完成往返)，当 tick 自动切 Return 并清锁");
     }
 
     // ---- C. 免疫职业（猎人）在野外不因饥饿空手折返（杜绝空跑抖动），但空仓仍继续打猎 ----
@@ -3735,8 +3788,6 @@ void testV4Stage2AlphaAndRest() {
         Resident h(Vec2{28, 20}, rc, ResidentRole::Hunter, 3);
         ResidentFingerprintProbe::heldOrder(h) = huntFull;
         ResidentFingerprintProbe::state(h) = ResidentState::Work;
-        ResidentFingerprintProbe::stateWasChosen(h) = true;
-        ResidentFingerprintProbe::committedTicks(h) = 20;
         ResidentFingerprintProbe::satiety(h) = 5;
         h.decide(map, f, c, huntFull, base, dc, rc, {}, false);
         const Candidate* retH = candidateOf(h, ResidentState::Return);
@@ -3768,6 +3819,557 @@ void testV4Stage2AlphaAndRest() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 24. v4 Stage 2 Round 1 专项：精确加权往返饱食门控（零缓冲）与动态注意力 B2
+// ---------------------------------------------------------------------------
+void testV4ExactGateAndDynamicAlphaB2() {
+    section("24. v4 Stage 2 Round 1 专项：精确加权往返饱食门控（平地/过河2x/余数/精确读条/旧锁实时校验/中途遇阻立即Return不死）+ 动态注意力 B2（α=1.5,λ=0.60,线性饱食/血量,healFloor=0.25）");
+    const ResidentConfig rc;
+    const DecisionConfig dc;
+    KingdomGroup group; GroupConfig gc;
+    const GroupOrder harvestFull = group.buildOrder(KingdomDemand{100, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder harvestHalf = group.buildOrder(KingdomDemand{50, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder harvest20 = group.buildOrder(KingdomDemand{20, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder huntFull = group.buildOrder(KingdomDemand{0, 100, 0}, gc, GroupTask::Hunt);
+    const GroupOrder standby = group.buildOrder(KingdomDemand{0, 0, 0}, gc, GroupTask::Standby);
+    check(near(harvest20.weight, 0.20) && near(harvestHalf.weight, 0.50) && near(harvestFull.weight, 1.0),
+          "B2 前置：群体层压力20/50/100 -> 催单 weight=0.20/0.50/1.00");
+
+    // ================= A. 精确加权寻路耗时、2x 过河、accum 余数、物理交付校验 =================
+    {
+        GameMap map = makeOpenMap(40, 40);
+        KingdomBase base; base.center = Vec2{20, 20}; base.width = 10; base.height = 10;  // [15..24]^2
+        ResourceField field; check(field.add(ResourceType::Tree, Vec2{21, 20}), "A1 实验田：据点内相邻树 (21,20)");
+        const std::uint64_t treeId = field.at(Vec2{21, 20})->id;
+        Resident model(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 1);
+        const auto qFlat = ResidentFingerprintProbe::quoteTree(model, map, base, rc, {}, treeId,
+                                                               Vec2{21, 20}, Vec2{21, 20});
+        check(qFlat.reachable && qFlat.tGo == 1 && qFlat.tWork == 6 && qFlat.tBack == 1 &&
+                  qFlat.tTrip == 8 && qFlat.satietyRequired == 2,
+              "A1 精确账本(平地据点内相邻树)：T_go=1, T_work=6, T_back=1, T_trip=8, accum=0 -> S_req=floor(24/15)+1=2");
+
+        // sat=S_req-1=1：买不起 -> Work 不可行、理由精确、不认领、留在原地
+        TargetClaimTable cNo; Resident no(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 2);
+        ResidentFingerprintProbe::satiety(no) = 1;
+        no.decide(map, field, cNo, harvestFull, base, dc, rc, {}, false);
+        const Candidate* noWork = candidateOf(no, ResidentState::Work);
+        check(noWork != nullptr && !noWork->feasible && std::string(noWork->note) == "饱食不足以完成往返" && noWork->total() == 0.0 &&
+                  no.state() == ResidentState::Idle && cNo.size() == 0 && no.position() == Vec2{20, 20},
+              "A1 门控零缓冲下界：sat=1 < S_req=2 -> Work 不可行(饱食不足以完成往返,total=0)，不认领、留据点 Idle");
+
+        // sat=S_req=2：恰好买得起，并真实走完 8 tick 物理往返 -> 交付时 sat=1 不进虚弱
+        TargetClaimTable cGo; Resident go(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 3);
+        ResidentFingerprintProbe::satiety(go) = 2;
+        int fellTick = -1, deliverTick = -1, deliveredAmt = 0; bool weakDuring = false;
+        for (int t = 1; t <= 20; ++t) {
+            go.decide(map, field, cGo, harvestFull, base, dc, rc, {}, false);
+            if (t == 1) {
+                const Candidate* work = candidateOf(go, ResidentState::Work);
+                check(work != nullptr && work->feasible && go.state() == ResidentState::Work && go.target() == Vec2{21, 20} &&
+                          cGo.ownerOf(TargetKey::entity(treeId)) == 3,
+                      "A1 门控等号可负担：sat=2 == S_req -> 选 Work、认领相邻树并立即出门");
+            }
+            const ActionResult ar = go.execute(map, field, cGo, rc, base, {});
+            if (ar.treeFell) fellTick = t;
+            if (ar.deliveredAmount > 0) { deliverTick = t; deliveredAmt = ar.deliveredAmount; break; }
+            if (go.weakened() || go.satiety() <= 0 || go.hp() != 100) weakDuring = true;
+        }
+        check(fellTick == 7 && deliverTick == 8 && deliveredAmt == 1 && !go.weakened() && !weakDuring &&
+                  go.satiety() == 1 && go.satietyDrainAccum() == 9 && go.hp() == 100,
+              "A1 物理往返实证：sat2 出门 -> tick7 砍倒 -> tick8 交货；8 tick 共耗 24 点 -> sat=1、accum=9、hp=100、全程不虚弱（T_trip 精确）");
+
+        // accum 余数计入 S_req：余6 + 24=30 -> S_req=3；sat2 拒、sat3 收
+        ResourceField f2; check(f2.add(ResourceType::Tree, Vec2{21, 20}), "A1 余数实验田：树 (21,20)");
+        const std::uint64_t id2 = f2.at(Vec2{21, 20})->id;
+        Resident acc(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 4);
+        const auto qAcc = ResidentFingerprintProbe::quoteTree(acc, map, base, rc, {}, id2, Vec2{21, 20}, Vec2{21, 20});
+        check(qAcc.tTrip == 8 && qAcc.satietyRequired == 2, "A1 余数对照：同一目标 accum=0 时 S_req=2");
+        ResidentFingerprintProbe::satietyDrainAccum(acc) = 6;
+        ResidentFingerprintProbe::satiety(acc) = 2;
+        ResidentFingerprintProbe::satietyDrainAccum(acc) = 6;
+        TargetClaimTable cAcc1;
+        acc.decide(map, f2, cAcc1, harvestFull, base, dc, rc, {}, false);
+        const Candidate* accWork1 = candidateOf(acc, ResidentState::Work);
+        check(accWork1 != nullptr && !accWork1->feasible && std::string(accWork1->note) == "饱食不足以完成往返" && cAcc1.size() == 0,
+              "A1 余数计入：accum=6 时 S_req=floor((6+8*3)/15)+1=3；sat=2 < 3 -> Work 不可行且不认领");
+
+        ResourceField f3; check(f3.add(ResourceType::Tree, Vec2{21, 20}), "A1 余数实验田二：树 (21,20)");
+        const std::uint64_t id3 = f3.at(Vec2{21, 20})->id;
+        Resident accOk(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 5);
+        const auto qAcc3 = ResidentFingerprintProbe::quoteTree(accOk, map, base, rc, {}, id3, Vec2{21, 20}, Vec2{21, 20});
+        (void)qAcc3;
+        ResidentFingerprintProbe::satiety(accOk) = 3;
+        ResidentFingerprintProbe::satietyDrainAccum(accOk) = 6;
+        TargetClaimTable cAcc2;
+        accOk.decide(map, f3, cAcc2, harvestFull, base, dc, rc, {}, false);
+        const Candidate* accWork2 = candidateOf(accOk, ResidentState::Work);
+        check(accWork2 != nullptr && accOk.state() == ResidentState::Work && accOk.target() == Vec2{21, 20} && cAcc2.size() == 1,
+              "A1 余数等号边界：accum=6/sat=3 == S_req=3 -> 买得起，选 Work 并认领树");
+    }
+
+    // ---- A2. 过河 2x：必经中间水格在去程与回程都按 I*2=4 计费（放中间格而非目的地） ----
+    {
+        GameMap water = makeOpenMap(20, 20);
+        for (int x = 4; x <= 16; ++x) { water.setTile(Vec2{x, 9}, Tile::Wall); water.setTile(Vec2{x, 11}, Tile::Wall); }
+        for (int x : {9, 10, 11}) water.setTile(Vec2{x, 10}, Tile::Water);
+        KingdomBase wb; wb.center = Vec2{10, 10}; wb.width = 10; wb.height = 10;  // [5..14]^2
+        ResourceField wf; check(wf.add(ResourceType::Tree, Vec2{12, 10}), "A2 水廊实验田：树 (12,10)");
+        const std::uint64_t wetId = wf.at(Vec2{12, 10})->id;
+        Resident wetModel(Vec2{8, 10}, rc, ResidentRole::Woodcutter, 6);
+        const auto qWet = ResidentFingerprintProbe::quoteTree(wetModel, water, wb, rc, {}, wetId, Vec2{12, 10}, Vec2{12, 10});
+        check(qWet.reachable && qWet.tGo == 13 && qWet.tWork == 6 && qWet.tBack == 1 && qWet.tTrip == 20 && qWet.satietyRequired == 5,
+              "A2 过河精确账本：中间三格 Water 各 2*2=4 -> sumGo=12, T_go=13, T_trip=20, S_req=floor(60/15)+1=5");
+
+        GameMap dry = makeOpenMap(20, 20);
+        for (int x = 4; x <= 16; ++x) { dry.setTile(Vec2{x, 9}, Tile::Wall); dry.setTile(Vec2{x, 11}, Tile::Wall); }
+        ResourceField df; check(df.add(ResourceType::Tree, Vec2{12, 10}), "A2 干廊对照田：树 (12,10)");
+        const std::uint64_t dryId = df.at(Vec2{12, 10})->id;
+        Resident dryModel(Vec2{8, 10}, rc, ResidentRole::Woodcutter, 6);
+        const auto qDry = ResidentFingerprintProbe::quoteTree(dryModel, dry, wb, rc, {}, dryId, Vec2{12, 10}, Vec2{12, 10});
+        check(qDry.reachable && qDry.tGo == 7 && qDry.tWork == 6 && qDry.tBack == 1 && qDry.tTrip == 14 && qDry.satietyRequired == 3,
+              "A2 干地对照：同样三格走廊平地 -> T_go=7, T_trip=14, S_req=3（水中间格每格多耗 2 tick，全程去回加权）");
+
+        TargetClaimTable cw4; Resident rw4(Vec2{8, 10}, rc, ResidentRole::Woodcutter, 7);
+        ResidentFingerprintProbe::satiety(rw4) = 4;
+        rw4.decide(water, wf, cw4, harvestFull, wb, dc, rc, {}, false);
+        const Candidate* ww4 = candidateOf(rw4, ResidentState::Work);
+        check(ww4 != nullptr && !ww4->feasible && std::string(ww4->note) == "饱食不足以完成往返" && rw4.state() == ResidentState::Idle && cw4.size() == 0,
+              "A2 水路过河门控：sat=4 < S_req=5 -> Work 不可行(饱食不足以完成往返)，不出门不认领");
+
+        ResourceField wf5; wf5.add(ResourceType::Tree, Vec2{12, 10});
+        TargetClaimTable cw5; Resident rw5(Vec2{8, 10}, rc, ResidentRole::Woodcutter, 8);
+        ResidentFingerprintProbe::satiety(rw5) = 5;
+        rw5.decide(water, wf5, cw5, harvestFull, wb, dc, rc, {}, false);
+        check(rw5.state() == ResidentState::Work && rw5.target() == Vec2{12, 10} && cw5.size() == 1,
+              "A2 水路过河等号：sat=5 == S_req=5 -> Work 可行并认领树出门");
+
+        // 真实穿过三格水走完 T_trip=20：tick13 抵达、tick14..19 读条、tick19 砍倒、tick20 交货；起始 sat5 恰好剩 1
+        TargetClaimTable cwRun; Resident rwRun(Vec2{8, 10}, rc, ResidentRole::Woodcutter, 9);
+        ResidentFingerprintProbe::satiety(rwRun) = 5;
+        int wetDeliver = -1, wetFell = -1; bool wetWeak = false, wetOnWater = false;
+        for (int t = 1; t <= 30; ++t) {
+            rwRun.decide(water, wf5, cwRun, harvestFull, wb, dc, rc, {}, false);
+            const ActionResult ar = rwRun.execute(water, wf5, cwRun, rc, wb, {});
+            if (water.at(rwRun.position()) == Tile::Water) wetOnWater = true;
+            if (ar.treeFell) wetFell = t;
+            if (ar.deliveredAmount > 0) { wetDeliver = t; break; }
+            if (rwRun.weakened() || rwRun.satiety() <= 0 || rwRun.hp() != 100) wetWeak = true;
+        }
+        check(wetOnWater && wetFell == 19 && wetDeliver == 20 && !wetWeak && !rwRun.weakened() &&
+                  rwRun.satiety() == 1 && rwRun.satietyDrainAccum() == 0 && rwRun.hp() == 100,
+              "A2 真实涉水物理往返：tick19 砍倒、tick20 交货（恰 T_trip=20）；20 tick 耗 60 点 -> sat=1、accum=0、不虚弱（零缓冲安全）");
+
+        ResourceField df3; df3.add(ResourceType::Tree, Vec2{12, 10});
+        TargetClaimTable cd3; Resident rd3(Vec2{8, 10}, rc, ResidentRole::Woodcutter, 10);
+        ResidentFingerprintProbe::satiety(rd3) = 3;
+        rd3.decide(dry, df3, cd3, harvestFull, wb, dc, rc, {}, false);
+        check(rd3.state() == ResidentState::Work && rd3.target() == Vec2{12, 10} && cd3.size() == 1,
+              "A2 平地对照边界：sat=3 可负担 T_trip=14 -> 选 Work 认领（证明水的额外消耗确由 2x 权重造成）");
+    }
+
+    // ---- A3. 回程加权 T_back、站在树格上的精确剩余读条与 c_ret=cdArrive-T_work ----
+    {
+        GameMap map = makeOpenMap(50, 50);
+        KingdomBase base; base.center = Vec2{20, 20}; base.width = 10; base.height = 10;  // [15..24]^2
+        ResourceField ff; check(ff.add(ResourceType::Tree, Vec2{35, 20}), "A3 野外远树 (35,20)");
+        const std::uint64_t farId = ff.at(Vec2{35, 20})->id;
+        Resident model(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 11);
+        const auto qFar = ResidentFingerprintProbe::quoteTree(model, map, base, rc, {}, farId, Vec2{35, 20}, Vec2{35, 20});
+        check(qFar.reachable && qFar.tGo == 29 && qFar.tWork == 6 && qFar.tBack == 21 && qFar.tTrip == 56 && qFar.satietyRequired == 12,
+              "A3 据点外远树精确账本：T_go=1+14*2=29, T_work=6, sumBack=20 -> T_back=1+20=21, T_trip=56, S_req=floor(168/15)+1=12");
+
+        TargetClaimTable c11; Resident r11(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 12);
+        ResidentFingerprintProbe::satiety(r11) = 11;
+        r11.decide(map, ff, c11, harvestFull, base, dc, rc, {}, false);
+        const Candidate* w11 = candidateOf(r11, ResidentState::Work);
+        check(w11 != nullptr && !w11->feasible && std::string(w11->note) == "饱食不足以完成往返" && r11.state() == ResidentState::Idle && c11.size() == 0,
+              "A3 远树门控：sat=11 < S_req=12 -> Work 不可行(饱食不足以完成往返)，不认领不出门");
+
+        ResourceField ff12; ff12.add(ResourceType::Tree, Vec2{35, 20});
+        TargetClaimTable c12; Resident r12(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 13);
+        ResidentFingerprintProbe::satiety(r12) = 12;
+        r12.decide(map, ff12, c12, harvestFull, base, dc, rc, {}, false);
+        check(r12.state() == ResidentState::Work && r12.target() == Vec2{35, 20} && c12.size() == 1,
+              "A3 远树门控等号：sat=12 == S_req=12 -> Work 可行并认领（回程成本已计入）");
+
+        KingdomBase b25; b25.center = Vec2{25, 25}; b25.width = 10; b25.height = 10;  // [20..29]^2
+        GameMap map2 = makeOpenMap(50, 50);
+        ResourceField ft; check(ft.add(ResourceType::Tree, Vec2{31, 25}), "A3 读条探针实验田：据点外树 (31,25)");
+        const std::uint64_t tid = ft.at(Vec2{31, 25})->id;
+        Resident mid(Vec2{31, 25}, rc, ResidentRole::Woodcutter, 14);
+        ResidentFingerprintProbe::state(mid) = ResidentState::Work;
+        ResidentFingerprintProbe::hasTarget(mid) = true;
+        ResidentFingerprintProbe::claimedEntityId(mid) = tid;
+        ResidentFingerprintProbe::target(mid) = Vec2{31, 25};
+        ResidentFingerprintProbe::workStandPos(mid) = Vec2{31, 25};
+        ResidentFingerprintProbe::neededTicks(mid) = 6;
+        ResidentFingerprintProbe::progress(mid) = 5;
+        const auto qNearDone = ResidentFingerprintProbe::quoteTree(mid, map2, b25, rc, {}, tid, Vec2{31, 25}, Vec2{31, 25});
+        check(qNearDone.reachable && qNearDone.tGo == 0 && qNearDone.tWork == 1 && qNearDone.tBack == 3 &&
+                  qNearDone.tTrip == 4 && qNearDone.satietyRequired == 1,
+              "A3 已锁且站在树格 progress=5/6：T_go=0, T_work=6-5=1, T_back=max(1,0)+2=3, T_trip=4, S_req=1");
+        ResidentFingerprintProbe::moveCooldown(mid) = 7;
+        const auto qSlowDone = ResidentFingerprintProbe::quoteTree(mid, map2, b25, rc, {}, tid, Vec2{31, 25}, Vec2{31, 25});
+        check(qSlowDone.tGo == 0 && qSlowDone.tWork == 1 && qSlowDone.tBack == 8 && qSlowDone.tTrip == 9 && qSlowDone.satietyRequired == 2,
+              "A3 cdArrive=moveCooldown=7：c_ret=max(0,7-1)=6 -> T_back=max(1,6)+2=8, T_trip=9, S_req=floor(27/15)+1=2（c_ret 精确）");
+    }
+
+    // ---- A4. 矿工：同矿所有站位按 T_trip 最小选（含基地内 1 tick 回程优势）、剩余读条、余数、门控边界 ----
+    {
+        GameMap mm = makeOpenMap(40, 40);
+        const Vec2 orePos{30, 25};
+        mm.setTile(orePos, Tile::Ore);
+        KingdomBase mb; mb.center = Vec2{25, 25}; mb.width = 10; mb.height = 10;  // [20..29]^2，矿格在据点外东侧
+        Resident m0(Vec2{25, 25}, rc, ResidentRole::Miner, 15);
+        const auto qWest = ResidentFingerprintProbe::quoteOre(m0, mm, mb, rc, {}, orePos, Vec2{29, 25});
+        const auto qEast = ResidentFingerprintProbe::quoteOre(m0, mm, mb, rc, {}, orePos, Vec2{31, 25});
+        const auto qNorth = ResidentFingerprintProbe::quoteOre(m0, mm, mb, rc, {}, orePos, Vec2{30, 24});
+        const auto qSouth = ResidentFingerprintProbe::quoteOre(m0, mm, mb, rc, {}, orePos, Vec2{30, 26});
+        check(qWest.reachable && qWest.tGo == 7 && qWest.tWork == 10 && qWest.tBack == 1 && qWest.tTrip == 18 && qWest.satietyRequired == 4,
+              "A4 矿工站位西(29,25)在据点内：T_go=1+3*2=7, T_work=10, T_back=1, T_trip=18, S_req=floor(54/15)+1=4");
+        {
+            const std::string detail = "N(go=" + std::to_string(qNorth.tGo) + ",work=" + std::to_string(qNorth.tWork) + ",back=" + std::to_string(qNorth.tBack) + ",trip=" + std::to_string(qNorth.tTrip) + ",req=" + std::to_string(qNorth.satietyRequired) + ") S(go=" + std::to_string(qSouth.tGo) + ",work=" + std::to_string(qSouth.tWork) + ",back=" + std::to_string(qSouth.tBack) + ",trip=" + std::to_string(qSouth.tTrip) + ",req=" + std::to_string(qSouth.satietyRequired) + ") E(go=" + std::to_string(qEast.tGo) + ",work=" + std::to_string(qEast.tWork) + ",back=" + std::to_string(qEast.tBack) + ",trip=" + std::to_string(qEast.tTrip) + ",req=" + std::to_string(qEast.satietyRequired) + ")";
+            check(qNorth.reachable && qNorth.tTrip == 22 && qNorth.satietyRequired == 5 && qSouth.reachable && qSouth.tTrip == 22 && qSouth.satietyRequired == 5 &&
+                      qEast.reachable && qEast.tGo == 15 && qEast.tBack == 5 && qEast.tTrip == 30 && qEast.satietyRequired == 7,
+                  "A4 其余站位精确对照：北(30,24)=22、南(30,26)=22（外邻据点边，S_req=5）；东(31,25)需绕矿 T_go=15/T_back=5 -> T_trip=30,S_req=7；最小 T_trip=18 唯一属西站位", detail);
+        }
+
+        TargetClaimTable cm4; Resident rm4(Vec2{25, 25}, rc, ResidentRole::Miner, 16);
+        ResidentFingerprintProbe::satiety(rm4) = 4;
+        rm4.decide(mm, ResourceField{}, cm4, group.buildOrder(KingdomDemand{0, 0, 100}, gc, GroupTask::Mine), mb, dc, rc, {}, false);
+        check(rm4.state() == ResidentState::Work && rm4.target() == orePos && rm4.workStandPos() == Vec2{29, 25} &&
+                  rm4.hasOreClaim() && cm4.ownerOf(TargetKey::ore(orePos)) == 16 && cm4.size() == 1,
+              "A4 矿工 sat=4 恰买得起西站位(T_trip=18)，其余站位需5；实际选 Work 并锁定矿脉与最小 T_trip 站位(29,25)");
+
+        TargetClaimTable cm3; Resident rm3(Vec2{25, 25}, rc, ResidentRole::Miner, 17);
+        ResidentFingerprintProbe::satiety(rm3) = 3;
+        rm3.decide(mm, ResourceField{}, cm3, group.buildOrder(KingdomDemand{0, 0, 100}, gc, GroupTask::Mine), mb, dc, rc, {}, false);
+        const Candidate* mw3 = candidateOf(rm3, ResidentState::Work);
+        check(mw3 != nullptr && !mw3->feasible && std::string(mw3->note) == "饱食不足以完成往返" && rm3.state() == ResidentState::Idle && cm3.size() == 0,
+              "A4 矿工 sat=3 < 最小 S_req=4：全部站位买不起 -> Work 不可行(饱食不足以完成往返)，不认领矿脉");
+
+        ResidentFingerprintProbe::satietyDrainAccum(rm4) = 0;
+        check(rm4.state() == ResidentState::Work, "A4 矿工门控选中后保持 Work 供后续读条探针");
+        Resident mp(Vec2{29, 25}, rc, ResidentRole::Miner, 18);
+        ResidentFingerprintProbe::state(mp) = ResidentState::Work;
+        ResidentFingerprintProbe::hasTarget(mp) = true;
+        ResidentFingerprintProbe::hasOreClaim(mp) = true;
+        ResidentFingerprintProbe::claimedOrePos(mp) = orePos;
+        ResidentFingerprintProbe::target(mp) = orePos;
+        ResidentFingerprintProbe::workStandPos(mp) = Vec2{29, 25};
+        ResidentFingerprintProbe::neededTicks(mp) = 10;
+        ResidentFingerprintProbe::progress(mp) = 7;
+        const auto qPartial = ResidentFingerprintProbe::quoteOre(mp, mm, mb, rc, {}, orePos, Vec2{29, 25});
+        check(qPartial.reachable && qPartial.tGo == 0 && qPartial.tWork == 3 && qPartial.tBack == 1 &&
+                  qPartial.tTrip == 4 && qPartial.satietyRequired == 1,
+              "A4 矿工已锁矿且站在站位 progress=7/10：T_go=0, T_work=10-7=3, T_back=1, T_trip=4, S_req=1");
+        ResidentFingerprintProbe::satietyDrainAccum(mp) = 11;
+        const auto qPartial2 = ResidentFingerprintProbe::quoteOre(mp, mm, mb, rc, {}, orePos, Vec2{29, 25});
+        check(qPartial2.satietyRequired == 2, "A4 矿工余数计入：accum=11 + 4*3 =23 -> floor(23/15)=1 -> S_req=2");
+    }
+
+    // ================= B. 据点内买不起远树：Work 不可行并留守补给/待命；买得起近树则选近树出门 =================
+    {
+        GameMap map = makeOpenMap(40, 40);
+        KingdomBase base; base.center = Vec2{20, 20}; base.width = 10; base.height = 10;  // [15..24]^2
+        ResourceField farOnly; check(farOnly.add(ResourceType::Tree, Vec2{35, 20}), "B 实验田：仅远树 (35,20)");
+        const std::uint64_t farId = farOnly.at(Vec2{35, 20})->id;
+        Resident qm(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 20);
+        const auto qFar = ResidentFingerprintProbe::quoteTree(qm, map, base, rc, {}, farId, Vec2{35, 20}, Vec2{35, 20});
+        check(qFar.tTrip == 56 && qFar.satietyRequired == 12, "B 据点内到远树(35,20)：T_go29+T_work6+T_back21=56 -> S_req=12");
+
+        // sat=8，无肉：Work 不可行，Rest 也不可行 -> 留据点 Idle
+        TargetClaimTable cNoMeat; Resident idle8(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 21);
+        ResidentFingerprintProbe::satiety(idle8) = 8;
+        idle8.decide(map, farOnly, cNoMeat, harvestFull, base, dc, rc, {}, /*baseHasMeat=*/false);
+        const Candidate* iw = candidateOf(idle8, ResidentState::Work);
+        const Candidate* ir = candidateOf(idle8, ResidentState::Rest);
+        check(iw != nullptr && !iw->feasible && std::string(iw->note) == "饱食不足以完成往返" && iw->total() == 0.0 &&
+                  ir != nullptr && !ir->feasible && idle8.state() == ResidentState::Idle && idle8.position() == Vec2{20, 20} &&
+                  cNoMeat.size() == 0 && idle8.claimedEntityId() == 0,
+              "B 据点内 sat=8 买不起远树(S_req=12)且无肉：Work 不可行(饱食不足以完成往返)，Rest 不可行 -> 留据点 Idle 待命，不认领不出门");
+
+        // sat=8，有肉：Work 不可行；Rest 可行且有效α=0.60 -> self=0.60*0.92=0.552 > Idle0.20 -> 留据点补给 Rest
+        TargetClaimTable cMeat; Resident rest8(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 22);
+        ResidentFingerprintProbe::satiety(rest8) = 8;
+        rest8.decide(map, farOnly, cMeat, harvestFull, base, dc, rc, {}, /*baseHasMeat=*/true);
+        const Candidate* rw = candidateOf(rest8, ResidentState::Work);
+        const Candidate* rr = candidateOf(rest8, ResidentState::Rest);
+        const Candidate* ri = candidateOf(rest8, ResidentState::Idle);
+        check(rw != nullptr && !rw->feasible && std::string(rw->note) == "饱食不足以完成往返" &&
+                  rr != nullptr && rr->feasible && near(rr->terms.self, 0.552) && near(rr->terms.group, 0.0) &&
+                  ri != nullptr && near(ri->total(), 0.20) && near(rr->total(), 0.552) &&
+                  rest8.state() == ResidentState::Rest && cMeat.size() == 0 && rest8.position() == Vec2{20, 20},
+              "B 据点内 sat=8 有肉：远树仍买不起 -> Work 不可行；Rest 可行且 B2 满压自身分 0.552 > Idle 0.20 -> 留据点先吃生肉补给，不出门");
+
+        // 两棵树：远(35,20)先加入、近(25,20)后加入；sat8 仅近树可负担 -> 选近树出门
+        ResourceField both; both.add(ResourceType::Tree, Vec2{35, 20}); both.add(ResourceType::Tree, Vec2{25, 20});
+        const std::uint64_t bothFarId = both.at(Vec2{35, 20})->id;
+        const std::uint64_t nearId = both.at(Vec2{25, 20})->id;
+        Resident qn(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 23);
+        const auto qNear = ResidentFingerprintProbe::quoteTree(qn, map, base, rc, {}, nearId, Vec2{25, 20}, Vec2{25, 20});
+        check(qNear.tTrip == 16 && qNear.satietyRequired == 4, "B 据点内到近树(25,20)：T_go9+T_work6+T_back1=16 -> S_req=floor(48/15)+1=4");
+
+        TargetClaimTable c8; Resident choose8(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 24);
+        ResidentFingerprintProbe::satiety(choose8) = 8;
+        choose8.decide(map, both, c8, harvestFull, base, dc, rc, {}, false);
+        const Candidate* cw8 = candidateOf(choose8, ResidentState::Work);
+        check(cw8 != nullptr && cw8->feasible && choose8.state() == ResidentState::Work && choose8.target() == Vec2{25, 20} &&
+                  choose8.claimedEntityId() == nearId && c8.ownerOf(TargetKey::entity(nearId)) == 24 && c8.size() == 1 &&
+                  c8.ownerOf(TargetKey::entity(bothFarId)) == 0 && choose8.progress() == 0 && choose8.neededTicks() == 6,
+              "B 两树 sat=8：远树 S_req=12 买不起被跳过，近树 S_req=4 买得起 -> 选近树(25,20)出门并独占认领；远树无锁");
+
+        TargetClaimTable c3; Resident choose3(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 25);
+        ResidentFingerprintProbe::satiety(choose3) = 3;
+        choose3.decide(map, both, c3, harvestFull, base, dc, rc, {}, false);
+        const Candidate* cw3 = candidateOf(choose3, ResidentState::Work);
+        check(cw3 != nullptr && !cw3->feasible && std::string(cw3->note) == "饱食不足以完成往返" && choose3.state() == ResidentState::Idle &&
+                  c3.size() == 0 && choose3.position() == Vec2{20, 20},
+              "B 两树 sat=3：连近树(S_req=4)也买不起 -> Work 不可行(饱食不足以完成往返)，不认领任何树、留据点 Idle");
+
+        TargetClaimTable c12; Resident choose12(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 26);
+        ResidentFingerprintProbe::satiety(choose12) = 12;
+        choose12.decide(map, both, c12, harvestFull, base, dc, rc, {}, false);
+        check(choose12.state() == ResidentState::Work && choose12.target() == Vec2{25, 20} && choose12.claimedEntityId() == nearId &&
+                  c12.size() == 1 && c12.ownerOf(TargetKey::entity(bothFarId)) == 0,
+              "B 两树 sat=12：远(56)近(16)均买得起，按 T_trip 严格更小选近树(25,20)并独占认领");
+    }
+
+    // ================= C. 野外中途被队友挡路：当 tick 立刻切 Return 释锁，随后活着走回据点（不进虚弱） =================
+    {
+        GameMap cm = makeOpenMap(40, 40);
+        KingdomBase cb; cb.center = Vec2{10, 20}; cb.width = 10; cb.height = 10;  // x[5..14], y[15..24]
+        ResourceField cf; check(cf.add(ResourceType::Tree, Vec2{30, 15}), "C 遇阻实验田：野外树 (30,15)");
+        const std::uint64_t farId = cf.at(Vec2{30, 15})->id;
+        const Vec2 blocker{30, 19};
+        TargetClaimTable cc;
+        Resident w(Vec2{30, 21}, rc, ResidentRole::Woodcutter, 30);
+        ResidentFingerprintProbe::heldOrder(w) = harvestFull;
+        ResidentFingerprintProbe::satiety(w) = 10;
+        const auto q0 = ResidentFingerprintProbe::quoteTree(w, cm, cb, rc, {}, farId, Vec2{30, 15}, Vec2{30, 15});
+        check(q0.reachable && q0.tGo == 11 && q0.tWork == 6 && q0.tBack == 31 && q0.tTrip == 48 && q0.satietyRequired == 10,
+              "C 初始精确账本：T_go=11, T_work=6, T_back=31, T_trip=48 -> S_req=floor(144/15)+1=10 == sat10 恰好可负担");
+        w.decide(cm, cf, cc, harvestFull, cb, dc, rc, {}, false);
+        check(w.state() == ResidentState::Work && w.hasTarget() && w.target() == Vec2{30, 15} && w.claimedEntityId() == farId &&
+                  cc.ownerOf(TargetKey::entity(farId)) == 30 && cc.size() == 1,
+              "C 初始决定：sat=10==S_req 买得起 -> Work 并独占认领远树(30,15)");
+        (void)w.execute(cm, cf, cc, rc, cb, {});
+        check(w.position() == Vec2{30, 20} && w.moveCooldown() == 2 && w.satiety() == 10 && w.satietyDrainAccum() == 3 &&
+                  w.state() == ResidentState::Work && w.claimedEntityId() == farId && cc.ownerOf(TargetKey::entity(farId)) == 30,
+              "C 野外首 tick 执行：走到 (30,20)、moveCooldown=2、饱和 accum=3（sat仍10）；仍 Work 且持旧锁");
+
+        const auto qOpen = ResidentFingerprintProbe::quoteTree(w, cm, cb, rc, {}, farId, Vec2{30, 15}, Vec2{30, 15});
+        check(qOpen.tGo == 10 && qOpen.tWork == 6 && qOpen.tBack == 31 && qOpen.tTrip == 47 && qOpen.satietyRequired == 10,
+              "C 未遇阻重算：T_go=max(1,2)+8=10, T_trip=47, S_req=floor((3+141)/15)+1=10 -> 仍恰好买得起（零缓冲控制组）");
+
+        const auto qBlocked = ResidentFingerprintProbe::quoteTree(w, cm, cb, rc, {blocker}, farId, Vec2{30, 15}, Vec2{30, 15});
+        check(qBlocked.reachable && qBlocked.tGo == 14 && qBlocked.tWork == 6 && qBlocked.tBack == 31 &&
+                  qBlocked.tTrip == 51 && qBlocked.satietyRequired == 11,
+              "C 队友堵住(30,19)后精确重算：绕行 sumGo=12, T_go=max(1,2)+12=14, T_trip=51 -> S_req=floor((3+153)/15)+1=11 > sat10");
+
+        w.decide(cm, cf, cc, harvestFull, cb, dc, rc, {blocker}, false);
+        const Candidate* blockedWork = candidateOf(w, ResidentState::Work);
+        check(blockedWork != nullptr && !blockedWork->feasible && std::string(blockedWork->note) == "饱食不足以完成往返" &&
+                  blockedWork->total() == 0.0 && w.lastCandidates().size() == 4,
+              "C 遇阻当 tick 的候选账本：Work 标不可行、理由含「饱食不足以完成往返」、total=0，仍完整列出四候选");
+        check(w.state() == ResidentState::Return && w.lastDecision().has_value() && w.lastDecision()->switched &&
+                  std::string(w.lastDecision()->reason) == "当前状态已不可行" && cc.size() == 0 &&
+                  cc.ownerOf(TargetKey::entity(farId)) == 0 && w.claimedEntityId() == 0 && !w.hasTarget(),
+              "C 当 tick 立即切 Return：lastDecision.switched=true(reason=当前状态已不可行)，旧树锁立即释放、清目标/进度");
+
+        bool safe = true;
+        int returnExecs = 0;
+        while (!cb.contains(w.position()) && returnExecs < 64) {
+            w.decide(cm, cf, cc, harvestFull, cb, dc, rc, {blocker}, false);
+            const ActionResult ar = w.execute(cm, cf, cc, rc, cb, {blocker});
+            ++returnExecs;
+            if (ar.enteredWeakened || w.weakened() || w.satiety() <= 0 || w.hp() != 100) safe = false;
+            if (w.state() == ResidentState::Work || w.claimedEntityId() != 0 || cc.size() != 0) safe = false;
+        }
+        check(cb.contains(w.position()) && returnExecs > 0 && returnExecs <= 64 && safe &&
+                  !w.weakened() && w.hp() == 100 && w.satiety() == 4 && w.satietyDrainAccum() == 9 && !w.isCarrying(),
+              "C 安全折返实证：Return 连续 32 execute 沿路避开占位回到据点内；末态 sat=4/accum=9/hp=100/未虚弱、无背负、全程无锁无 Work",
+              "inside=" + std::to_string(cb.contains(w.position())) + " execs=" + std::to_string(returnExecs) + " sat=" + std::to_string(w.satiety()) + " accum=" + std::to_string(w.satietyDrainAccum()) + " hp=" + std::to_string(w.hp()) + " weak=" + std::to_string(w.weakened()));
+        check(cf.findById(farId) != nullptr && cf.countType(ResourceType::Tree) == 1 && cm.at(Vec2{30, 15}) == Tile::Floor,
+              "C 安全折返后世界守恒：远树仍在原格(30,15)、未砍倒未背货，主动放弃的是锁而不是丢树");
+    }
+
+    // ---- C2. 旧锁校验：旧锁仍买得起则保留；被挡到买不起时立即弃旧锁并改认领别的买得起近目标 ----
+    {
+        GameMap cm = makeOpenMap(40, 40);
+        KingdomBase cb; cb.center = Vec2{10, 20}; cb.width = 10; cb.height = 10;
+        ResourceField cf; check(cf.add(ResourceType::Tree, Vec2{30, 15}), "C2 实验田：初始只有远树 (30,15)");
+        const std::uint64_t oldId = cf.at(Vec2{30, 15})->id;
+        const Vec2 blocker{30, 19};
+        TargetClaimTable cc;
+        Resident w(Vec2{30, 21}, rc, ResidentRole::Woodcutter, 31);
+        ResidentFingerprintProbe::heldOrder(w) = harvestFull;
+        ResidentFingerprintProbe::satiety(w) = 10;
+        w.decide(cm, cf, cc, harvestFull, cb, dc, rc, {}, false);
+        (void)w.execute(cm, cf, cc, rc, cb, {});
+        check(w.state() == ResidentState::Work && w.claimedEntityId() == oldId && cf.add(ResourceType::Tree, Vec2{30, 21}),
+              "C2 初始持远树旧锁并走到(30,20)；此时在身后(30,21)新增一棵 T_trip 更短的近树");
+        const std::uint64_t nearId = cf.at(Vec2{30, 21})->id;
+        const auto qNearStay = ResidentFingerprintProbe::quoteTree(w, cm, cb, rc, {}, nearId, Vec2{30, 21}, Vec2{30, 21});
+        check(nearId != oldId && qNearStay.reachable && qNearStay.tTrip == 39 && qNearStay.satietyRequired == 9,
+              "C2 新近树(30,21)账本：T_trip=39 < 旧树未遇阻47，S_req=9 <= sat10 可负担（probe 的全局最优会指向近树）");
+        w.decide(cm, cf, cc, harvestFull, cb, dc, rc, {}, false);
+        check(w.state() == ResidentState::Work && w.target() == Vec2{30, 15} && w.claimedEntityId() == oldId &&
+                  cc.ownerOf(TargetKey::entity(oldId)) == 31 && cc.ownerOf(TargetKey::entity(nearId)) == 0 && cc.size() == 1,
+              "C2 旧锁仍买得起(S_req=10 <= sat10)：即使新近树 T_trip 更短也保留旧锁与进度，不无故换锁");
+
+        w.decide(cm, cf, cc, harvestFull, cb, dc, rc, {blocker}, false);
+        check(w.state() == ResidentState::Work && w.target() == Vec2{30, 21} && w.claimedEntityId() == nearId &&
+                  w.progress() == 0 && w.neededTicks() == 6 && cc.ownerOf(TargetKey::entity(oldId)) == 0 &&
+                  cc.ownerOf(TargetKey::entity(nearId)) == 31 && cc.size() == 1,
+              "C2 被队友堵到旧锁不再买得起(S_req=11 > sat10)：立即释放旧锁并改认领 probe.found 中买得起的近树(30,21)，只保留一把新锁");
+    }
+
+    // ================= D. 猎人完全豁免门控（非免疫伐木工同几何对照被拒） =================
+    {
+        GameMap map = makeOpenMap(40, 40);
+        KingdomBase base; base.center = Vec2{20, 20}; base.width = 10; base.height = 10;  // [15..24]^2
+        const RoleTraits hunterTraits = roleTraits(ResidentRole::Hunter, rc);
+        check(hunterTraits.immuneToHungerWeakening, "D 前置：猎人 roleTraits.immuneToHungerWeakening == true（完全豁免精确饱食门控）");
+
+        ResourceField wf; check(wf.add(ResourceType::Tree, Vec2{30, 10}), "D 对照田：非免疫伐木工目标树 (30,10)");
+        const std::uint64_t wtid = wf.at(Vec2{30, 10})->id;
+        TargetClaimTable wc; Resident wcv(Vec2{30, 20}, rc, ResidentRole::Woodcutter, 40);
+        const auto qc = ResidentFingerprintProbe::quoteTree(wcv, map, base, rc, {}, wtid, Vec2{30, 10}, Vec2{30, 10});
+        check(qc.reachable && qc.tGo == 19 && qc.tWork == 6 && qc.tBack == 21 && qc.tTrip == 46 && qc.satietyRequired == 10,
+              "D 同几何伐木工账本：远处目标(30,10) T_trip=19+6+21=46 -> S_req=10");
+        ResidentFingerprintProbe::heldOrder(wcv) = harvestFull;
+        ResidentFingerprintProbe::satiety(wcv) = 1;
+        wcv.decide(map, wf, wc, harvestFull, base, dc, rc, {}, false);
+        const Candidate* wcvWork = candidateOf(wcv, ResidentState::Work);
+        {
+            const std::string detail = "q(tGo=" + std::to_string(qc.tGo) + ",tWork=" + std::to_string(qc.tWork) + ",tBack=" + std::to_string(qc.tBack) + ",trip=" + std::to_string(qc.tTrip) + ",req=" + std::to_string(qc.satietyRequired) + ") note=" + (wcvWork ? std::string(wcvWork->note) : std::string("null")) + " state=" + residentStateName(wcv.state()) + " claims=" + std::to_string(wc.size());
+            check(wcvWork != nullptr && !wcvWork->feasible && std::string(wcvWork->note) == "饱食不足以完成往返" &&
+                      wcv.state() != ResidentState::Work && wcv.state() == ResidentState::Return &&
+                      wcv.position() == Vec2{30, 20} && wc.size() == 0 && wcv.claimedEntityId() == 0,
+                  "D 非免疫伐木工 sat=1 满压：被门控拦截（Work 不可行note=饱食不足以完成往返），不认领树；因饥饿且无活可干当 tick 自动选 Return，execute 前仍在原地", detail);
+        }
+
+        ResourceField hf; check(hf.add(ResourceType::Cow, Vec2{30, 10}), "D 狩猎田：远处牛 (30,10)");
+        const std::uint64_t cowId = hf.at(Vec2{30, 10})->id;
+        TargetClaimTable hc; Resident hunter(Vec2{30, 20}, rc, ResidentRole::Hunter, 41);
+        ResidentFingerprintProbe::heldOrder(hunter) = huntFull;
+        ResidentFingerprintProbe::satiety(hunter) = 0;   // 比伐木工 sat1 更极端：猎人仍完全豁免
+        hunter.decide(map, hf, hc, huntFull, base, dc, rc, {}, false);
+        const Candidate* hw = candidateOf(hunter, ResidentState::Work);
+        check(hw != nullptr && hw->feasible && hunter.state() == ResidentState::Work && hunter.target() == Vec2{30, 10} &&
+                  hunter.claimedEntityId() == cowId && hc.ownerOf(TargetKey::entity(cowId)) == 41 && hc.size() == 1 && !hunter.weakened(),
+              "D 猎人 sat=0 满压：完全豁免门控，Work 可行并照常认领远处牛(30,10)，不出现饱食不足拒绝、不虚弱");
+        const Vec2 before = hunter.position();
+        const ActionResult ha = hunter.execute(map, hf, hc, rc, base, {});
+        check(hc.ownerOf(TargetKey::entity(cowId)) == 41 && hunter.state() == ResidentState::Work && !ha.enteredWeakened &&
+                  !hunter.weakened() && hunter.hp() == 100 && hunter.position() != before,
+              "D 猎人 sat=0 仍正常追猎移动：staying Work、持牛锁、无 enteredWeakened、hp=100");
+    }
+
+    // ================= E. 动态注意力 B2：有效 α 压力梯度、线性饱食/血量、Rest healFloor=0.25 =================
+    {
+        GameMap map = makeOpenMap(40, 40);
+        KingdomBase base; base.center = Vec2{20, 20}; base.width = 10; base.height = 10;  // [15..24]^2
+
+        // E1. 据点内 sat=80、hp=100、有肉、相邻树(T_trip=8,S_req=2)：p20 -> Rest 先补；p50/p100 -> Work 出工
+        struct PressureCase { const GroupOrder* order; double restSelf; double workTotal; double idleTotal; bool expectRest; const char* label; };
+        const PressureCase cases[3] = {
+            {&harvest20, 0.264, 0.170, 0.040, true,  "p20: effective alpha=1.32"},
+            {&harvestHalf, 0.210, 0.425, 0.100, false, "p50: effective alpha=1.05"},
+            {&harvestFull, 0.120, 0.850, 0.200, false, "p100: effective alpha=0.60"},
+        };
+        for (const PressureCase& pc : cases) {
+            ResourceField f; f.add(ResourceType::Tree, Vec2{21, 20});
+            TargetClaimTable c; Resident r(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 50);
+            ResidentFingerprintProbe::satiety(r) = 80;
+            r.decide(map, f, c, *pc.order, base, dc, rc, {}, /*baseHasMeat=*/true);
+            const Candidate* work = candidateOf(r, ResidentState::Work);
+            const Candidate* rest = candidateOf(r, ResidentState::Rest);
+            const Candidate* idle = candidateOf(r, ResidentState::Idle);
+            const std::string label = std::string("E1 压力梯度 ") + pc.label + "：Rest self=" + std::to_string(pc.restSelf) + "、Work=" + std::to_string(pc.workTotal) + "、Idle=" + std::to_string(pc.idleTotal);
+            const bool ok = work != nullptr && work->feasible && rest != nullptr && rest->feasible && idle != nullptr &&
+                            near(work->terms.group, pc.workTotal) && near(work->terms.self, 0.0) && near(work->total(), pc.workTotal) &&
+                            near(rest->terms.self, pc.restSelf) && near(rest->terms.group, 0.0) && near(rest->total(), pc.restSelf) &&
+                            near(idle->total(), pc.idleTotal) && r.state() == (pc.expectRest ? ResidentState::Rest : ResidentState::Work) &&
+                            (pc.expectRest ? (c.size() == 0 && !r.hasTarget()) : (r.target() == Vec2{21, 20} && c.size() == 1));
+            check(ok, label.c_str());
+        }
+        check(0.264 > 0.170 && 0.210 < 0.425 && 0.120 < 0.850,
+              "E1 压力梯度总判据：低压 p20 下据点内先 Rest 补饱食(0.264>0.170)，p50/p100 下 Work 压过 Rest；群体压力越大有效 α 越小");
+
+        // E2. 满压 p=100 下 sat 只要过门控(S_req=2)即 Work 压 Rest：sat2 self=0.588, Work=0.85 -> Work；sat1 被门控 -> Rest
+        {
+            ResourceField f; f.add(ResourceType::Tree, Vec2{21, 20});
+            TargetClaimTable c2; Resident r2(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 51);
+            ResidentFingerprintProbe::satiety(r2) = 2;
+            r2.decide(map, f, c2, harvestFull, base, dc, rc, {}, true);
+            const Candidate* work = candidateOf(r2, ResidentState::Work);
+            const Candidate* rest = candidateOf(r2, ResidentState::Rest);
+            const Candidate* idle = candidateOf(r2, ResidentState::Idle);
+            check(work != nullptr && work->feasible && near(work->total(), 0.850) && rest != nullptr && rest->feasible &&
+                      near(rest->terms.self, 0.588) && near(rest->total(), 0.588) && idle != nullptr && near(idle->total(), 0.20) &&
+                      r2.state() == ResidentState::Work && c2.size() == 1 && r2.target() == Vec2{21, 20},
+                  "E2 满压 p100/sat=2 恰好过门控(S_req=2)：线性饥饿 Rest self=0.60*0.98=0.588 < Work0.850 -> 选择 Work 并认领树；Rest 仍可行且被列出");
+        }
+        {
+            ResourceField f; f.add(ResourceType::Tree, Vec2{21, 20});
+            TargetClaimTable c1; Resident r1(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 52);
+            ResidentFingerprintProbe::satiety(r1) = 1;
+            r1.decide(map, f, c1, harvestFull, base, dc, rc, {}, true);
+            const Candidate* work = candidateOf(r1, ResidentState::Work);
+            const Candidate* rest = candidateOf(r1, ResidentState::Rest);
+            check(work != nullptr && !work->feasible && std::string(work->note) == "饱食不足以完成往返" &&
+                      rest != nullptr && rest->feasible && near(rest->terms.self, 0.594) && r1.state() == ResidentState::Rest &&
+                      c1.size() == 0 && !r1.hasTarget(),
+                  "E2 满压 p100/sat=1 低于门控(S_req=2)：Work 不可行；Rest self=0.60*0.99=0.594 > Idle0.20 -> 留在据点 Rest，不出门白饿弱");
+        }
+
+        // E3. 线性 hurt：hp=50/sat=100 满压有肉，Rest self=0.60*0.50=0.30 > Idle0.20，选 Rest（旧三次方仅0.075会选Idle）
+        {
+            ResourceField empty; TargetClaimTable ch; Resident rh(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 53);
+            ResidentFingerprintProbe::hp(rh) = 50;
+            rh.decide(map, empty, ch, harvestFull, base, dc, rc, {}, true);
+            const Candidate* rest = candidateOf(rh, ResidentState::Rest);
+            const Candidate* idle = candidateOf(rh, ResidentState::Idle);
+            check(rest != nullptr && rest->feasible && near(rest->terms.self, 0.30) && near(rest->terms.group, 0.0) &&
+                      near(rest->total(), 0.30) && idle != nullptr && near(idle->total(), 0.20) && rh.state() == ResidentState::Rest,
+                  "E3 线性血量归一化：hp=50/sat=100/满压有肉 -> hurt=0.50 -> Rest self=0.60*0.50=0.30 > Idle0.20 -> Rest 回血（非线性旧值0.075不成立）");
+        }
+
+        // E4. healFloor=0.25：待命期已在 Rest 且受伤 hp90/sat95：self=max(0.10,0.25)=0.25 -> 自身0.375 + 群体0.40 = 0.775 > Idle0.700，稳住 Rest
+        {
+            ResourceField empty; TargetClaimTable ch; Resident rh(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 54);
+            ResidentFingerprintProbe::satiety(rh) = 95;
+            ResidentFingerprintProbe::hp(rh) = 90;
+            ResidentFingerprintProbe::state(rh) = ResidentState::Rest;
+            rh.decide(map, empty, ch, standby, base, dc, rc, {}, false);
+            const Candidate* rest = candidateOf(rh, ResidentState::Rest);
+            const Candidate* idle = candidateOf(rh, ResidentState::Idle);
+            check(rest != nullptr && rest->feasible && near(rest->terms.self, 0.375) && near(rest->terms.group, 0.400) &&
+                      near(rest->total(), 0.775) && idle != nullptr && near(idle->total(), 0.700) && rh.state() == ResidentState::Rest &&
+                      rh.lastDecision().has_value() && !rh.lastDecision()->switched,
+                  "E4 healFloor=0.25 待命期：已在 Rest 受伤 hp90/sat95 -> floor 抬升 selfFit 0.10->0.25；有效α=1.5 -> 自身0.375 + 群体Standby Rest0.400 = 0.775 > Idle0.700，保持 Rest 不被提前打断");
+        }
+        // E5. healFloor=0.25 满压期：同样 Rest 中 hp90/sat95，有效α=0.60 -> Rest self=0.60*0.25=0.150 + group0 = 0.150 << Work0.850 -> 立即服从工作
+        {
+            ResourceField f; f.add(ResourceType::Tree, Vec2{21, 20});
+            TargetClaimTable ch; Resident rh(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 55);
+            ResidentFingerprintProbe::satiety(rh) = 95;
+            ResidentFingerprintProbe::hp(rh) = 90;
+            ResidentFingerprintProbe::state(rh) = ResidentState::Rest;
+            rh.decide(map, f, ch, harvestFull, base, dc, rc, {}, false);
+            const Candidate* rest = candidateOf(rh, ResidentState::Rest);
+            const Candidate* work = candidateOf(rh, ResidentState::Work);
+            check(rest != nullptr && rest->feasible && near(rest->terms.self, 0.150) && near(rest->total(), 0.150) &&
+                      work != nullptr && work->feasible && near(work->total(), 0.850) && rh.state() == ResidentState::Work &&
+                      rh.target() == Vec2{21, 20} && ch.size() == 1 && rh.lastDecision().has_value() && rh.lastDecision()->switched &&
+                      std::string(rh.lastDecision()->reason) == "分数更高",
+                  "E5 healFloor=0.25 满压期：同样 Rest 中 hp90/sat95，有效α=0.60 -> Rest 自身仅 0.60*0.25=0.150 << Work0.850；立即切 Work 并认领树（不因休养底分滞留）");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3795,6 +4397,7 @@ int main() {
     testV4RendererColor();
     testV4Stage2HunterTraits();
     testV4Stage2AlphaAndRest();
+    testV4ExactGateAndDynamicAlphaB2();
     std::printf("\n=== 结果 ===\n检查项 %d 个，失败 %d 个\n", g_checks, g_failed);
     if (g_failed == 0) {
         std::printf("全部通过\n");

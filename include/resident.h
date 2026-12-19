@@ -1,8 +1,10 @@
 // ============================================================================
-// resident.h —— 个体层：王国实体（伐木工/猎人/矿工）四状态骨架（v4 Stage 2）
+// resident.h —— 个体层：王国实体（伐木工/猎人/矿工）四状态骨架（v4 Stage 2 Round 1）
 // ----------------------------------------------------------------------------
-// decide() ③④ 只读世界：据点内同步本职业最新命令 -> 探测未锁定目标 ->
-//           α(自身) + β(群体) 效用打分选状态 -> 独占认领/释放目标；
+// decide() ③④ 只读世界：据点内同步本职业最新命令 -> 精确往返饱食门控探测
+//           （非免疫按买得起候选中 T_trip 最小择优，零缓冲；猎人豁免）->
+//           动态注意力 B2（有效 α 按群体紧迫度压制、线性饱食/血量）打分，
+//           无承诺期即时选态 -> 独占认领/校验旧锁/释放。
 // execute() ⑤ 执行：生理结算(1x/3x 饱食、虚弱扣血、猎人免疫) ->
 //           走 / 砍 / 攻击 / 采矿 / 回据点交货 / 据点 Rest 回血 -> 申报吃生肉。
 //
@@ -168,7 +170,6 @@ public:
 
     const GroupOrder& heldOrder() const { return heldOrder_; }
     int moveCooldown() const { return moveCooldown_; }
-    int committedTicks() const { return committedTicks_; }
 
     const std::vector<Candidate>& lastCandidates() const { return lastCandidates_; }
     const std::optional<DecisionRecord>& lastDecision() const { return lastDecision_; }
@@ -178,6 +179,22 @@ public:
     void mixInto(Fingerprint& fp) const;
 
 private:
+    // 精确物理往返估计的只读中间表（每次 decide 现算，不进入行为状态/指纹）。
+    // sumGo：从当前位置出发、避开其他王国实体占位的加权最短路；
+    // sumBack：从任意站位回到据点矩形的反向多源加权最短路。
+    struct TravelTables {
+        long long interval = 1;
+        std::vector<long long> sumGo;
+        std::vector<long long> sumBack;
+    };
+    struct TripQuote {
+        bool reachable = false;
+        long long tGo = 0;
+        long long tWork = 0;
+        long long tBack = 0;
+        long long tTrip = 0;
+        long long satietyRequired = 0;
+    };
     struct WorkOption {
         enum class Kind { None, Tree, Animal, Ore };
         Kind kind = Kind::None;
@@ -185,18 +202,30 @@ private:
         Vec2 position{};   // 树/动物当前位置，或矿脉格
         Vec2 standPos{};   // 矿工读条站位；树=目标格
         int distance = 0;  // 到目标（或矿石）的曼哈顿距离，用于代价特征
+        long long tripTicks = 0;         // 精确物理往返 T_trip（仅非免疫职业门控用）
+        long long satietyRequired = 0;   // 该目标/站位的精确饱食门槛 S_req
     };
     struct WorkProbe {
         bool found = false;
         bool anyResource = false;        // 忽略认领/占位，只看世界中是否还有该类资源
         bool sawClaimedByOther = false;  // 有候选但被别人锁定
+        bool sawUnaffordable = false;    // 有可达且未被他人锁定的候选，但全部买不起
         WorkOption best{};
         const char* unavailableReason = "";
     };
 
     WorkProbe probeWork(const GameMap& map, const ResourceField& field,
                         const TargetClaimTable& claims,
+                        const KingdomBase& base, const ResidentConfig& rcfg,
                         const std::vector<Vec2>& occupiedByOthers) const;
+
+    [[nodiscard]] TravelTables buildTravelTables(const GameMap& map, const KingdomBase& base,
+                                                 const ResidentConfig& rcfg,
+                                                 const std::vector<Vec2>& occupiedByOthers) const;
+    [[nodiscard]] TripQuote quoteTrip(const GameMap& map, const KingdomBase& base,
+                                      const ResidentConfig& rcfg, const TravelTables& tables,
+                                      WorkOption::Kind kind, std::uint64_t entityId,
+                                      const Vec2& targetPos, const Vec2& standPos) const;
 
     [[nodiscard]] std::vector<Candidate> buildAndScore(const GameMap& map, const KingdomBase& base,
                                                        const DecisionConfig& dcfg,
@@ -205,7 +234,7 @@ private:
                                                        bool baseHasMeat) const;
     void choose(const std::vector<Candidate>& candidates, const DecisionConfig& dcfg);
     void ensureWorkTarget(const GameMap& map, const ResourceField& field, TargetClaimTable& claims,
-                          const WorkProbe& probe, const ResidentConfig& rcfg,
+                          const KingdomBase& base, const WorkProbe& probe, const ResidentConfig& rcfg,
                           const std::vector<Vec2>& occupiedByOthers);
 
     ActionResult actWorkWoodcutter(GameMap& map, ResourceField& field, TargetClaimTable& claims,
@@ -264,9 +293,6 @@ private:
     bool weakened_ = false;           // 虚弱标志（非免疫职业 satiety_==0 时置真）
 
     int moveCooldown_ = 0;
-    int committedTicks_ = 0;
-    bool stateWasChosen_ = false;
-    bool stateComplete_ = false;
 
     GroupOrder heldOrder_{};
     CarryResource carryingType_ = CarryResource::None;

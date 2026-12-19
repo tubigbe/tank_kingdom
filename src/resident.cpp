@@ -1,11 +1,15 @@
 // ============================================================================
-// resident.cpp —— 个体层：伐木工 / 猎人 / 矿工 三职业共用四状态骨架（v4 Stage 2）
+// resident.cpp —— 个体层：伐木工 / 猎人 / 矿工 三职业共用四状态骨架（v4 Stage 2 Round 1）
 // ============================================================================
 #include "resident.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <functional>
+#include <limits>
+#include <queue>
+#include <utility>
 
 #include "claim.h"
 #include "fingerprint.h"
@@ -14,6 +18,22 @@
 
 namespace tk {
 namespace {
+
+using TripTicks = long long;
+constexpr TripTicks kUnreachableTicks = std::numeric_limits<TripTicks>::max() / 4;
+
+// 饱和算术：极端配置（超大移动间隔/消耗倍率）下也绝不有符号溢出 UB。
+// 达到 kUnreachableTicks 的路径视作不可达/买不起，不参与择优。
+TripTicks satAdd(TripTicks a, TripTicks b) {
+    if (a >= kUnreachableTicks || b >= kUnreachableTicks) return kUnreachableTicks;
+    if (a > kUnreachableTicks - b) return kUnreachableTicks;
+    return a + b;
+}
+TripTicks satMul(TripTicks a, TripTicks b) {
+    if (a <= 0 || b <= 0) return 0;
+    if (a > kUnreachableTicks / b) return kUnreachableTicks;
+    return a * b;
+}
 
 struct StateInfo {
     const char* name;
@@ -181,7 +201,6 @@ void Resident::releaseClaim(TargetClaimTable& claims) {
 void Resident::abandonWork(TargetClaimTable& claims) {
     releaseClaim(claims);
     clearTarget();
-    stateComplete_ = true;
 }
 
 void Resident::finishWorkAndReturn(TargetClaimTable& claims, CarryResource type, int amount) {
@@ -194,12 +213,195 @@ void Resident::finishWorkAndReturn(TargetClaimTable& claims, CarryResource type,
 // ---------------------------------------------------------------------------
 // ④a 目标探测：只看世界 + 认领表 + 其他王国实体当前占位；不修改任何东西。
 // 严格跳过他人已认领目标；本职业自己的有效旧锁视为可用。
+// 非免疫职业另按“精确物理往返饱食门控”过滤：只有 satiety_ >= S_req 的目标/站位
+// 才买得起，并在买得起的集合中按 T_trip 严格更小择优（零人为缓冲）。
 // ---------------------------------------------------------------------------
+Resident::TravelTables Resident::buildTravelTables(const GameMap& map, const KingdomBase& base,
+                                                   const ResidentConfig& rcfg,
+                                                   const std::vector<Vec2>& occupiedByOthers) const {
+    TravelTables tables;
+    tables.interval = static_cast<TripTicks>(std::max(1, rcfg.moveIntervalTicks));
+    const int w = map.width();
+    const int h = map.height();
+    if (w <= 0 || h <= 0) return tables;
+    const std::size_t cellCount = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    tables.sumGo.assign(cellCount, kUnreachableTicks);
+    tables.sumBack.assign(cellCount, kUnreachableTicks);
+    auto indexOf = [w](const Vec2& p) -> std::size_t {
+        return static_cast<std::size_t>(p.y) * static_cast<std::size_t>(w) +
+               static_cast<std::size_t>(p.x);
+    };
+    using QueueItem = std::pair<TripTicks, std::size_t>;  // (sumCost, rowMajorIndex)
+    std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>> open;
+
+    // 前向单源加权 Dijkstra：从 position_ 出发，occupiedByOthers 视为不可走。
+    // 离开 position_ 的第一条边免费；之后每条 u->v 边记 I * terrainMoveCost(u)，
+    // 因此到达 s 的 sumGo 恰好是途经中间格（不含 s）的加权代价和。
+    if (map.inBounds(position_) && map.isWalkable(position_)) {
+        const std::size_t start = indexOf(position_);
+        tables.sumGo[start] = 0;
+        open.push({0, start});
+    }
+    while (!open.empty()) {
+        const QueueItem top = open.top();
+        open.pop();
+        const TripTicks du = top.first;
+        const std::size_t ui = top.second;
+        if (du != tables.sumGo[ui]) continue;  // 过期项
+        const Vec2 u{static_cast<int>(ui % static_cast<std::size_t>(w)),
+                     static_cast<int>(ui / static_cast<std::size_t>(w))};
+        const TripTicks edge = (u == position_)
+                                   ? 0
+                                   : satMul(tables.interval, static_cast<TripTicks>(terrainMoveCost(map.at(u))));
+        for (const Vec2& d : kCardinalDirs) {
+            const Vec2 v = u + d;
+            if (!map.inBounds(v) || !map.isWalkable(v)) continue;
+            if (hasOccupied(v, occupiedByOthers)) continue;
+            const std::size_t vi = indexOf(v);
+            const TripTicks cand = satAdd(du, edge);
+            if (cand < tables.sumGo[vi]) {  // 仅严格更小才更新 => 确定性
+                tables.sumGo[vi] = cand;
+                open.push({cand, vi});
+            }
+        }
+    }
+
+    // 反向多源加权 Dijkstra：据点矩形内所有界内可走格为种子 sumBack=0。
+    // 反向 v->u 对应正向从据点外 u 踏入 v：u 必须可走且不在据点内；
+    // 边权取正向离开 v 的冷却代价（v 在据点内则免费）。
+    open = std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>>();
+    for (int y = std::max(0, base.minY()); y <= std::min(h - 1, base.maxY()); ++y) {
+        for (int x = std::max(0, base.minX()); x <= std::min(w - 1, base.maxX()); ++x) {
+            const Vec2 p{x, y};
+            if (!map.inBounds(p) || !map.isWalkable(p)) continue;
+            const std::size_t pi = indexOf(p);
+            if (tables.sumBack[pi] != 0) {
+                tables.sumBack[pi] = 0;
+                open.push({0, pi});
+            }
+        }
+    }
+    while (!open.empty()) {
+        const QueueItem top = open.top();
+        open.pop();
+        const TripTicks dv = top.first;
+        const std::size_t vi = top.second;
+        if (dv != tables.sumBack[vi]) continue;
+        const Vec2 v{static_cast<int>(vi % static_cast<std::size_t>(w)),
+                     static_cast<int>(vi / static_cast<std::size_t>(w))};
+        const TripTicks edge = base.contains(v)
+                                   ? 0
+                                   : satMul(tables.interval, static_cast<TripTicks>(terrainMoveCost(map.at(v))));
+        for (const Vec2& d : kCardinalDirs) {
+            const Vec2 u = v + d;
+            if (!map.inBounds(u) || !map.isWalkable(u)) continue;
+            if (base.contains(u)) continue;  // 据点内格只作种子，不再向外反向扩展
+            const std::size_t ui = indexOf(u);
+            const TripTicks cand = satAdd(dv, edge);
+            if (cand < tables.sumBack[ui]) {
+                tables.sumBack[ui] = cand;
+                open.push({cand, ui});
+            }
+        }
+    }
+    return tables;
+}
+
+Resident::TripQuote Resident::quoteTrip(const GameMap& map, const KingdomBase& base,
+                                         const ResidentConfig& rcfg, const TravelTables& tables,
+                                         WorkOption::Kind kind, std::uint64_t entityId,
+                                         const Vec2& targetPos, const Vec2& standPos) const {
+    TripQuote quote;
+    const int w = map.width();
+    const int h = map.height();
+    if (w <= 0 || h <= 0) return quote;
+    if (!map.inBounds(position_) || !map.isWalkable(position_)) return quote;
+    if (!map.inBounds(standPos) || !map.isWalkable(standPos)) return quote;
+    const std::size_t standIndex = static_cast<std::size_t>(standPos.y) * static_cast<std::size_t>(w) +
+                                   static_cast<std::size_t>(standPos.x);
+    if (standIndex >= tables.sumGo.size() || standIndex >= tables.sumBack.size()) return quote;
+
+    // 去程：站在目标格上时 T_go=0 且到达冷却就是当前 moveCooldown_。
+    TripTicks cdArrive = 0;
+    if (standPos == position_) {
+        quote.tGo = 0;
+        cdArrive = std::max<TripTicks>(0, static_cast<TripTicks>(moveCooldown_));
+    } else {
+        const TripTicks sumGo = tables.sumGo[standIndex];
+        if (sumGo >= kUnreachableTicks) return quote;
+        const TripTicks firstWait = std::max<TripTicks>(1, static_cast<TripTicks>(moveCooldown_));
+        quote.tGo = satAdd(firstWait, sumGo);
+        if (quote.tGo >= kUnreachableTicks) return quote;
+        cdArrive = satMul(tables.interval, static_cast<TripTicks>(terrainMoveCost(map.at(standPos))));
+    }
+
+    // 读条：只有已经锁定且正站在对应树格/矿工站位时才扣减已完成的 progress_。
+    if (kind == WorkOption::Kind::Tree) {
+        const TripTicks needed = static_cast<TripTicks>(std::max(1, resourceInfo(ResourceType::Tree).harvestTicks));
+        if (hasTarget_ && claimedEntityId_ == entityId && position_ == targetPos) {
+            quote.tWork = std::max<TripTicks>(1, static_cast<TripTicks>(neededTicks_) - progress_);
+        } else {
+            quote.tWork = needed;
+        }
+    } else if (kind == WorkOption::Kind::Ore) {
+        const TripTicks needed = static_cast<TripTicks>(std::max(1, rcfg.minerMineTicks));
+        if (hasTarget_ && hasOreClaim_ && claimedOrePos_ == targetPos && position_ == standPos) {
+            quote.tWork = std::max<TripTicks>(1, static_cast<TripTicks>(neededTicks_) - progress_);
+        } else {
+            quote.tWork = needed;
+        }
+    } else {
+        // 猎人默认免疫，不进入本门控；若特质关闭则仅计精确往返路程，不臆造战斗读条。
+        quote.tWork = 0;
+    }
+
+    // 回程：据点内 1 tick 后直接交货；据点外按到达冷却在工作期间衰减后的剩余等待。
+    if (base.contains(standPos)) {
+        quote.tBack = 1;
+    } else {
+        const TripTicks sumBack = tables.sumBack[standIndex];
+        if (sumBack >= kUnreachableTicks) return quote;
+        const TripTicks cRet = std::max<TripTicks>(0, cdArrive - quote.tWork);
+        quote.tBack = satAdd(std::max<TripTicks>(1, cRet), sumBack);
+        if (quote.tBack >= kUnreachableTicks) return quote;
+    }
+    quote.reachable = true;
+    quote.tTrip = satAdd(satAdd(quote.tGo, quote.tWork), quote.tBack);
+    if (quote.tTrip >= kUnreachableTicks) return quote;
+    quote.satietyRequired = 0;
+    if (rcfg.satietyCostPerPoint > 0 && rcfg.satietyDrainWork > 0) {
+        const TripTicks drain = satAdd(static_cast<TripTicks>(satietyDrainAccum_),
+                                       satMul(quote.tTrip, static_cast<TripTicks>(rcfg.satietyDrainWork)));
+        const TripTicks deltaS = drain / static_cast<TripTicks>(rcfg.satietyCostPerPoint);
+        quote.satietyRequired = deltaS >= kUnreachableTicks - 1 ? kUnreachableTicks : deltaS + 1;  // 终态 satiety>=1，饱和则必然买不起
+    }
+    return quote;
+}
+
 Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField& field,
-                                        const TargetClaimTable& claims,
+                                        const TargetClaimTable& claims, const KingdomBase& base,
+                                        const ResidentConfig& rcfg,
                                         const std::vector<Vec2>& occupiedByOthers) const {
     WorkProbe probe;
+    const bool gated = !roleTraits(role_, rcfg).immuneToHungerWeakening;
+    TravelTables tables;
+    if (gated) tables = buildTravelTables(map, base, rcfg, occupiedByOthers);
     bool sawFreeCandidate = false;
+
+    // 非免疫职业按精确 T_trip 严格更小择优（平局保留先出现者）；免疫猎人仍按曼哈顿距离。
+    auto consider = [&](const WorkOption& option) {
+        if (gated) {
+            if (!probe.found || option.tripTicks < probe.best.tripTicks) {
+                probe.found = true;
+                probe.best = option;
+            }
+            return;
+        }
+        if (!probe.found || option.distance < probe.best.distance) {
+            probe.found = true;
+            probe.best = option;
+        }
+    };
 
     auto scanWorldEntity = [&](WorkOption::Kind kind, bool requireUnoccupied, auto&& matches) {
         for (const Resource& r : field.all()) {
@@ -212,15 +414,24 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
             }
             sawFreeCandidate = true;
             if (requireUnoccupied && occupiedByOther(r.position, occupiedByOthers)) continue;
-            const int d = manhattan(position_, r.position);
-            if (!probe.found || d < probe.best.distance) {
-                probe.found = true;
-                probe.best.kind = kind;
-                probe.best.entityId = r.id;
-                probe.best.position = r.position;
-                probe.best.standPos = r.position;
-                probe.best.distance = d;
+            WorkOption option;
+            option.kind = kind;
+            option.entityId = r.id;
+            option.position = r.position;
+            option.standPos = r.position;
+            option.distance = manhattan(position_, r.position);
+            if (gated) {
+                const TripQuote quote = quoteTrip(map, base, rcfg, tables, kind, r.id,
+                                                   r.position, r.position);
+                if (!quote.reachable) continue;
+                if (static_cast<TripTicks>(satiety_) < quote.satietyRequired) {
+                    probe.sawUnaffordable = true;
+                    continue;
+                }
+                option.tripTicks = quote.tTrip;
+                option.satietyRequired = quote.satietyRequired;
             }
+            consider(option);
         }
     };
 
@@ -230,7 +441,7 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
     } else if (role_ == ResidentRole::Hunter) {
         scanWorldEntity(WorkOption::Kind::Animal, /*requireUnoccupied=*/false,
                         [](const Resource& r) { return resourceIsAnimal(r.type) && r.hp > 0; });
-    } else {  // Miner：最近矿脉格（曼哈顿，行优先破平）；至少一个可达且未被占的相邻可通行格
+    } else {  // Miner：矿格行优先；非免疫按每个可买得起站位的精确 T_trip 择优，免疫回退旧可达规则
         for (const Vec2& orePos : map.allOreTiles()) {
             if (map.at(orePos) != Tile::Ore || map.oreReserveAt(orePos) <= 0) continue;
             probe.anyResource = true;
@@ -249,24 +460,45 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
             }
             sortByDistanceFrom(stands, position_);
 
-            bool hasStand = false;
-            Vec2 chosenStand{};
+            bool hasOreOption = false;
+            WorkOption oreBest{};
             for (const Vec2& s : stands) {
-                if (s == position_ || !findPathAvoiding(map, position_, s, occupiedByOthers).empty()) {
-                    hasStand = true;
-                    chosenStand = s;
+                WorkOption option;
+                option.kind = WorkOption::Kind::Ore;
+                option.entityId = 0;
+                option.position = orePos;
+                option.standPos = s;
+                option.distance = manhattan(position_, orePos);
+                if (gated) {
+                    const TripQuote quote = quoteTrip(map, base, rcfg, tables,
+                                                       WorkOption::Kind::Ore, 0, orePos, s);
+                    if (!quote.reachable) continue;
+                    if (static_cast<TripTicks>(satiety_) < quote.satietyRequired) {
+                        probe.sawUnaffordable = true;
+                        continue;
+                    }
+                    option.tripTicks = quote.tTrip;
+                    option.satietyRequired = quote.satietyRequired;
+                    if (!hasOreOption || option.tripTicks < oreBest.tripTicks) {
+                        oreBest = option;
+                        hasOreOption = true;
+                    }
+                } else if (s == position_ ||
+                           !findPathAvoiding(map, position_, s, occupiedByOthers).empty()) {
+                    oreBest = option;
+                    hasOreOption = true;
                     break;
                 }
             }
-            if (!hasStand) continue;
-            const int d = manhattan(position_, orePos);
-            if (!probe.found || d < probe.best.distance) {
+            if (!hasOreOption) continue;
+            if (gated) {
+                if (!probe.found || oreBest.tripTicks < probe.best.tripTicks) {
+                    probe.found = true;
+                    probe.best = oreBest;
+                }
+            } else if (!probe.found || oreBest.distance < probe.best.distance) {
                 probe.found = true;
-                probe.best.kind = WorkOption::Kind::Ore;
-                probe.best.entityId = 0;
-                probe.best.position = orePos;
-                probe.best.standPos = chosenStand;
-                probe.best.distance = d;
+                probe.best = oreBest;
             }
         }
     }
@@ -277,6 +509,8 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
             probe.unavailableReason = info.noResourceReason;
         } else if (!sawFreeCandidate && probe.sawClaimedByOther) {
             probe.unavailableReason = info.allClaimedReason;
+        } else if (probe.sawUnaffordable) {
+            probe.unavailableReason = "饱食不足以完成往返";
         } else {
             probe.unavailableReason = "无可用未锁定资源";
         }
@@ -296,13 +530,13 @@ void Resident::decide(const GameMap& map, const ResourceField& field, TargetClai
     // 禁止心灵感应：只有站在 10x10 据点矩形内才同步本职业最新命令。
     if (base.contains(position_)) heldOrder_ = latestOrder;
 
-    const WorkProbe probe = probeWork(map, field, claims, occupiedByOthers);
+    const WorkProbe probe = probeWork(map, field, claims, base, rcfg, occupiedByOthers);
     const std::vector<Candidate> candidates =
         buildAndScore(map, base, dcfg, rcfg, probe, baseHasMeat);
     choose(candidates, dcfg);
 
     if (state_ == ResidentState::Work) {
-        ensureWorkTarget(map, field, claims, probe, rcfg, occupiedByOthers);
+        ensureWorkTarget(map, field, claims, base, probe, rcfg, occupiedByOthers);
     } else {
         // 离开 Work（含完成后转 Return、停工回 Idle、饥饿转 Rest/Return）立即释放自己的认领。
         releaseClaim(claims);
@@ -310,9 +544,11 @@ void Resident::decide(const GameMap& map, const ResourceField& field, TargetClai
 }
 
 double Resident::selfUrgency(const ResidentConfig& cfg) const {
-    const double hungry = urgency(static_cast<double>(satiety_), 0.0,
-                                  static_cast<double>(cfg.maxSatiety));
-    const double hurt = urgency(static_cast<double>(hp_), 0.0, static_cast<double>(cfg.maxHp));
+    // 动态注意力 B2：自身需求与血量都用线性 inverse（不再三次方压弯）。
+    const double hungry = normalizeInverse(static_cast<double>(satiety_), 0.0,
+                                           static_cast<double>(cfg.maxSatiety));
+    const double hurt = normalizeInverse(static_cast<double>(hp_), 0.0,
+                                         static_cast<double>(cfg.maxHp));
     return std::max(hungry, hurt);
 }
 
@@ -325,15 +561,16 @@ double Resident::selfFit(ResidentState state, bool outside, const ResidentConfig
             // 免疫饥饿虚弱的职业（如猎人）在野外不因饥饿空手折返（否则带不回肉，形成空跑抖动）；
             // 仅受伤时触发野外回巢，回据点有肉时再由 Rest 吃肉补满。
             const RoleTraits traits = roleTraits(role_, cfg);
-            const double hurt =
-                urgency(static_cast<double>(hp_), 0.0, static_cast<double>(cfg.maxHp));
+            const double hurt = normalizeInverse(static_cast<double>(hp_), 0.0,
+                                                 static_cast<double>(cfg.maxHp));
             return traits.immuneToHungerWeakening ? hurt : selfUrgency(cfg);
         }
         case ResidentState::Rest: {
-            // 已在 Rest 中回血且尚未满血时保持温和休养底分(0.15)，防止被 Standby Idle 提前打断，
-            // 同时远低于满压 Work(0.85)，不阻碍高优先级群体调度。
+            // 已在 Rest 中回血且尚未满血时保留 healFloor=0.25：
+            // 待命期 0.40 + 1.5*0.25 = 0.775 > Idle 0.700；
+            // 满压期有效 alpha=0.60，0.60*0.25 = 0.150 << Work 0.850。
             const double healFloor =
-                (state_ == ResidentState::Rest && hp_ < cfg.maxHp) ? 0.15 : 0.0;
+                (state_ == ResidentState::Rest && hp_ < cfg.maxHp) ? 0.25 : 0.0;
             return std::max(selfUrgency(cfg), healFloor);
         }
     }
@@ -371,7 +608,13 @@ std::vector<Candidate> Resident::buildAndScore(const GameMap& map, const Kingdom
 
     const double workDistance = probe.found ? static_cast<double>(probe.best.distance) : 0.0;
     const double maxDistance = static_cast<double>(std::max(1, map.width() + map.height()));
-    const Weights weights{dcfg.alpha, dcfg.beta * heldOrder_.weight, dcfg.gamma, dcfg.delta};
+    // 动态注意力 B2：群体催单越急（heldOrder_.weight 越大），单位个体分给自身的有效 alpha 越小；
+    // Standby 不压制（groupUrgency=0）。beta 仍按群体令的原始权重线性缩放。
+    const double groupUrgency =
+        (heldOrder_.task == GroupTask::Standby) ? 0.0 : clamp01(heldOrder_.weight);
+    const double effectiveAlpha =
+        dcfg.alpha * clamp01(1.0 - clamp01(dcfg.alphaGroupSuppression) * groupUrgency);
+    const Weights weights{effectiveAlpha, dcfg.beta * heldOrder_.weight, dcfg.gamma, dcfg.delta};
 
     std::vector<Candidate> candidates;
     candidates.reserve(kResidentStateCount);
@@ -437,8 +680,6 @@ std::vector<Candidate> Resident::buildAndScore(const GameMap& map, const Kingdom
 
 void Resident::choose(const std::vector<Candidate>& candidates, const DecisionConfig& dcfg) {
     const ResidentState previous = state_;
-    const bool justCompleted = stateComplete_;
-    stateComplete_ = false;
 
     double currentScore = 0.0;
     bool currentFeasible = false;
@@ -460,22 +701,16 @@ void Resident::choose(const std::vector<Candidate>& candidates, const DecisionCo
     } else if (!currentFeasible) {
         switchNow = true;
         reason = "当前状态已不可行";
-    } else if (stateWasChosen_ && !justCompleted && committedTicks_ < dcfg.commitTicks) {
-        reason = "承诺期内，不换";
     } else if (!shouldSwitch(currentScore, best->total(), dcfg.switchMargin)) {
         reason = "优势不足切换余量";
     } else {
         switchNow = true;
-        reason = justCompleted ? "任务完成，重新选择" : "分数更高";
+        reason = "分数更高";
     }
 
     if (switchNow) {
         state_ = best->state;
-        stateWasChosen_ = true;
-        committedTicks_ = 0;
         clearTarget();
-    } else {
-        ++committedTicks_;
     }
 
     lastCandidates_ = candidates;
@@ -501,24 +736,39 @@ void Resident::choose(const std::vector<Candidate>& candidates, const DecisionCo
 // ④b 目标锁定：有效旧锁保留（猎人同步最新坐标）；否则释放旧锁后独占认领 probe 的 best。
 // ---------------------------------------------------------------------------
 void Resident::ensureWorkTarget(const GameMap& map, const ResourceField& field,
-                                TargetClaimTable& claims, const WorkProbe& probe,
+                                TargetClaimTable& claims, const KingdomBase& base,
+                                const WorkProbe& probe,
                                 const ResidentConfig& rcfg,
                                 const std::vector<Vec2>& occupiedByOthers) {
     if (state_ != ResidentState::Work) return;
+
+    // 旧锁必须在本次精确账本里仍然买得起；否则立即放弃，不能凭旧进度白干到饿弱。
+    const bool gated = !roleTraits(role_, rcfg).immuneToHungerWeakening;
+    TravelTables tables;
+    if (gated) tables = buildTravelTables(map, base, rcfg, occupiedByOthers);
+    auto affordable = [&](WorkOption::Kind kind, std::uint64_t entityId,
+                          const Vec2& targetPos, const Vec2& standPos) {
+        if (!gated) return true;
+        const TripQuote quote = quoteTrip(map, base, rcfg, tables, kind, entityId,
+                                          targetPos, standPos);
+        return quote.reachable && static_cast<TripTicks>(satiety_) >= quote.satietyRequired;
+    };
 
     bool keep = false;
     if (role_ == ResidentRole::Woodcutter && hasTarget_ && claimedEntityId_ != 0 &&
         claims.ownerOf(TargetKey::entity(claimedEntityId_)) == id_) {
         const Resource* tree = field.findById(claimedEntityId_);
         if (tree != nullptr && tree->type == ResourceType::Tree &&
-            !occupiedByOther(tree->position, occupiedByOthers)) {
+            !occupiedByOther(tree->position, occupiedByOthers) &&
+            affordable(WorkOption::Kind::Tree, tree->id, tree->position, tree->position)) {
             target_ = tree->position;
             keep = true;
         }
     } else if (role_ == ResidentRole::Hunter && hasTarget_ && claimedEntityId_ != 0 &&
                claims.ownerOf(TargetKey::entity(claimedEntityId_)) == id_) {
         const Resource* prey = field.findById(claimedEntityId_);
-        if (prey != nullptr && resourceIsAnimal(prey->type) && prey->hp > 0) {
+        if (prey != nullptr && resourceIsAnimal(prey->type) && prey->hp > 0 &&
+            affordable(WorkOption::Kind::Animal, prey->id, prey->position, prey->position)) {
             target_ = prey->position;
             keep = true;
         }
@@ -528,23 +778,22 @@ void Resident::ensureWorkTarget(const GameMap& map, const ResourceField& field,
         const bool standValid = map.isWalkable(workStandPos_) &&
                                 manhattan(workStandPos_, target_) == 1 &&
                                 !occupiedByOther(workStandPos_, occupiedByOthers);
-        if (oreAlive && standValid) keep = true;
+        if (oreAlive && standValid &&
+            affordable(WorkOption::Kind::Ore, 0, target_, workStandPos_)) {
+            keep = true;
+        }
     }
     if (keep) return;
 
     releaseClaim(claims);
     clearTarget();
-    if (!probe.found) {
-        stateComplete_ = true;
-        return;
-    }
+    if (!probe.found) return;
 
     const WorkOption& choice = probe.best;
     if (choice.kind == WorkOption::Kind::Tree) {
         const Resource* tree = field.findById(choice.entityId);
         if (tree == nullptr || tree->type != ResourceType::Tree ||
             !claims.claim(TargetKey::entity(tree->id), id_)) {
-            stateComplete_ = true;
             return;
         }
         claimedEntityId_ = tree->id;
@@ -557,7 +806,6 @@ void Resident::ensureWorkTarget(const GameMap& map, const ResourceField& field,
         const Resource* prey = field.findById(choice.entityId);
         if (prey == nullptr || !resourceIsAnimal(prey->type) || prey->hp <= 0 ||
             !claims.claim(TargetKey::entity(prey->id), id_)) {
-            stateComplete_ = true;
             return;
         }
         claimedEntityId_ = prey->id;
@@ -568,7 +816,6 @@ void Resident::ensureWorkTarget(const GameMap& map, const ResourceField& field,
     } else if (choice.kind == WorkOption::Kind::Ore) {
         if (map.at(choice.position) != Tile::Ore || map.oreReserveAt(choice.position) <= 0 ||
             !claims.claim(TargetKey::ore(choice.position), id_)) {
-            stateComplete_ = true;
             return;
         }
         hasOreClaim_ = true;
@@ -579,7 +826,7 @@ void Resident::ensureWorkTarget(const GameMap& map, const ResourceField& field,
         progress_ = 0;
         neededTicks_ = std::max(1, rcfg.minerMineTicks);
     } else {
-        stateComplete_ = true;
+        return;
     }
 }
 
@@ -731,7 +978,8 @@ ActionResult Resident::actRest(const ResidentConfig& rcfg, const KingdomBase& ba
         restHealAccum_ = 0;
     }
     if (satiety_ >= rcfg.restExitSatiety && hp_ >= rcfg.maxHp) {
-        stateComplete_ = true;
+        // Rest 退出由下一次 choose() 的可行性即时判定（饱食/血量充足时 Rest 不可行），
+        // 不再保留任何完成标记或承诺期。
     }
     return result;
 }
@@ -854,7 +1102,6 @@ void Resident::deliverAtBase(ActionResult& result) {
     carryingType_ = CarryResource::None;
     carryingAmount_ = 0;
     clearTarget();
-    stateComplete_ = true;
 }
 
 ActionResult Resident::actReturn(GameMap& map, TargetClaimTable& claims, const ResidentConfig& rcfg,
@@ -933,9 +1180,6 @@ void Resident::mixInto(Fingerprint& fp) const {
     fp.mix(weakened_ ? 1 : 0);
 
     fp.mix(moveCooldown_);
-    fp.mix(committedTicks_);
-    fp.mix(stateWasChosen_ ? 1 : 0);
-    fp.mix(stateComplete_ ? 1 : 0);
 
     fp.mix(static_cast<int>(heldOrder_.task));
     mixDouble(fp, heldOrder_.weight);

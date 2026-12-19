@@ -13,10 +13,12 @@
 // 【效用公式的四个权重】
 // DecisionConfig 是效用公式的四个权重：
 //     行为分 = α·自身需求 + β·群体任务 + γ·环境 − δ·代价
-// v4 Stage 2 打开了 α = 2.0 与 β = 1.0 共存：
-//   * 饱食度/血量充足时 urgency 接近 0，个体主要听群体命令；
-//   * 饥饿或受伤时 α·urgency 急剧抬头，可压过 β 主动回据点吃生肉/休养回血。
-// 群体下发的 β 有效值 = DecisionConfig::beta * GroupOrder::weight。
+// v4 Stage 2 Round 1 的动态注意力 B2：
+//   * 自身需求与血量采用线性归一化 normalizeInverse（不再三次方压弯）；
+//   * 有效 α = alpha * (1 - alphaGroupSuppression * groupUrgency)，群体催单越急，
+//     个体分给自身的注意力越少（满压时 alpha=1.5 -> 有效 0.60）；
+//   * 群体下发的 β 有效值 = DecisionConfig::beta * GroupOrder::weight。
+// 非免疫职业的 Work 另受“精确物理往返饱食门控”约束（见 resident.cpp）。
 // ============================================================================
 #pragma once
 
@@ -164,13 +166,14 @@ struct ResidentConfig {
 // heldOrder_ 只在个体踏入 10×10 据点范围内时同步；野外沿用出门前的旧令。
 // ---------------------------------------------------------------------------
 struct DecisionConfig {
-    double alpha = 2.0;  // 自身需求（v4 Stage 2 开启，满压下饱食<=21可压过群体主动回巢）
+    double alpha = 1.5;  // 自身需求的基础权重（动态注意力 B2）
     double beta = 1.0;   // 群体任务的基准权重
     double gamma = 0.0;  // 环境 —— 关闭
     double delta = 0.0;  // 代价（距离） —— 关闭
 
-    double switchMargin = 1.15;  // 迟滞：切换余量
-    int commitTicks = 10;        // 迟滞：承诺期
+    double alphaGroupSuppression = 0.60;  // λ：动态注意力压制系数（按群体催单紧迫度压低有效 α）
+
+    double switchMargin = 1.15;  // 迟滞：切换余量（无承诺期，当前不可行立即切换）
 };
 
 // ---------------------------------------------------------------------------
