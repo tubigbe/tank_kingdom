@@ -35,7 +35,6 @@
 namespace tk {
 
 class GameMap;
-struct KingdomBase;  // 仅为旧签名兼容重载：参数被忽略
 class Fingerprint;
 
 enum class ResourceType {
@@ -85,8 +84,6 @@ class ResourceField {
 public:
     // 开局自然生成：只落 Tile::Floor 且世界实体层无重叠（不避开王国据点）。
     void spawn(const GameMap& map, const ResourceConfig& cfg, Rng& rng);
-    // 旧签名兼容重载：base 被完全忽略，仅转调无 base 版本。
-    void spawn(const GameMap& map, const KingdomBase& base, const ResourceConfig& cfg, Rng& rng);
 
     // 直接放入一个实例（王国种树等）。该格已有任意世界实体则失败。
     // 自动分配 id/初始血量/游荡冷却；origin=Kingdom 不占自然上限。
@@ -95,29 +92,19 @@ public:
     // ⑥ 自然刷新：只补自然数低于 naturalCap 的物种，每物种独立计时。
     // 候选只检查 Tile::Floor 且无世界实体重叠（不避开据点，也不看王国实体）。
     void tickRespawn(const GameMap& map, const ResourceConfig& cfg, Rng& rng);
-    // 旧签名兼容重载：base 被完全忽略。
-    void tickRespawn(const GameMap& map, const KingdomBase& base, const ResourceConfig& cfg,
-                     Rng& rng);
 
     // ⑥ 动物随机游荡（纯 tick + 传入的 Rng，不逃跑、不避开据点）。
     void tickWander(const GameMap& map, Rng& rng);
 
     const std::vector<Resource>& all() const { return resources_; }
     std::size_t count() const { return resources_.size(); }
-    bool empty() const { return resources_.empty(); }
 
     int countNatural(ResourceType type) const;
     int countType(ResourceType type) const;
-    int respawnTimerTicks(ResourceType type) const;
     std::uint64_t nextId() const { return nextId_; }
 
     const Resource* at(const Vec2& p) const;
     const Resource* findById(std::uint64_t id) const;
-
-    const Resource* nearestOf(const Vec2& from, ResourceType type) const;
-    const Resource* nearestOf(const Vec2& from, ResourceType type,
-                              const std::vector<Vec2>& excluded) const;
-    const Resource* nearest(const Vec2& from) const;
 
     // 移除：按坐标 / 按唯一 id（找到即移除，返回是否真的移除了）。
     bool removeAt(const Vec2& p);
@@ -132,6 +119,8 @@ public:
 
 private:
     Resource makeResource(ResourceType type, const Vec2& position, SpawnOrigin origin);
+    std::vector<Vec2> collectEmptyFloor(const GameMap& map) const;
+    bool isTooClose(const Vec2& p, int spacing) const;
     bool spawnNaturalOne(const GameMap& map, const ResourceConfig& cfg, ResourceType type,
                          Rng& rng);
 

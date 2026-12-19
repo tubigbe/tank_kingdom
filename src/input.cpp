@@ -36,6 +36,22 @@ namespace {
 constexpr int kExtPrefix1 = 0;
 constexpr int kExtPrefix2 = 224;
 
+// 脚本模式与真实键盘共用同一张按键映射表，避免两处 switch 漂移。
+void applyKey(int ch, InputState& state) {
+    switch (ch) {
+        case '1': case 'w': case 'W': state.demandWood = true; break;
+        case '2': state.demandMeat = true; break;
+        case '3': state.demandIron = true; break;
+        case '0': case 's': case 'S': state.demandStop = true; break;
+        case '[': case '{': state.speedDown = true; break;
+        case ']': case '}': state.speedUp = true; break;
+        case ' ': state.togglePause = true; break;
+        case 'r': case 'R': state.restart = true; break;
+        case 'q': case 'Q': state.quit = true; break;
+        default: break;
+    }
+}
+
 }  // namespace
 
 void Input::useScript(const std::string& script) {
@@ -67,44 +83,20 @@ int Input::readKey() const {
 InputState Input::poll() {
     InputState state;
 
-    // -----------------------------------------------------------------------
-    // 脚本模式：一帧消费一个字符
-    // -----------------------------------------------------------------------
+    // 脚本模式：一帧/一 tick 消费一个字符（'.' 与未知字符均为空操作）
     if (scriptMode_) {
         if (scriptCursor_ >= script_.size()) {
             state.quit = true;  // 脚本跑完 = 自动退出
             return state;
         }
-
-        const char ch = script_[scriptCursor_++];
-        state.any = true;
-
-        switch (ch) {
-            case '1': case 'w': case 'W': state.demandWood = true; break;
-            case '2': state.demandMeat = true; break;
-            case '3': state.demandIron = true; break;
-            case '0': case 's': case 'S': state.demandStop = true; break;
-            case '[': case '{': state.speedDown = true; break;
-            case ']': case '}': state.speedUp = true; break;
-            case ' ': state.togglePause = true; break;
-            case 'r': case 'R': state.restart = true; break;
-            case '.': state.any = false; break;  // 显式空帧
-            case 'q': case 'Q': state.quit = true; break;
-            default: state.any = false; break;   // 未知字符也当空帧
-        }
+        applyKey(static_cast<unsigned char>(script_[scriptCursor_++]), state);
         return state;
     }
 
-    // -----------------------------------------------------------------------
-    // 真实键盘：排空缓冲区
-    //
-    // guard 是防御性的：万一某个终端一直报"有按键"却读不出东西，
-    // 没有上限就是死循环。和外设打交道的地方都要有次数上限。
-    // -----------------------------------------------------------------------
+    // 真实键盘：排空缓冲区（上限 64 次，防外设异常死循环）
     int guard = 0;
     while (keyAvailable() && guard++ < 64) {
         const int ch = readKey();
-        state.any = true;
 
         // 扩展键（方向键、F1..F12）：读掉第二个字节，整对丢掉。
         if (ch == kExtPrefix1 || ch == kExtPrefix2) {
@@ -116,22 +108,11 @@ InputState Input::poll() {
         if (ch == 27) {
             std::vector<int> tail;
             while (keyAvailable() && tail.size() < 3) tail.push_back(readKey());
-            if (tail.empty()) state.quit = true;  // 后面没跟着东西，那就是单独按了 ESC
-            continue;                             // 是序列就整段丢掉
+            if (tail.empty()) state.quit = true;
+            continue;
         }
 
-        switch (ch) {
-            case '1': case 'w': case 'W': state.demandWood = true; break;
-            case '2': state.demandMeat = true; break;
-            case '3': state.demandIron = true; break;
-            case '0': case 's': case 'S': state.demandStop = true; break;
-            case '[': case '{': state.speedDown = true; break;
-            case ']': case '}': state.speedUp = true; break;
-            case ' ': state.togglePause = true; break;
-            case 'r': case 'R': state.restart = true; break;
-            case 'q': case 'Q': state.quit = true; break;
-            default: break;
-        }
+        applyKey(ch, state);
     }
     return state;
 }

@@ -11,7 +11,6 @@
 #include "decision.h"
 
 #include <algorithm>
-#include <cmath>
 
 namespace tk {
 

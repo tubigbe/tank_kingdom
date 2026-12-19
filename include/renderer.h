@@ -45,9 +45,6 @@ struct RenderState {
     const GroupOrder* ironOrder = nullptr;  // 铁矿群体命令（Mine/Standby）
     const ResourceConfig* resourceConfig = nullptr;
 
-    const char* kingdomNote = "";
-    const char* groupNote = "";
-
     std::string title = "TANK KINGDOM";
     std::string message;
     std::string hint;
@@ -75,7 +72,6 @@ struct RenderState {
     int ironBatchSize = 0;
 
     bool paused = false;
-    bool gameOver = false;
 };
 
 class Renderer {

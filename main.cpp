@@ -72,13 +72,14 @@ struct Options {
 
 void printHelp(const char* program) {
     std::cout
-        << "TANK KINGDOM —— 终端鱼缸（C++17 / v4 Stage 1）\n"
+        << "TANK KINGDOM —— 终端鱼缸（C++17 / v4 Stage 2）\n"
            "\n"
            "默认严格全图：左栏完整 50x50 地图，右栏三层观测面板，不跟随任何实体。\n"
            "终端至少需要 158 列 x 52 行；不够时只显示降级提示，不裁切。\n"
-           "v4 Stage 1（alpha=0.0, beta=1.0）：居民会饿（据点内 Idle 1x / 其余 3x），\n"
-           "饿到 0 进虚弱扣血（最低到 1），据点内可吃生肉 +5；据点内上报饥饿，王国自主\n"
-           "拉起饥饿肉压并与手动肉压直接叠加。\n"
+           "v4 Stage 2（alpha=2.0, beta=1.0）：居民会饿（据点内 Idle 1x / 其余 3x），\n"
+           "非猎人饿到 0 进虚弱扣血（最低到 1）；猎人免疫饥饿虚弱且吃生肉恢复 2x(+10)，\n"
+           "其余职业吃生肉 +5；据点内上报饥饿触发自主肉压并与手动叠加，饥饿/受伤时可凭 α\n"
+           "自主回据点并在 Rest 态进食回血。\n"
            "\n"
            "用法: "
         << program
@@ -259,7 +260,6 @@ struct Game {
     std::uint64_t tick = 0;
     int speedIndex = kDefaultSpeedIndex;
     bool paused = false;
-    bool over = false;
     std::string message;
     int messageTtlTicks = 0;
 
@@ -273,21 +273,46 @@ void setMessage(Game& game, std::string text, int ttl = kMessageTtlTicks) {
 }
 
 const tk::GroupOrder& orderForRole(const Game& game, tk::ResidentRole role) {
-    switch (role) {
-        case tk::ResidentRole::Woodcutter: return game.woodOrder;
-        case tk::ResidentRole::Hunter: return game.meatOrder;
-        case tk::ResidentRole::Miner: return game.ironOrder;
+    switch (tk::roleInfo(role).dutyTask) {
+        case tk::GroupTask::Hunt: return game.meatOrder;
+        case tk::GroupTask::Mine: return game.ironOrder;
+        case tk::GroupTask::Harvest:
+        case tk::GroupTask::Standby: break;
     }
     return game.woodOrder;
 }
 
-const char* roleLabelZh(tk::ResidentRole role) {
-    switch (role) {
-        case tk::ResidentRole::Woodcutter: return "伐木工";
-        case tk::ResidentRole::Hunter: return "猎人";
-        case tk::ResidentRole::Miner: return "矿工";
+void syncGroupOrders(Game& game, const tk::GameConfig& cfg) {
+    const tk::KingdomDemand& demand = game.kingdom.demand();
+    game.woodOrder = game.group.buildOrder(demand, cfg.group, tk::GroupTask::Harvest);
+    game.meatOrder = game.group.buildOrder(demand, cfg.group, tk::GroupTask::Hunt);
+    game.ironOrder = game.group.buildOrder(demand, cfg.group, tk::GroupTask::Mine);
+}
+
+void reportBaseResidentsAndRefreshMeat(Game& game, const tk::GameConfig& cfg) {
+    const tk::KingdomBase& base = game.kingdom.base();
+    for (const tk::Resident& resident : game.residents) {
+        if (base.contains(resident.position())) {
+            game.kingdom.receiveReport(resident.makeStatusReport(cfg.resident));
+        }
     }
-    return "?";
+    game.kingdom.refreshMeatPressure(game.meat, cfg.kingdom, cfg.resident);
+}
+
+std::vector<tk::Vec2> collectOtherPositions(const std::vector<tk::Vec2>& positions,
+                                            std::size_t selfIdx) {
+    std::vector<tk::Vec2> others;
+    if (positions.size() <= 1) return others;
+    others.reserve(positions.size() - 1);
+    for (std::size_t j = 0; j < positions.size(); ++j) {
+        if (j != selfIdx) others.push_back(positions[j]);
+    }
+    return others;
+}
+
+void appendResidentTag(std::string& list, std::size_t idx) {
+    if (!list.empty()) list += ",";
+    list += "#" + std::to_string(idx + 1);
 }
 
 // 开一局新的。随机数消耗顺序固定：地图 -> 资源生态；之后游荡/刷新在 ⑥ 追加。
@@ -343,17 +368,12 @@ Game startNewGame(const Options& opt, unsigned seed) {
     }
 
     // 5) 控制器复位：无需求 -> 三项都是 Standby（beta=1.0）。
-    game.group.reset();
-    const tk::KingdomDemand& demand = game.kingdom.demand();
-    game.woodOrder = game.group.buildOrder(demand, cfg.group, tk::GroupTask::Harvest);
-    game.meatOrder = game.group.buildOrder(demand, cfg.group, tk::GroupTask::Hunt);
-    game.ironOrder = game.group.buildOrder(demand, cfg.group, tk::GroupTask::Mine);
+    syncGroupOrders(game, cfg);
 
     game.speedIndex = kDefaultSpeedIndex;
     if (opt.speedSpecified) game.speedIndex = nearestSpeedIndex(opt.speed);
 
     game.paused = false;
-    game.over = false;
     game.wood = 0;
     game.meat = 0;
     game.iron = 0;
@@ -369,14 +389,8 @@ Game startNewGame(const Options& opt, unsigned seed) {
                   game.map.width(), game.map.height());
     setMessage(game, buffer, 200);
 
-    // 6) v4 初始上行注册：4 名居民出生在据点内，立即上报满饱食度/满血/Healthy；
-    //    王国据此刷新：尚无饥饿上报 -> 手动/饥饿肉压均为 0，叠加肉压 0。
-    for (const tk::Resident& resident : game.residents) {
-        if (base.contains(resident.position())) {
-            game.kingdom.receiveReport(resident.makeStatusReport(cfg.resident));
-        }
-    }
-    game.kingdom.refreshMeatPressure(game.meat, cfg.kingdom, cfg.resident);
+    // 6) v4 初始上行注册：4 名居民出生在据点内，立即上报满饱食度/满血/Healthy。
+    reportBaseResidentsAndRefreshMeat(game, cfg);
     return game;
 }
 
@@ -397,43 +411,31 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
     if (in.demandMeat) game.kingdom.requestMeatBatch(game.meat, cfg.kingdom);
     if (in.demandIron) game.kingdom.requestIronBatch(game.iron, cfg.kingdom);
     if (in.demandStop) game.kingdom.stopAll(game.wood, game.meat, game.iron, cfg.kingdom);
-    const tk::KingdomDemand& demand = game.kingdom.demand();
 
     // --- ② 群体层：三项压力分别翻译为职业命令（动态 beta）---
-    game.woodOrder = game.group.buildOrder(demand, cfg.group, tk::GroupTask::Harvest);
-    game.meatOrder = game.group.buildOrder(demand, cfg.group, tk::GroupTask::Hunt);
-    game.ironOrder = game.group.buildOrder(demand, cfg.group, tk::GroupTask::Mine);
+    syncGroupOrders(game, cfg);
 
     // --- ③④ 个体感知 + 决策 + 规划目标：全部只读世界，按 #1..#4 顺序完成 ---
     // 认领表是共享的：先规划者的新锁对后规划者立即可见；严格独占。
+    const bool baseHasMeat = game.meat > 0;
     std::vector<tk::Vec2> planningOccupied;
     planningOccupied.reserve(game.residents.size());
     for (const tk::Resident& r : game.residents) planningOccupied.push_back(r.position());
     for (std::size_t i = 0; i < game.residents.size(); ++i) {
-        std::vector<tk::Vec2> others;
-        others.reserve(game.residents.size() - 1);
-        for (std::size_t j = 0; j < game.residents.size(); ++j) {
-            if (j != i) others.push_back(planningOccupied[j]);
-        }
         tk::Resident& resident = game.residents[i];
         resident.decide(game.map, game.resources, game.claims, orderForRole(game, resident.role()),
-                        game.kingdom.base(), cfg.decision, cfg.resident, others);
+                        game.kingdom.base(), cfg.decision, cfg.resident,
+                        collectOtherPositions(planningOccupied, i), baseHasMeat);
     }
 
     // --- ⑤ 执行：到这一段才允许改世界；按固定顺序维护实时 occupiedByKingdom ---
-    std::vector<tk::Vec2> occupiedByKingdom;
-    occupiedByKingdom.reserve(game.residents.size());
-    for (const tk::Resident& r : game.residents) occupiedByKingdom.push_back(r.position());
+    std::vector<tk::Vec2> occupiedByKingdom = planningOccupied;
     std::vector<tk::ActionResult> results;
     results.reserve(game.residents.size());
     for (std::size_t i = 0; i < game.residents.size(); ++i) {
-        std::vector<tk::Vec2> others;
-        others.reserve(game.residents.size() - 1);
-        for (std::size_t j = 0; j < game.residents.size(); ++j) {
-            if (j != i) others.push_back(occupiedByKingdom[j]);
-        }
-        results.push_back(game.residents[i].execute(
-            game.map, game.resources, game.claims, cfg.resident, game.kingdom.base(), others));
+        results.push_back(game.residents[i].execute(game.map, game.resources, game.claims,
+                                                    cfg.resident, game.kingdom.base(),
+                                                    collectOtherPositions(occupiedByKingdom, i)));
         occupiedByKingdom[i] = game.residents[i].position();
     }
 
@@ -457,13 +459,11 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
         if (r.oreDepleted) ++depleted;
         if (r.enteredWeakened) {
             ++enteredWeakened;
-            if (!weakenedIds.empty()) weakenedIds += ",";
-            weakenedIds += "#" + std::to_string(i + 1);
+            appendResidentTag(weakenedIds, i);
         }
         if (r.tookStarveDamage) {
             ++tookStarveDamage;
-            if (!hurtIds.empty()) hurtIds += ",";
-            hurtIds += "#" + std::to_string(i + 1);
+            appendResidentTag(hurtIds, i);
         }
         if (r.deliveredAmount <= 0) continue;
         switch (r.deliveredType) {
@@ -489,28 +489,21 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
     }
 
     // ⑥-2 按 #1..#4 顺序审批吃生肉申请：只有 game.meat>=1 才扣库存并回调 applyMeal。
-    //      无肉时既不扣库存也不加饱食度；个体 EatCooldown 不变，之后仍可再申请。
     int eatenMeat = 0;
+    int totalMeatRestore = 0;
     std::string eaterIds;
     for (std::size_t i = 0; i < results.size(); ++i) {
         if (!results[i].requestEatMeat) continue;
         if (game.meat < 1) continue;
         --game.meat;
-        game.residents[i].applyMeal(cfg.resident);
+        totalMeatRestore += game.residents[i].applyMeal(cfg.resident);
         ++eatenMeat;
         ++game.meatEatenTotal;
-        if (!eaterIds.empty()) eaterIds += ",";
-        eaterIds += "#" + std::to_string(i + 1);
+        appendResidentTag(eaterIds, i);
     }
 
-    // ⑥-3 双向禁止心灵感应：只有此刻站在据点内的居民才上报；野外状态王国无从得知。
-    //      上报后统一刷新：手动肉压 + 饥饿肉压直接叠加（用扣完口粮后的最新肉库存）。
-    for (const tk::Resident& resident : game.residents) {
-        if (game.kingdom.base().contains(resident.position())) {
-            game.kingdom.receiveReport(resident.makeStatusReport(cfg.resident));
-        }
-    }
-    game.kingdom.refreshMeatPressure(game.meat, cfg.kingdom, cfg.resident);
+    // ⑥-3 双向禁止心灵感应：只有此刻站在据点内的居民才上报；随后刷新叠加肉压。
+    reportBaseResidentsAndRefreshMeat(game, cfg);
 
     // ⑥-4 动态事件消息：交货 / 吃生肉 / 进入虚弱 / 饥饿扣血 / 砍猎挖。
     //      右栏事件消息区固定 2 行（前缀 11 列 + 正文最多 90 显示列）；
@@ -543,8 +536,8 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
                 detailed.push_back(buffer);
             }
             if (anyMeal) {
-                std::snprintf(buffer, sizeof(buffer), "吃生肉%d块(居民%s) 每块饱食+%d 肉库存%d",
-                              eatenMeat, eaterIds.c_str(), cfg.resident.meatSatietyRestore, game.meat);
+                std::snprintf(buffer, sizeof(buffer), "吃生肉%d块(居民%s) 饱食+%d 肉库存%d",
+                              eatenMeat, eaterIds.c_str(), totalMeatRestore, game.meat);
                 detailed.push_back(buffer);
             }
             if (anyWeakened) {
@@ -681,7 +674,8 @@ std::string shortFingerprint(const std::string& hex, int keep) {
 // ===========================================================================
 // 六、渲染适配（纯只读快照）
 // ===========================================================================
-tk::RenderState makeRenderState(const Game& game, const tk::GameConfig& cfg, bool plain) {
+tk::RenderState makeRenderState(const Game& game, const tk::GameConfig& cfg, bool plain,
+                                const std::string& fullFingerprint) {
     tk::RenderState state;
     state.map = &game.map;
     state.resources = &game.resources;
@@ -693,15 +687,13 @@ tk::RenderState makeRenderState(const Game& game, const tk::GameConfig& cfg, boo
     state.meatOrder = &game.meatOrder;
     state.ironOrder = &game.ironOrder;
     state.resourceConfig = &cfg.resource;
-    state.kingdomNote = game.kingdom.sourceLabel();
-    state.groupNote = game.group.lastReason(tk::GroupTask::Harvest);
 
     state.seed = game.seed;
     state.tick = game.tick;
     state.speedMultiplier = game.speedMultiplier();
     state.wood = game.wood;
     state.targetWood = game.kingdom.targetWood();
-    state.woodDeficit = game.kingdom.deficit(game.wood);
+    state.woodDeficit = game.kingdom.deficit(tk::CarryResource::Wood, game.wood);
     state.woodBatchSize = game.kingdom.batchSize(tk::CarryResource::Wood);
     state.meat = game.meat;
     state.targetMeat = game.kingdom.targetMeat();
@@ -714,7 +706,7 @@ tk::RenderState makeRenderState(const Game& game, const tk::GameConfig& cfg, boo
     state.ironDeficit = game.kingdom.deficit(tk::CarryResource::Iron, game.iron);
     state.ironBatchSize = game.kingdom.batchSize(tk::CarryResource::Iron);
     state.paused = game.paused;
-    state.fingerprint = shortFingerprint(fingerprintHex(game), 6);
+    state.fingerprint = shortFingerprint(fullFingerprint, 6);
     state.hint =
         "1木材 2肉类 3铁矿 | 0/S停工 | [ ] 变速0.5x | SPACE 暂停 | R 重开 | Q 退出";
     // tickWorld 写入的事件消息（交货/砍倒/狩猎/采矿/枯竭）必须真实送到右栏。
@@ -735,13 +727,12 @@ std::string residentSummary(const Game& game, std::size_t i, const tk::GameConfi
     std::snprintf(buffer, sizeof(buffer),
                   "%s #%llu (%d,%d) 状态=%s 背负=%s %d/%d 攻击=%d 手持=%s beta=%.3f [%s] "
                   "饱食=%d/%d 血量=%d/%d 虚弱=%s",
-                  roleLabelZh(r.role()), static_cast<unsigned long long>(r.id()), r.position().x,
-                  r.position().y, tk::residentStateName(r.state()),
-                  tk::carryResourceName(r.carryingType()), r.carryingAmount(),
-                  r.carryCapacity(), r.attack(), tk::groupTaskName(r.heldOrder().task),
-                  r.heldOrder().weight, inside ? "据点内-已同步" : "野外-沿用旧令", r.satiety(),
-                  cfg.resident.maxSatiety, r.hp(), cfg.resident.maxHp,
-                  r.weakened() ? "是" : "否");
+                  tk::roleInfo(r.role()).labelZh, static_cast<unsigned long long>(r.id()),
+                  r.position().x, r.position().y, tk::residentStateName(r.state()),
+                  tk::carryResourceName(r.carryingType()), r.carryingAmount(), r.carryCapacity(),
+                  r.attack(), tk::groupTaskName(r.heldOrder().task), r.heldOrder().weight,
+                  inside ? "据点内-已同步" : "野外-沿用旧令", r.satiety(), cfg.resident.maxSatiety,
+                  r.hp(), cfg.resident.maxHp, r.weakened() ? "是" : "否");
     return buffer;
 }
 
@@ -752,7 +743,7 @@ void printSummary(const Game& game, const tk::GameConfig& cfg) {
     std::cout << "经过 tick: " << game.tick << "\n";
     std::cout << "木材     : " << game.wood << "\n";
     std::cout << "目标木材 : " << game.kingdom.targetWood() << "\n";
-    std::cout << "木材缺口 : " << game.kingdom.deficit(game.wood) << "\n";
+    std::cout << "木材缺口 : " << game.kingdom.deficit(tk::CarryResource::Wood, game.wood) << "\n";
     std::cout << "木头压力 : " << game.kingdom.demand().woodPressure << "\n";
     std::cout << "肉类     : " << game.meat << "\n";
     std::cout << "目标肉类 : " << game.kingdom.targetMeat() << "\n";
@@ -873,14 +864,15 @@ int runGame(const Options& opt) {
             }
         }
 
-        renderer.draw(makeRenderState(game, opt.config, plain));
+        const std::string fullFp = fingerprintHex(game);
+        renderer.draw(makeRenderState(game, opt.config, plain, fullFp));
 
         if (opt.traceEveryTicks > 0 &&
             game.tick % static_cast<std::uint64_t>(opt.traceEveryTicks) == 0) {
             std::fprintf(stderr,
                          "# tick=%-6llu hash=%s wood=%-3d meat=%-3d iron=%-3d press=%d/%d/%d "
                          "trees=%-3d ore=%-3d residents=%zu",
-                         static_cast<unsigned long long>(game.tick), fingerprintHex(game).c_str(),
+                         static_cast<unsigned long long>(game.tick), fullFp.c_str(),
                          game.wood, game.meat, game.iron, game.kingdom.demand().woodPressure,
                          game.kingdom.demand().meatPressure, game.kingdom.demand().ironPressure,
                          game.resources.countType(tk::ResourceType::Tree), game.map.oreTileCount(),

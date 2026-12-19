@@ -21,6 +21,7 @@
 // ============================================================================
 #pragma once
 
+#include <array>
 #include <cstdlib>
 
 namespace tk {
@@ -41,49 +42,13 @@ inline Vec2 operator+(const Vec2& a, const Vec2& b) { return Vec2{a.x + b.x, a.y
 inline Vec2 operator-(const Vec2& a, const Vec2& b) { return Vec2{a.x - b.x, a.y - b.y}; }
 
 // 曼哈顿距离：|dx| + |dy|。
-// 因为移动是四方向的（不能斜着走），这个值**恰好等于**两点间的最少步数，
-// 所以它不只是"距离度量"，而是真正的"还要走几步"。
-// 判断玩家与 NPC 是否贴身、物品离出生点多远，都用它。
+// 因为移动是四方向的（不能斜着走），这个值**恰好等于**两点间的最少步数。
 inline int manhattan(const Vec2& a, const Vec2& b) {
     return std::abs(a.x - b.x) + std::abs(a.y - b.y);
 }
 
-// 切比雪夫距离：max(|dx|, |dy|)。
-// 八方向移动时它才是"步数"，本项目用不到移动，只用来表达"方圆 N 格"。
-inline int chebyshev(const Vec2& a, const Vec2& b) {
-    const int dx = std::abs(a.x - b.x);
-    const int dy = std::abs(a.y - b.y);
-    return dx > dy ? dx : dy;
-}
-
-// 四方向。用 enum class 而不是裸 enum：
-//   * 不会隐式转换成 int（Direction::Up == 0 编译不过，防止拿方向当数字算）；
-//   * 名字不会泄漏到外层作用域（不会和别处的 Up 撞名）。
-enum class Direction { None, Up, Down, Left, Right };
-
-// 方向 → 坐标增量。Direction::None 返回 {0,0}，
-// 这样调用方可以无脑 position + toOffset(dir)，不必先判空。
-inline Vec2 toOffset(Direction d) {
-    switch (d) {
-        case Direction::Up:    return Vec2{0, -1};  // 屏幕上方 = y 减小
-        case Direction::Down:  return Vec2{0, 1};
-        case Direction::Left:  return Vec2{-1, 0};
-        case Direction::Right: return Vec2{1, 0};
-        case Direction::None:  break;
-    }
-    return Vec2{0, 0};
-}
-
-// 给日志和调试输出用的可读名字
-inline const char* directionName(Direction d) {
-    switch (d) {
-        case Direction::Up:    return "Up";
-        case Direction::Down:  return "Down";
-        case Direction::Left:  return "Left";
-        case Direction::Right: return "Right";
-        case Direction::None:  break;
-    }
-    return "None";
-}
+// 统一四方向邻接表（上/下/左/右），供地图寻路、动物游荡、个体站位搜索共用，
+// 保持确定性遍历顺序单一事实源。
+inline constexpr std::array<Vec2, 4> kCardinalDirs{{{0, -1}, {0, 1}, {-1, 0}, {1, 0}}};
 
 }  // namespace tk

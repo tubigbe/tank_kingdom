@@ -23,7 +23,6 @@ struct InputState {
     bool demandMeat = false;   // 2
     bool demandIron = false;   // 3
     bool demandStop = false;   // 0 / s / S：三类全部停工
-    bool any = false;
 };
 
 class Input {

@@ -12,6 +12,13 @@ namespace {
 
 int clampedBatch(int configured) { return std::max(1, configured); }
 
+int computePressure(long long gap, int batch, int pressureMax) {
+    const int safeBatch = std::max(1, batch);
+    const int safeMax = std::max(0, pressureMax);
+    const long long pct = std::max(0LL, gap) * 100LL / safeBatch;
+    return static_cast<int>(std::clamp<long long>(pct, 0, safeMax));
+}
+
 }  // namespace
 
 std::size_t Kingdom::slotOf(CarryResource resource) {
@@ -36,7 +43,6 @@ void Kingdom::reset(const Vec2& baseCenter, const KingdomConfig& cfg) {
     base_.level = 1;
     base_.width = std::max(0, cfg.baseWidth);
     base_.height = std::max(0, cfg.baseHeight);
-    source_ = "尚未下达需求";
     injections_ = 0;
 }
 
@@ -66,11 +72,9 @@ void Kingdom::recalcPressure(CarryResource resource, int currentStock,
                              const KingdomConfig& cfg) {
     if (resource == CarryResource::None) return;
     const std::size_t slot = slotOf(resource);
-    const int batch = std::max(1, plans_[slot].batchSize);
-    const long long gap = static_cast<long long>(deficit(resource, currentStock));
-    const long long pct = gap * 100LL / batch;
     const int pressureMax = std::max(0, cfg.pressureMax);
-    const int pressure = static_cast<int>(std::clamp<long long>(pct, 0, pressureMax));
+    const int pressure = computePressure(deficit(resource, currentStock), plans_[slot].batchSize,
+                                         pressureMax);
     switch (resource) {
         case CarryResource::Wood: demand_.woodPressure = pressure; break;
         case CarryResource::Meat:
@@ -92,12 +96,16 @@ void Kingdom::refreshMeatPressure(int currentMeat, const KingdomConfig& kcfg,
                                   const ResidentConfig& rcfg) {
     refreshBatchSizes(kcfg);
 
-    const long long restore = std::max(1, rcfg.meatSatietyRestore);
+    const long long fallbackRestore = std::max(1, rcfg.meatSatietyRestore);
     long long hungerMeatNeed = 0;  // 王国估算：让所有上报饥饿的居民补到目标线所需生肉块数
     bool anyWeakened = false;
     for (const auto& entry : lastReports_) {
         const ResidentStatusReport& report = entry.second;
         if (report.satiety <= kcfg.hungerReportThreshold) {
+            // 按居民上报自带的每块恢复量估算（如猎人 10、其余 5），缺省回退基础值，保持单向依赖。
+            const long long restore = report.meatSatietyRestore > 0
+                                          ? static_cast<long long>(report.meatSatietyRestore)
+                                          : fallbackRestore;
             const long long gap = std::max(1, kcfg.hungerTargetSatiety - report.satiety);
             hungerMeatNeed += (gap + restore - 1) / restore;  // 向上取整：少一口都不算补够
         }
@@ -105,10 +113,9 @@ void Kingdom::refreshMeatPressure(int currentMeat, const KingdomConfig& kcfg,
     }
 
     const long long autoMeatDeficit = std::max(0LL, hungerMeatNeed - std::max(0, currentMeat));
-    const int batch = std::max(1, plans_[slotOf(CarryResource::Meat)].batchSize);
+    const int batch = plans_[slotOf(CarryResource::Meat)].batchSize;
     const int pressureMax = std::max(0, kcfg.pressureMax);
-    const long long pct = autoMeatDeficit * 100LL / batch;
-    hungerMeatPressure_ = static_cast<int>(std::clamp<long long>(pct, 0, pressureMax));
+    hungerMeatPressure_ = computePressure(autoMeatDeficit, batch, pressureMax);
     // 王国知道有人已经虚弱且在据点内上报过，同时一块肉都没有：直接拉满急救。
     if (anyWeakened && currentMeat <= 0) hungerMeatPressure_ = pressureMax;
 
@@ -138,34 +145,26 @@ const ResidentStatusReport* Kingdom::lastReportOf(std::uint64_t residentId) cons
     return &it->second;
 }
 
-void Kingdom::requestWoodBatch(int currentWood, const KingdomConfig& cfg) {
+void Kingdom::requestBatch(CarryResource resource, int currentStock, const KingdomConfig& cfg) {
+    if (resource == CarryResource::None) return;
     refreshBatchSizes(cfg);
-    const std::size_t slot = slotOf(CarryResource::Wood);
-    const int stock = std::max(0, currentWood);
+    const std::size_t slot = slotOf(resource);
+    const int stock = std::max(0, currentStock);
     plans_[slot].target = std::max(plans_[slot].target, stock) + plans_[slot].batchSize;
-    recalcPressure(CarryResource::Wood, stock, cfg);
+    recalcPressure(resource, stock, cfg);
     ++injections_;
-    source_ = "玩家按 1 催木材: 目标 = max(旧目标, 库存) + 一批";
+}
+
+void Kingdom::requestWoodBatch(int currentWood, const KingdomConfig& cfg) {
+    requestBatch(CarryResource::Wood, currentWood, cfg);
 }
 
 void Kingdom::requestMeatBatch(int currentMeat, const KingdomConfig& cfg) {
-    refreshBatchSizes(cfg);
-    const std::size_t slot = slotOf(CarryResource::Meat);
-    const int stock = std::max(0, currentMeat);
-    plans_[slot].target = std::max(plans_[slot].target, stock) + plans_[slot].batchSize;
-    recalcPressure(CarryResource::Meat, stock, cfg);
-    ++injections_;
-    source_ = "玩家按 2 催肉类: 目标 = max(旧目标, 库存) + 一批";
+    requestBatch(CarryResource::Meat, currentMeat, cfg);
 }
 
 void Kingdom::requestIronBatch(int currentIron, const KingdomConfig& cfg) {
-    refreshBatchSizes(cfg);
-    const std::size_t slot = slotOf(CarryResource::Iron);
-    const int stock = std::max(0, currentIron);
-    plans_[slot].target = std::max(plans_[slot].target, stock) + plans_[slot].batchSize;
-    recalcPressure(CarryResource::Iron, stock, cfg);
-    ++injections_;
-    source_ = "玩家按 3 催铁矿: 目标 = max(旧目标, 库存) + 一批";
+    requestBatch(CarryResource::Iron, currentIron, cfg);
 }
 
 void Kingdom::stopAll(int currentWood, int currentMeat, int currentIron,
@@ -181,7 +180,6 @@ void Kingdom::stopAll(int currentWood, int currentMeat, int currentIron,
     recalcPressure(CarryResource::Meat, currentMeat, cfg);
     recalcPressure(CarryResource::Iron, currentIron, cfg);
     ++injections_;
-    source_ = "玩家按 0/S 全部停工: 三目标 = 当前库存, 三缺口归零";
 }
 
 void Kingdom::onDelivered(CarryResource resource, int currentStock,
@@ -211,6 +209,7 @@ void Kingdom::mixInto(Fingerprint& fp) const {
         fp.mix(report.hp);
         fp.mix(report.maxHp);
         fp.mix(report.weakened ? 1 : 0);
+        fp.mix(report.meatSatietyRestore);
     }
 }
 

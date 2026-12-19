@@ -247,10 +247,14 @@ function Test-V4Ledger([string]$Text, [string]$Label) {
             if (-not $c.FieldsOk) { $cardsOk = $false; $cardWhy = "resident #$($c.Index) 缺 v4 字段"; break }
             if ($c.Index -ne ($i + 1)) { $cardsOk = $false; $cardWhy = "序号错位"; break }
             if ($c.Satiety -lt 0 -or $c.Satiety -gt 100 -or $c.Hp -lt 1 -or $c.Hp -gt 100) { $cardsOk = $false; $cardWhy = "resident #$($c.Index) sat=$($c.Satiety) hp=$($c.Hp) 越界"; break }
-            if ($c.Weak -ne ($c.Satiety -eq 0)) { $cardsOk = $false; $cardWhy = "resident #$($c.Index) sat=$($c.Satiety) weak=$($c.Weak)"; break }
+            if ($c.Job -eq '猎人') {
+                if ($c.Weak) { $cardsOk = $false; $cardWhy = "hunter #$($c.Index) 免疫虚弱但 weak=true"; break }
+            } else {
+                if ($c.Weak -ne ($c.Satiety -eq 0)) { $cardsOk = $false; $cardWhy = "resident #$($c.Index) sat=$($c.Satiety) weak=$($c.Weak)"; break }
+            }
         }
     }
-    Check $cardsOk "$Label : 摘要 4 名居民均带 饱食/血量/虚弱 新字段且取值合法（虚弱=是 当且仅当 饱食=0）" $cardWhy
+    Check $cardsOk "$Label : 摘要 4 名居民均带 饱食/血量/虚弱 新字段且取值合法（猎人免疫虚弱，其余虚弱=是 当且仅当 饱食=0）" $cardWhy
 }
 function Test-AllHomeIdle([string]$Text, [string]$Label, [int]$ExpectSat = -1) {
     $cards = @(Get-ResidentCards $Text)
@@ -261,7 +265,7 @@ function Test-AllHomeIdle([string]$Text, [string]$Label, [int]$ExpectSat = -1) {
     if ($countOk) {
         for ($i = 0; $i -lt 4; $i++) {
             $c = $cards[$i]
-            if (-not $c.FieldsOk -or $c.State -ne 'Idle' -or (-not $c.Inside) -or $c.X -lt 20 -or $c.X -gt 29 -or $c.Y -lt 20 -or $c.Y -gt 29) { $idleInside = $false }
+            if (-not $c.FieldsOk -or ($c.State -ne 'Idle' -and $c.State -ne 'Rest') -or (-not $c.Inside) -or $c.X -lt 20 -or $c.X -gt 29 -or $c.Y -lt 20 -or $c.Y -gt 29) { $idleInside = $false }
             $key = "$($c.X),$($c.Y)"
             if ($distinct.ContainsKey($key)) { $distinct[$key]++ } else { $distinct[$key] = 1 }
             $expAtk = 0; if ($i -eq 2) { $expAtk = 10 }
@@ -294,7 +298,7 @@ function Get-TraceTicks([string]$ErrText) {
     return $m.Count
 }
 
-Write-Host "TANK KINGDOM v4 Stage 1 端到端回归" -ForegroundColor Cyan
+Write-Host "TANK KINGDOM v4 Stage 2 端到端回归" -ForegroundColor Cyan
 Write-Host ("游戏: " + $Exe + [Environment]::NewLine + "自检: " + $Verify + [Environment]::NewLine + "临时: " + $tmp) -ForegroundColor DarkGray
 
 # ===========================================================================
@@ -309,10 +313,10 @@ Check ($vr.StdOut -match "全部通过") "verify.exe 输出 全部通过"
 Check ($vTotal -ge 480) "verify.exe 断言项数达到 v4 规模（>=480）" "total=$vTotal"
 Check ($vFail -eq 0) "verify.exe 失败 0 项" "fail=$vFail"
 Check ($vr.StdOut -notmatch "(?m)^\s*FAIL\b") "verify.exe 输出没有 FAIL 行"
-$v4Keywords = @("v4 Stage 1", "饥饿肉压", "虚弱", "饱食", "吃生肉", "闭环", "指纹", "无按键自发闭环", "全字段指纹", "上报", "叠加", "饥饿阈值边界80/81", "BrightRed(91)", "406076a7643a589c", "9cb33dd7000dd41c")
+$v4Keywords = @("v4 Stage 2", "饥饿肉压", "虚弱", "饱食", "吃生肉", "闭环", "指纹", "无按键自发闭环", "全字段指纹", "上报", "叠加", "饥饿阈值边界80/81", "BrightRed(91)", "猎人特质", "861bfa5645444b02", "b167bf7f878072db")
 $vMiss = @($v4Keywords | Where-Object { $vr.StdOut.IndexOf($_) -lt 0 })
-Check ($vMiss.Count -eq 0 -and $vr.StdOut -match "TANK KINGDOM 自检 v4 Stage 1") "verify.exe 输出覆盖 v4 关键断言（v4 Stage 1/饥饿肉压/虚弱/饱食/吃生肉/闭环/指纹/无按键自发闭环/全字段指纹/上报/叠加/饥饿阈值边界/渲染颜色BrightRed(91)/指纹406076a7643a589c/9cb33dd7000dd41c）" ($vMiss -join " , ")
-Write-Host "  [VERIFY-METRICS] title=TANK KINGDOM 自检 v4 Stage 1 total=$vTotal fail=$vFail exit=$($vr.ExitCode) v4Keywords=$($v4Keywords.Count - $vMiss.Count)/$($v4Keywords.Count)" -ForegroundColor Yellow
+Check ($vMiss.Count -eq 0 -and $vr.StdOut -match "TANK KINGDOM 自检 v4 Stage 2") "verify.exe 输出覆盖 v4 Stage 2 关键断言（含猎人特质/alpha/Rest/指纹 861bfa5645444b02 与 b167bf7f878072db）" ($vMiss -join " , ")
+Write-Host "  [VERIFY-METRICS] title=TANK KINGDOM 自检 v4 Stage 2 total=$vTotal fail=$vFail exit=$($vr.ExitCode) v4Keywords=$($v4Keywords.Count - $vMiss.Count)/$($v4Keywords.Count)" -ForegroundColor Yellow
 
 # ===========================================================================
 Write-Section "2. 确定性：0.5x / 1x / 10x / --turbo 同 tick 序列指纹逐位一致；v4 长程动态闭环可复现"
@@ -354,7 +358,7 @@ $long1 = Run-Game @("--seed","7","--script",$noInput600,"--frames","600","--spee
 $long10 = Run-Game @("--seed","7","--script",$noInput600,"--frames","60","--speed","10","--turbo","--plain","--view","10x6")
 $long10sleep = Run-Game @("--seed","7","--script",$noInput600,"--frames","60","--speed","10","--plain","--view","10x6")
 $lf05 = Get-Fingerprint $long05.StdOut; $lf1 = Get-Fingerprint $long1.StdOut; $lf10 = Get-Fingerprint $long10.StdOut; $lf10s = Get-Fingerprint $long10sleep.StdOut
-$longExpected = "406076a7643a589c"
+$longExpected = "861bfa5645444b02"
 Check ($long05.ExitCode -eq 0 -and $long1.ExitCode -eq 0 -and $long10.ExitCode -eq 0 -and $long10sleep.ExitCode -eq 0) "v4 长程动态 600 tick 四种运行退出码均为 0"
 Check ($lf05 -eq $longExpected -and $lf1 -eq $longExpected -and $lf10 -eq $longExpected -and $lf10s -eq $longExpected) "v4 长程动态 seed7 600 tick 无输入：0.5x(turbo,600帧)/1x(turbo,600帧)/10x(turbo,60帧)/10x(带 sleep,60帧) 指纹均为 $longExpected" "$lf05 $lf1 $lf10 $lf10s"
 Check ((Get-SummaryInt $long05.StdOut "经过 tick") -eq 600 -and (Get-SummaryInt $long1.StdOut "经过 tick") -eq 600 -and (Get-SummaryInt $long10.StdOut "经过 tick") -eq 600 -and (Get-SummaryInt $long10sleep.StdOut "经过 tick") -eq 600) "长程动态四种倍速/帧数换算都恰好推进 600 tick"
@@ -417,18 +421,18 @@ Check ($m300.Count -eq 0) "tick300 右栏：肉类 压力100 (手0+饿100)、缺
 Check (([regex]::Matches($rt300, "手持 Standby \[待命\] beta=1\.000 饱80 血100")).Count -eq 4) "tick300 四名居民第二行均为 手持 Standby beta=1.000 饱80 血100"
 Check ($rt300 -notmatch "\[虚弱\]") "tick300 四名居民尚未虚弱（无 [虚弱] 标记）"
 
-# v4 虚弱帧 tick700：seed7 无输入，猎人 #3 饱食0/血100 进入虚弱，右栏第二行追加 [虚弱] 且宽度仍严格
-$weak = Run-Game @("--seed","7","--script",("." * 700),"--frames","70","--speed","10","--turbo","--plain","--view","50x50")
+# v4 Stage 2 虚弱帧：seed7 连续催木 600 tick，非免疫伐木工 #1 在野外饱食0进入虚弱，右栏追加 [虚弱] 且猎人 #3 不虚弱
+$weak = Run-Game @("--seed","7","--script",("111111" + ("." * 594)),"--frames","60","--speed","10","--turbo","--plain","--view","50x50")
 $wf = Get-LastFrame $weak.StdOut 52
-Check ($weak.ExitCode -eq 0 -and $wf.Count -eq 52) "无输入 tick700 虚弱帧：退出码0，52 行"
-Test-FrameShape $wf 50 50 "tick700虚弱帧"
+Check ($weak.ExitCode -eq 0 -and $wf.Count -eq 52) "连续催木 tick600 虚弱帧：退出码0，52 行"
+Test-FrameShape $wf 50 50 "tick600虚弱帧"
 $rtWeak = Get-RightText $wf 50 50
-$nWeak = @("Tick 700 | 倍速 10x | 运行中", "肉类: 压力 100 (手0+饿100) | 缺口 0/6", "手持 Hunt [狩猎] beta=1.000 饱0 血100 [虚弱]", "进入虚弱1人(居民#3)", "饱食0 无法工作")
+$nWeak = @("Tick 600 | 倍速 10x | 运行中", "肉类: 压力 100 (手0+饿100) | 缺口 0/6", "手持 Harvest [伐木] beta=1.000 饱0 血98 [虚弱]")
 $mWeak = @($nWeak | Where-Object { $rtWeak.IndexOf($_) -lt 0 })
-Check ($mWeak.Count -eq 0) "tick700 虚弱帧：猎人第二行 饱0 血100 [虚弱]，事件消息 进入虚弱1人(居民#3) 饱食0 无法工作" ($mWeak -join " , ")
-Check (([regex]::Matches($rtWeak, "\[虚弱\]")).Count -eq 1 -and $rtWeak -match "手持 Standby \[待命\] beta=1\.000 饱94 血100") "tick700 仅 #3 追加 [虚弱]（1 处），其余居民仍正常显示饱/血"
-Check ($weak.StdOut -match "虚弱=是" -and $weak.StdOut -match "上报虚弱\s*:\s*0") "tick700 摘要：居民#3 虚弱=是；野外猎人未在据点上报，上报虚弱仍0（weak 元数据为据点上报数）"
-Check ($weak.StdOut -notmatch "Traceback|Assertion failed|terminate called") "tick700 长程动态未崩溃/无异常终止文本"
+Check ($mWeak.Count -eq 0) "tick600 虚弱帧：伐木工 #1 第二行 饱0 血98 [虚弱]，右栏两路肉压完整" ($mWeak -join " , ")
+Check (([regex]::Matches($rtWeak, "\[虚弱\]")).Count -eq 1) "tick600 仅 #1 伐木工追加 [虚弱]（1 处），猎人 #3 免疫绝不虚弱"
+Check ($weak.StdOut -match "居民 #1 .*虚弱=是" -and $weak.StdOut -match "居民 #3 .*虚弱=否" -and $weak.StdOut -match "上报虚弱\s*:\s*0") "tick600 摘要：#1 伐木工虚弱=是、#3 猎人虚弱=否；野外虚弱未上报故上报虚弱仍0"
+Check ($weak.StdOut -notmatch "Traceback|Assertion failed|terminate called") "tick600 长程动态未崩溃/无异常终止文本"
 
 # --view 40x15 与 --view 4x3
 $small = Run-Game @("--seed","7","--script",".","--frames","1","--turbo","--plain","--view","40x15")
@@ -477,7 +481,7 @@ $mOut = $meat.StdOut
 Check ($meat.ExitCode -eq 0) "狩猎 E2E 150 tick：退出码 0"
 Test-V4Ledger $mOut "狩猎150"
 Check ((Get-SummaryInt $mOut "目标肉类") -eq 6 -and (Get-SummaryInt $mOut "累计交肉") -eq 9 -and (Get-SummaryInt $mOut "累计吃肉") -eq 7 -and (Get-SummaryInt $mOut "肉类") -eq 2 -and (Get-SummaryInt $mOut "肉类缺口") -eq 4) "手动催肉：目标6，累计交肉9>=6；v4 居民吃生肉7，当前库存2/缺口4（旧要求库存>=6不再成立）"
-Check ((Get-SummaryInt $mOut "手动肉压") -eq 66 -and (Get-SummaryInt $mOut "饥饿肉压") -eq 16 -and (Get-SummaryInt $mOut "肉类压力") -eq 82 -and (Get-SummaryInt $mOut "上报饥饿") -eq 1 -and (Get-SummaryInt $mOut "手动注入") -eq 1) "狩猎终态：手动肉压66+饥饿肉压16=82，上报饥饿1（手动目标未满足+自治饥饿叠加）"
+Check ((Get-SummaryInt $mOut "手动肉压") -eq 66 -and (Get-SummaryInt $mOut "饥饿肉压") -eq 0 -and (Get-SummaryInt $mOut "肉类压力") -eq 66 -and (Get-SummaryInt $mOut "上报饥饿") -eq 0 -and (Get-SummaryInt $mOut "手动注入") -eq 1) "狩猎终态：猎人吃2x生肉后饱食81>80，上报饥饿0、饥饿肉压0，手动肉压66=合计66"
 Check ((Get-SummaryInt $mOut "木材") -eq 0 -and (Get-SummaryInt $mOut "铁矿") -eq 0 -and (Get-SummaryInt $mOut "目标木材") -eq 0 -and (Get-SummaryInt $mOut "目标铁矿") -eq 0 -and (Get-SummaryInt $mOut "手动注入") -eq 1) "只按2催肉：木/铁库存与目标0，仅1次手动注入"
 Test-AllHomeIdle $mOut "狩猎150 v4-aware 归巢"
 $mRows = @(Parse-Trace $meat.StdErr)
@@ -486,8 +490,8 @@ Test-TraceInvariants $mRows "狩猎150"
 $mPress = Get-TracePressure $meat.StdErr 1
 $mManual = @($mRows | ForEach-Object { $_.ManualMeat } | Select-Object -Unique)
 $mHunger = @($mRows | ForEach-Object { $_.HungerMeat } | Select-Object -Unique)
-Check (($mPress -contains 100) -and ($mPress -contains 83) -and ($mPress -contains 50) -and ($mPress -contains 66) -and ($mPress -contains 82) -and ($mPress[-1] -eq 82) -and ($mRows[-1].ManualMeat -eq 66) -and ($mRows[-1].HungerMeat -eq 16)) "狩猎 trace v4：combined 出现100->83->50->66->82，终态 manual66+hunger16=82；交货/吃生肉使压力先降后随缺口回升" ("combined=" + ($mPress -join ","))
-Check (($mManual -contains 100) -and ($mManual -contains 83) -and ($mManual -contains 66) -and ($mHunger -contains 16) -and ($mHunger -contains 0)) "狩猎 trace 两路肉压各自可观测：manual 100/83/50/66，hunger 0->16" ("manual=" + ($mManual -join ",") + " hunger=" + ($mHunger -join ","))
+Check (($mPress -contains 100) -and ($mPress -contains 83) -and ($mPress -contains 50) -and ($mPress -contains 66) -and ($mPress[-1] -eq 66) -and ($mRows[-1].ManualMeat -eq 66) -and ($mRows[-1].HungerMeat -eq 0)) "狩猎 trace v4 Stage 2：combined 出现 100/83/50/66，终态 manual66+hunger0=66" ("combined=" + ($mPress -join ","))
+Check (($mManual -contains 100) -and ($mManual -contains 83) -and ($mManual -contains 50) -and ($mManual -contains 66) -and ($mHunger -contains 0)) "狩猎 trace 两路肉压各自可观测：manual 100/83/50/66，猎人 2x 恢复使本窗口 hunger 保持 0" ("manual=" + ($mManual -join ",") + " hunger=" + ($mHunger -join ","))
 Check ($mOut -match "猎人.*攻击=10" -and $mOut -match "伐木工.*攻击=0" -and $mOut -match "矿工.*攻击=0") "摘要只有猎人 attack=10，伐木工/矿工 attack=0"
 Check (($meat.StdErr -match "Hunter") -and ($meat.StdErr -match "Meat")) "trace 出现猎人/肉背负"
 
@@ -593,9 +597,9 @@ Test-TraceInvariants $sSRows "按S/200tick"
 $sPre = $sSRows[158]
 $sStop = $sSRows[159]
 $sNext = $sSRows[160]
-Check ($sPre.Tick -eq 159 -and $sPre.Wood -eq 4 -and $sPre.Meat -eq 3 -and $sPre.Iron -eq 3 -and $sPre.ManualMeat -eq 50 -and $sPre.HungerMeat -eq 100 -and $sPre.Press[1] -eq 100) "按S前 tick159：库存木4/肉3/铁3，manual50 + hunger100 -> combined100（真实饥饿与手动同时在压）" ("t$($sPre.Tick) stock=$($sPre.Wood)/$($sPre.Meat)/$($sPre.Iron) manual=$($sPre.ManualMeat) hunger=$($sPre.HungerMeat) combined=$($sPre.Press[1])")
-Check ($sStop.Tick -eq 160 -and ($sStop.Press -join "/") -eq "0/100/0" -and $sStop.ManualMeat -eq 0 -and $sStop.HungerMeat -eq 100 -and $sStop.Press[1] -eq 100) "按S瞬时(tick160)：三压 combined=0/100/0；manual 50->0 被清零，但 hunger100 保留，combined100=clamp(0+100)（stopAll 不清 lastReports/饥饿肉压）" ("t$($sStop.Tick) stock=$($sStop.Wood)/$($sStop.Meat)/$($sStop.Iron) press=$($sStop.Press -join '/') manual=$($sStop.ManualMeat) hunger=$($sStop.HungerMeat)")
-Check ((Get-SummaryInt $sSOut "目标木材") -eq 4 -and (Get-SummaryInt $sSOut "目标肉类") -eq 3 -and (Get-SummaryInt $sSOut "目标铁矿") -eq 3) "按S冻结三项目标为停时库存：目标木4/肉3/铁3（=tick160库存4/3/3）" "targets=$((Get-SummaryInt $sSOut '目标木材'))/$((Get-SummaryInt $sSOut '目标肉类'))/$((Get-SummaryInt $sSOut '目标铁矿'))"
+Check ($sPre.Tick -eq 159 -and $sPre.Wood -eq 4 -and $sPre.Meat -eq 4 -and $sPre.Iron -eq 3 -and $sPre.ManualMeat -eq 33 -and $sPre.HungerMeat -eq 83 -and $sPre.Press[1] -eq 100) "按S前 tick159：库存木4/肉4/铁3，manual33 + hunger83 -> combined100（真实饥饿与手动同时在压）" ("t$($sPre.Tick) stock=$($sPre.Wood)/$($sPre.Meat)/$($sPre.Iron) manual=$($sPre.ManualMeat) hunger=$($sPre.HungerMeat) combined=$($sPre.Press[1])")
+Check ($sStop.Tick -eq 160 -and ($sStop.Press -join "/") -eq "0/83/0" -and $sStop.ManualMeat -eq 0 -and $sStop.HungerMeat -eq 83 -and $sStop.Press[1] -eq 83) "按S瞬时(tick160)：三压 combined=0/83/0；manual 33->0 被清零，但 hunger83 保留（stopAll 不清 lastReports/饥饿肉压）" ("t$($sStop.Tick) stock=$($sStop.Wood)/$($sStop.Meat)/$($sStop.Iron) press=$($sStop.Press -join '/') manual=$($sStop.ManualMeat) hunger=$($sStop.HungerMeat)")
+Check ((Get-SummaryInt $sSOut "目标木材") -eq 4 -and (Get-SummaryInt $sSOut "目标肉类") -eq 4 -and (Get-SummaryInt $sSOut "目标铁矿") -eq 3) "按S冻结三项目标为停时库存：目标木4/肉4/铁3（=tick160库存4/4/3）" "targets=$((Get-SummaryInt $sSOut '目标木材'))/$((Get-SummaryInt $sSOut '目标肉类'))/$((Get-SummaryInt $sSOut '目标铁矿'))"
 $woodIronOk = $true; $wiDetail = ""
 for ($i = 159; $i -lt $sSRows.Count; $i++) {
     $r = $sSRows[$i]
@@ -604,21 +608,21 @@ for ($i = 159; $i -lt $sSRows.Count; $i++) {
 }
 Check $woodIronOk "按S后 tick160..200 木/铁压力恒0：无进食、晚到交货只增库存（目标冻结4/3），木/铁不会回弹" $wiDetail
 Check ($sSRows[199].Wood -eq 5 -and $sSRows[199].Iron -eq 6 -and $sSRows[199].Wood -gt 4 -and $sSRows[199].Iron -gt 3) "按S后木/铁晚到交货仍入账：木4->5、铁3->6（超冻结目标4/3仍只入库存不降压/不反弹）" ("final wood=$($sSRows[199].Wood) iron=$($sSRows[199].Iron)")
-Check ($sNext.Tick -eq 161 -and $sNext.Meat -eq 6 -and $sNext.MeatIn -eq 9 -and $sNext.MeatOut -eq 3 -and $sNext.ManualMeat -eq 0 -and $sNext.HungerMeat -eq 50 -and $sNext.Press[1] -eq 50) "按S后晚到肉仍入账：tick161 肉3->6（交肉6->9，吃肉3），manual仍0、hunger由100->50、combined50" ("t$($sNext.Tick) meat=$($sNext.Meat) in=$($sNext.MeatIn) out=$($sNext.MeatOut) manual=$($sNext.ManualMeat) hunger=$($sNext.HungerMeat) combined=$($sNext.Press[1])")
+Check ($sNext.Tick -eq 161 -and $sNext.Meat -eq 7 -and $sNext.MeatIn -eq 9 -and $sNext.MeatOut -eq 2 -and $sNext.ManualMeat -eq 0 -and $sNext.HungerMeat -eq 33 -and $sNext.Press[1] -eq 33) "按S后晚到肉仍入账：tick161 肉4->7（交肉6->9，吃肉2），manual仍0、hunger由83->33、combined33" ("t$($sNext.Tick) meat=$($sNext.Meat) in=$($sNext.MeatIn) out=$($sNext.MeatOut) manual=$($sNext.ManualMeat) hunger=$($sNext.HungerMeat) combined=$($sNext.Press[1])")
 $sMeatRise = $null
 for ($i = 160; $i -lt $sSRows.Count; $i++) { if ($sSRows[$i].ManualMeat -gt 0) { $sMeatRise = $sSRows[$i]; break } }
-Check ($null -ne $sMeatRise -and $sMeatRise.Tick -eq 190 -and $sMeatRise.Meat -eq 2 -and $sMeatRise.ManualMeat -eq 16 -and $sMeatRise.HungerMeat -eq 100 -and $sMeatRise.Press[1] -eq 100) "按S后吃生肉使肉库存降到冻结目标3之下：首次回升 tick190 库存2 -> manual16，hunger100，combined=min(100,116)=100" ($(if ($null -ne $sMeatRise) { "t$($sMeatRise.Tick) meat=$($sMeatRise.Meat) manual=$($sMeatRise.ManualMeat) hunger=$($sMeatRise.HungerMeat) combined=$($sMeatRise.Press[1])" } else { "no rise" }))
+Check ($null -ne $sMeatRise -and $sMeatRise.Tick -eq 190 -and $sMeatRise.Meat -eq 3 -and $sMeatRise.ManualMeat -eq 16 -and $sMeatRise.HungerMeat -eq 100 -and $sMeatRise.Press[1] -eq 100) "按S后吃生肉使肉库存降到冻结目标4之下：首次回升 tick190 库存3 -> manual16，hunger100，combined=min(100,116)=100" ($(if ($null -ne $sMeatRise) { "t$($sMeatRise.Tick) meat=$($sMeatRise.Meat) manual=$($sMeatRise.ManualMeat) hunger=$($sMeatRise.HungerMeat) combined=$($sMeatRise.Press[1])" } else { "no rise" }))
 $sFormulaOk = $true; $sBad = ""
 for ($i = 159; $i -lt $sSRows.Count; $i++) {
     $r = $sSRows[$i]
-    $expM = [Math]::Min(100, [int][Math]::Floor([Math]::Max(0, 3 - $r.Meat) * 100.0 / 6.0))
+    $expM = [Math]::Min(100, [int][Math]::Floor([Math]::Max(0, 4 - $r.Meat) * 100.0 / 6.0))
     $expC = [Math]::Min(100, $expM + $r.HungerMeat)
     if ($r.ManualMeat -ne $expM -or $r.Press[1] -ne $expC) { $sFormulaOk = $false; $sBad = "t$($r.Tick) meat=$($r.Meat) manual=$($r.ManualMeat) exp=$expM hunger=$($r.HungerMeat) combined=$($r.Press[1]) expC=$expC"; break }
 }
-Check $sFormulaOk "按S后 tick160..200 每 tick：manual=floor(max(0,冻结目标3-库存)*100/6)（0/16/33/50），combined=min(100,manual+hunger)；饥饿压力持续且与回升的 manual 叠加" $sBad
+Check $sFormulaOk "按S后 tick160..200 每 tick：manual=floor(max(0,冻结目标4-库存)*100/6)（0/16/33/50/66），combined=min(100,manual+hunger)；饥饿压力持续且与回升的 manual 叠加" $sBad
 Check ((Get-SummaryInt $sSOut "木材") -eq 5 -and (Get-SummaryInt $sSOut "目标木材") -eq 4 -and (Get-SummaryInt $sSOut "木头压力") -eq 0 -and (Get-SummaryInt $sSOut "木材缺口") -eq 0 -and (Get-SummaryInt $sSOut "铁矿") -eq 6 -and (Get-SummaryInt $sSOut "目标铁矿") -eq 3 -and (Get-SummaryInt $sSOut "铁矿压力") -eq 0 -and (Get-SummaryInt $sSOut "铁矿缺口") -eq 0) "按S终态木/铁：木5>目标4、铁6>目标3，缺口0/压力0（只入账不反弹）"
-Check ((Get-SummaryInt $sSOut "肉类") -eq 0 -and (Get-SummaryInt $sSOut "目标肉类") -eq 3 -and (Get-SummaryInt $sSOut "肉类缺口") -eq 3 -and (Get-SummaryInt $sSOut "手动肉压") -eq 50 -and (Get-SummaryInt $sSOut "饥饿肉压") -eq 100 -and (Get-SummaryInt $sSOut "肉类压力") -eq 100 -and (Get-SummaryInt $sSOut "累计交肉") -eq 11 -and (Get-SummaryInt $sSOut "累计吃肉") -eq 11 -and (Get-SummaryInt $sSOut "上报饥饿") -eq 2 -and (Get-SummaryInt $sSOut "手动注入") -eq 4) "按S终态 tick200：肉0/目标3/缺口3，manual回升50、hunger保留100、combined100；交11=吃11；上报饥饿2；手动注入4次（123+S）"
-Check ($sSRows[199].ManualMeat -eq 50 -and $sSRows[199].HungerMeat -eq 100 -and $sSRows[199].Press[1] -eq 100 -and $sSRows[199].Meat -eq 0 -and $sSRows[199].MeatIn -eq 11 -and $sSRows[199].MeatOut -eq 11) "按S终态 trace 末行与摘要一致：manual50/hunger100/combined100、库存0、交11/吃11"
+Check ((Get-SummaryInt $sSOut "肉类") -eq 0 -and (Get-SummaryInt $sSOut "目标肉类") -eq 4 -and (Get-SummaryInt $sSOut "肉类缺口") -eq 4 -and (Get-SummaryInt $sSOut "手动肉压") -eq 66 -and (Get-SummaryInt $sSOut "饥饿肉压") -eq 100 -and (Get-SummaryInt $sSOut "肉类压力") -eq 100 -and (Get-SummaryInt $sSOut "累计交肉") -eq 11 -and (Get-SummaryInt $sSOut "累计吃肉") -eq 11 -and (Get-SummaryInt $sSOut "上报饥饿") -eq 2 -and (Get-SummaryInt $sSOut "手动注入") -eq 4) "按S终态 tick200：肉0/目标4/缺口4，manual回升66、hunger保留100、combined100；交11=吃11；上报饥饿2；手动注入4次（123+S）"
+Check ($sSRows[199].ManualMeat -eq 66 -and $sSRows[199].HungerMeat -eq 100 -and $sSRows[199].Press[1] -eq 100 -and $sSRows[199].Meat -eq 0 -and $sSRows[199].MeatIn -eq 11 -and $sSRows[199].MeatOut -eq 11) "按S终态 trace 末行与摘要一致：manual66/hunger100/combined100、库存0、交11/吃11"
 
 # ===========================================================================
 Write-Section "6. 不开工基线：240 tick 无命令，4 人 Idle 在据点内 sat84，生态/矿脉/账本满额静止"
@@ -680,7 +684,7 @@ Check ($restart.StdOut -match "居民 #1 .*饱食=100/100 血量=100/100 虚弱=
 $help = Run-Game @("--help")
 Check ($help.ExitCode -eq 0 -and $help.StdOut -match "--speed" -and $help.StdOut -match "0\.5" -and $help.StdOut -match "--view" -and $help.StdOut -match "--seed" -and $help.StdOut -match "--turbo") "--help 列出 --seed/--view/--speed(含0.5)/--turbo"
 Check ($help.StdOut -match "1/w" -and $help.StdOut -match "2 催肉类" -and $help.StdOut -match "3 催铁矿" -and $help.StdOut -match "0/S" -and $help.StdOut -match "0\.5x") "--help 列出按键 1/2/3/0/S 与 0.5x 档位"
-Check ($help.StdOut -match "v4 Stage 1" -and $help.StdOut -match "虚弱" -and $help.StdOut -match "吃生肉" -and $help.StdOut -match "饥饿肉压" -and $help.StdOut -match "158 列 x 52 行") "--help 标题与说明更新为 v4 Stage 1（饥饿/虚弱/吃生肉/饥饿肉压/158x52）"
+Check ($help.StdOut -match "v4 Stage 2" -and $help.StdOut -match "alpha=2\.0" -and $help.StdOut -match "免疫饥饿虚弱" -and $help.StdOut -match "吃生肉" -and $help.StdOut -match "158 列 x 52 行") "--help 标题与说明更新为 v4 Stage 2（alpha=2.0/猎人免疫饥饿虚弱/吃生肉2x/158x52）"
 
 # ===========================================================================
 Write-Section "8. v4 核心反馈闭环 E2E：seed7 600 tick 无任何按键/手动注入（全 '.' 脚本）"
@@ -738,7 +742,9 @@ for ($i = 1; $i -lt $eRows.Count; $i++) {
                 $eaters += ($j + 1)
                 $res = $r.Res[$j]; $cond = $r.Sat[$j]
                 $inside = ($res.X -ge 20 -and $res.X -le 29 -and $res.Y -ge 20 -and $res.Y -le 29)
-                if (($cond.Sat - $p.Sat[$j].Sat) -ne 5 -or (-not $inside) -or ($res.State -ne 'Idle' -and $res.State -ne 'Rest') -or $cond.EatCd -ne 4) { $eatAllOk = $false; $eatWhy = "tick=$($r.Tick) #$($j+1) from=$($p.Sat[$j].Sat) to=$($cond.Sat) state=$($res.State) pos=($($res.X),$($res.Y)) eatCd=$($cond.EatCd)" }
+                $expGain = $(if ($j -eq 2) { 10 } else { 5 })
+                $diffSat = $cond.Sat - $p.Sat[$j].Sat
+                if ($diffSat -lt 1 -or $diffSat -gt $expGain -or (-not $inside) -or ($res.State -ne 'Idle' -and $res.State -ne 'Rest') -or $cond.EatCd -ne 4) { $eatAllOk = $false; $eatWhy = "tick=$($r.Tick) #$($j+1) from=$($p.Sat[$j].Sat) to=$($cond.Sat) expGain=$expGain state=$($res.State) pos=($($res.X),$($res.Y)) eatCd=$($cond.EatCd)" }
             }
         }
         if ($eaters.Count -ne $deltaOut) { $eatAllOk = $false; $eatWhy = "tick=$($r.Tick) deltaOut=$deltaOut eaters=$($eaters.Count)" }
@@ -765,8 +771,8 @@ if ($null -ne $dropRow) {
     $dropOutDelta = $dropRow.MeatOut - $dropPrev.MeatOut
     for ($j = 0; $j -lt 4; $j++) { if ($dropRow.Sat[$j].Sat -gt $dropPrev.Sat[$j].Sat) { $dropSatRise++ } }
 }
-Check ($null -ne $dropRow -and $dropRow.Tick -eq 347 -and $dropRow.Tick -gt $firstPressTick -and $dropRow.Press[1] -eq 66 -and $dropRow.HungerMeat -eq 66 -and $dropRow.ManualMeat -eq 0 -and $dropPrev.Press[1] -eq 100) "E2E[7a] 肉压从峰值回落：dropTick=$($dropRow.Tick)>triggeredTick，combined 100->66、hungerMeat 100->66、manual=0（实测回落点）" "dropTick=$($dropRow.Tick) dropPressure=$($dropRow.Press[1]) prev=$($dropPrev.Press[1]) hunger=$($dropRow.HungerMeat)"
-Check ($dropOutDelta -eq 3 -and $dropRow.MeatOut -eq 4 -and $dropPrevOut -eq 1 -and $dropSatRise -eq 3 -and $dropRow.MeatIn -eq 4) "E2E[7b] 回落同 tick 由吃肉触发：tick347 meatOut 1->4（+3）、meatIn 1->4、3 名居民饱食上升；进食降压与需求重算同 tick 生效" "prevOut=$dropPrevOut out=$($dropRow.MeatOut) delta=$dropOutDelta satRise=$dropSatRise"
+Check ($null -ne $dropRow -and $dropRow.Tick -eq 302 -and $dropRow.Tick -gt $firstPressTick -and $dropRow.Press[1] -eq 83 -and $dropRow.HungerMeat -eq 83 -and $dropRow.ManualMeat -eq 0 -and $dropPrev.Press[1] -eq 100) "E2E[7a] 肉压从峰值回落：dropTick=$($dropRow.Tick)>triggeredTick，combined 100->83、hungerMeat 100->83、manual=0（猎人 2x 上报使首块肉即刻降压）" "dropTick=$($dropRow.Tick) dropPressure=$($dropRow.Press[1]) prev=$($dropPrev.Press[1]) hunger=$($dropRow.HungerMeat)"
+Check ($dropOutDelta -eq 1 -and $dropRow.MeatOut -eq 1 -and $dropPrevOut -eq 0 -and $dropSatRise -eq 1 -and $dropRow.MeatIn -eq 1) "E2E[7b] 回落同 tick 由吃肉触发：tick302 meatOut 0->1（+1）、meatIn 0->1、#1 饱食上升 80->85；进食降压与需求重算同 tick 生效" "prevOut=$dropPrevOut out=$($dropRow.MeatOut) delta=$dropOutDelta satRise=$dropSatRise"
 
 $eFinal = $eRows[599]
 $finalFp = Get-Fingerprint $eOut
@@ -781,9 +787,20 @@ if ($eCardsOk) {
 }
 Check $eCardsOk "E2E[终态] 居民摘要：猎人#3 野外 Return 背肉2/3 饱食20/血量100健康；#1/#2/#4 在巢 Idle；饱食 95/80/20/70、血量均100、虚弱均否" "cards=$(($eCards | ForEach-Object { "#$($_.Index) $($_.State) ($($_.X),$($_.Y)) $($_.Carry) sat$($_.Satiety) hp$($_.Hp) weak$($_.Weak)" }) -join ' | ')"
 Check ($eRows[599].Res[2].State -eq 'Return' -and $eRows[599].Res[2].Carry -eq 'Meat' -and $eRows[599].Res[2].CarryN -eq 2 -and $eRows[599].Res[2].CarryCap -eq 3 -and $eRows[599].Sat[2].Sat -eq 20 -and $eRows[599].Sat[2].Hp -eq 100) "E2E[终态] trace 末行猎人 #3：Return 背 Meat 2/3、sat20/hp100/weak0；与摘要一致" "t600 #3 $($eFinal.Res[2].State) ($($eFinal.Res[2].X),$($eFinal.Res[2].Y)) $($eFinal.Res[2].Carry) $($eFinal.Res[2].CarryN)/$($eFinal.Res[2].CarryCap) sat=$($eFinal.Sat[2].Sat) hp=$($eFinal.Sat[2].Hp)"
-$eFinalExpected = "406076a7643a589c"
+$eFinalExpected = "861bfa5645444b02"
 Check ($finalFp -eq $eFinalExpected -and $finalFp -eq $eFinal.Hash -and $finalFp -eq $lf1) "E2E[终态] 最终状态指纹=$finalFp（实测 seed7 无输入600tick = $eFinalExpected，与长程确定性一致）" "summary=$finalFp trace=$($eFinal.Hash) long=$lf1"
 Test-V4Ledger $eOut "闭环E2E600终态"
+
+# ===========================================================================
+Write-Section "9. v4 Stage 2 专测：猎人 1000 tick 免疫饥饿虚弱 + 伐木工 alpha=2.0 野外饥饿自主回巢"
+# ===========================================================================
+$s2Long = Run-Game @("--seed","7","--frames","100","--speed","10","--turbo","--plain","--view","10x6","--script",("." * 1000))
+$s2Out = $s2Long.StdOut
+Check ($s2Long.ExitCode -eq 0 -and (Get-Fingerprint $s2Out) -eq "b167bf7f878072db") "Stage 2 1000 tick 确定性：退出码0，指纹=b167bf7f878072db" (Get-Fingerprint $s2Out)
+Test-V4Ledger $s2Out "Stage2长跑1000"
+Check ((Get-SummaryInt $s2Out "累计交肉") -eq 29 -and (Get-SummaryInt $s2Out "累计吃肉") -eq 29 -and (Get-SummaryInt $s2Out "上报虚弱") -eq 0) "Stage 2 1000 tick：猎人不饿弱持续供给，交29=吃29，全员0虚弱"
+Check ($s2Out -match "居民 #3 .*猎人 #3 .*饱食=0/100 血量=100/100 虚弱=否") "Stage 2 1000 tick：猎人 sat=0 但免疫虚弱、血量恒 100/100"
+Check ($weak.StdOut -match "居民 #2 .*伐木工 #2 .*状态=Return 背负=None 0/1 .*手持=Harvest \[伐木\] beta=1\.000 \[野外-沿用旧令\] 饱食=15/100 血量=100/100 虚弱=否") "Stage 2 α 抗命实测：连续催木下伐木工 #2 野外空手 sat=15 时 α 压过满压 β 主动切 Return 回据点吃饭"
 Write-Host ([Environment]::NewLine + "  [E2E-METRICS] triggeredTick=$firstPressTick peakMeatPressure=$peak firstDeliveryTick=$($firstIn.Tick) firstEatTick=$($ev302.Tick) dropTick=$($dropRow.Tick) dropFrom=$($dropPrev.Press[1]) dropTo=$($dropRow.Press[1]) delivered=$finalIn eaten=$finalOut finalManual=$($eFinal.ManualMeat) finalHunger=$($eFinal.HungerMeat) finalCombined=$($eFinal.Press[1]) finalHungryReports=$($eFinal.Hungry) finalFingerprint=$finalFp") -ForegroundColor Yellow
 Write-Host "  [STOP-METRICS] stop0(40): t40 manual=$($s0Stop.ManualMeat) press=$($s0Stop.Press -join '/'); late t47 stock=$($s0Late.Meat) in=$($s0Late.MeatIn) manual=$($s0Late.ManualMeat); rebound t$($s0Rise.Tick) manual=$($s0Rise.ManualMeat) final t100 manual=$((Get-SummaryInt $s0Out '手动肉压')) combined=$((Get-SummaryInt $s0Out '肉类压力')); stopS(160): t160 manual=$($sStop.ManualMeat) hunger=$($sStop.HungerMeat) press=$($sStop.Press -join '/'); rebound t$($sMeatRise.Tick) manual=$($sMeatRise.ManualMeat) hunger=$($sMeatRise.HungerMeat); final t200 manual=$((Get-SummaryInt $sSOut '手动肉压')) hunger=$((Get-SummaryInt $sSOut '饥饿肉压')) combined=$((Get-SummaryInt $sSOut '肉类压力'))" -ForegroundColor Yellow
 

@@ -13,14 +13,6 @@
 #include "fingerprint.h"
 
 namespace tk {
-namespace {
-
-// 四方向固定顺序：上、下、左、右。寻路的破平与洪水填充都按这个顺序读。
-constexpr Vec2 kDirs[4] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
-
-bool blocksSight(Tile t) { return t == Tile::Wall || t == Tile::Ore; }
-
-}  // namespace
 
 GameMap::GameMap(int width, int height)
     // 下限 5x5：再小的话"边框 + 出生区留空"就把地图填满了。
@@ -275,7 +267,7 @@ std::vector<char> GameMap::reachableFrom(const Vec2& from) const {
     while (!frontier.empty()) {
         const Vec2 cur = frontier.front();
         frontier.pop();
-        for (const Vec2& d : kDirs) {
+        for (const Vec2& d : kCardinalDirs) {
             const Vec2 next = cur + d;
             if (!inBounds(next) || reachable[index(next)]) continue;
             if (!isWalkable(next)) continue;
@@ -306,7 +298,7 @@ void GameMap::replaceOre(const Vec2& spawn, const MapConfig& cfg, Rng& rng) {
             const Vec2 p{x, y};
             if (tiles_[index(p)] != Tile::Wall) continue;
             bool touchesWalkable = false;
-            for (const Vec2& d : kDirs) {
+            for (const Vec2& d : kCardinalDirs) {
                 const Vec2 q = p + d;
                 if (inBounds(q) && reachable[index(q)]) {
                     touchesWalkable = true;
@@ -483,13 +475,8 @@ std::vector<Vec2> GameMap::walkableTiles() const {
 // ---------------------------------------------------------------------------
 // 寻路：四方向 Dijkstra（固定方向顺序 + 稳定优先队列破平）
 //
-// 默认重载等价于每格代价为 1 的等权最短路。加权重载由调用方传入自己的
-// 地形代价函数；地图只判断客观可通行性，不知道谁在走。
+// 由调用方传入地形代价函数；地图只判断客观可通行性，不知道谁在走。
 // ---------------------------------------------------------------------------
-std::vector<Vec2> GameMap::findPath(const Vec2& from, const Vec2& to) const {
-    return findPath(from, to, [](const Vec2&) { return 1; });
-}
-
 std::vector<Vec2> GameMap::findPath(const Vec2& from, const Vec2& to,
                                     const TileCostFn& tileCostFn) const {
     std::vector<Vec2> path;
@@ -526,7 +513,7 @@ std::vector<Vec2> GameMap::findPath(const Vec2& from, const Vec2& to,
         if (cur.dist != dist[curIndex]) continue;  // 过期堆项
         if (cur.index == goal) break;
 
-        for (const Vec2& d : kDirs) {
+        for (const Vec2& d : kCardinalDirs) {
             const Vec2 next = fromIndex(curIndex) + d;
             if (!inBounds(next) || !isWalkable(next)) continue;
             const int stepCost = tileCostFn(next);
@@ -551,41 +538,6 @@ std::vector<Vec2> GameMap::findPath(const Vec2& from, const Vec2& to,
     }
     std::reverse(path.begin(), path.end());
     return path;
-}
-
-// ---------------------------------------------------------------------------
-// 视线：Bresenham 直线采样。山体与矿脉挡视线；平地与水面不挡。
-// 起点自身不算遮挡。
-// ---------------------------------------------------------------------------
-bool GameMap::hasLineOfSight(const Vec2& a, const Vec2& b) const {
-    int x0 = a.x;
-    int y0 = a.y;
-    const int x1 = b.x;
-    const int y1 = b.y;
-
-    const int dx = std::abs(x1 - x0);
-    const int dy = -std::abs(y1 - y0);
-    const int sx = x0 < x1 ? 1 : -1;
-    const int sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-
-    for (;;) {
-        if (!(x0 == a.x && y0 == a.y)) {
-            if (blocksSight(at(Vec2{x0, y0}))) return false;
-        }
-        if (x0 == x1 && y0 == y1) break;
-
-        const int e2 = 2 * err;
-        if (e2 >= dy) {
-            err += dy;
-            x0 += sx;
-        }
-        if (e2 <= dx) {
-            err += dx;
-            y0 += sy;
-        }
-    }
-    return true;
 }
 
 }  // namespace tk

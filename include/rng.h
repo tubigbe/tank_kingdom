@@ -37,7 +37,7 @@ namespace tk {
 class Rng {
 public:
     // explicit：不接受 Rng r = 42; 这种隐式转换
-    explicit Rng(std::uint32_t seed) : engine_(seed) {}
+    explicit Rng(std::uint32_t seed) : engine_(seed), seed_(seed) {}
 
     // 闭区间 [lo, hi] 上的均匀整数。
     // 用「拒绝采样」消掉取模偏差：如果直接写 lo + engine() % span，

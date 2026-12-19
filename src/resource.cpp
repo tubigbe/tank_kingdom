@@ -23,8 +23,6 @@ constexpr std::array<ResourceInfo, kResourceTypeCount> kResourceTable = {{
     {"Chicken",   'k',   Color::BrightYellow,   10,     1,     0,      8},
 }};
 
-constexpr Vec2 kNeighborDirs[4] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
-
 std::size_t indexOf(ResourceType type) { return static_cast<std::size_t>(type); }
 
 bool validType(ResourceType type) {
@@ -52,6 +50,22 @@ Resource ResourceField::makeResource(ResourceType type, const Vec2& position, Sp
     return r;
 }
 
+std::vector<Vec2> ResourceField::collectEmptyFloor(const GameMap& map) const {
+    std::vector<Vec2> candidates;
+    for (const Vec2& p : map.walkableTiles()) {
+        if (map.at(p) != Tile::Floor) continue;   // 只落普通平地
+        if (at(p) != nullptr) continue;           // 世界实体层互斥
+        candidates.push_back(p);
+    }
+    return candidates;
+}
+
+bool ResourceField::isTooClose(const Vec2& p, int spacing) const {
+    return std::any_of(resources_.begin(), resources_.end(), [&](const Resource& r) {
+        return manhattan(r.position, p) < spacing;
+    });
+}
+
 // ---------------------------------------------------------------------------
 // 开局自然生成：只落 Floor + 世界实体不重叠；完全不管据点。
 // ---------------------------------------------------------------------------
@@ -66,25 +80,14 @@ void ResourceField::spawn(const GameMap& map, const ResourceConfig& cfg, Rng& rn
         const int want = std::min(std::max(0, rule.initialCount), std::max(0, rule.naturalCap));
         if (want <= 0) continue;
 
-        std::vector<Vec2> candidates;
-        for (const Vec2& p : map.walkableTiles()) {
-            if (map.at(p) != Tile::Floor) continue;   // 只落普通平地
-            if (at(p) != nullptr) continue;           // 世界实体层互斥
-            candidates.push_back(p);
-        }
+        std::vector<Vec2> candidates = collectEmptyFloor(map);
         rng.shuffle(candidates);
 
         const int spacing = std::max(0, rule.minSpacing);
-        auto tooClose = [&](const Vec2& p) {
-            return std::any_of(resources_.begin(), resources_.end(), [&](const Resource& r) {
-                return manhattan(r.position, p) < spacing;
-            });
-        };
-
         int placed = 0;
         for (const Vec2& p : candidates) {
             if (placed >= want) break;
-            if (tooClose(p)) continue;
+            if (isTooClose(p, spacing)) continue;
             resources_.push_back(makeResource(type, p, SpawnOrigin::Natural));
             ++placed;
         }
@@ -96,12 +99,6 @@ void ResourceField::spawn(const GameMap& map, const ResourceConfig& cfg, Rng& rn
             ++placed;
         }
     }
-}
-
-void ResourceField::spawn(const GameMap& map, const KingdomBase& /*base*/, const ResourceConfig& cfg,
-                          Rng& rng) {
-    // 旧签名兼容：据点层与世界生态层已解耦，base 不参与任何生成判定。
-    spawn(map, cfg, rng);
 }
 
 bool ResourceField::add(ResourceType type, const Vec2& position, SpawnOrigin origin) {
@@ -135,32 +132,15 @@ void ResourceField::tickRespawn(const GameMap& map, const ResourceConfig& cfg, R
     }
 }
 
-void ResourceField::tickRespawn(const GameMap& map, const KingdomBase& /*base*/,
-                                const ResourceConfig& cfg, Rng& rng) {
-    tickRespawn(map, cfg, rng);
-}
-
 bool ResourceField::spawnNaturalOne(const GameMap& map, const ResourceConfig& cfg,
                                     ResourceType type, Rng& rng) {
-    std::vector<Vec2> candidates;
-    for (const Vec2& p : map.walkableTiles()) {
-        if (map.at(p) != Tile::Floor) continue;
-        if (at(p) != nullptr) continue;
-        candidates.push_back(p);
-    }
+    std::vector<Vec2> candidates = collectEmptyFloor(map);
     if (candidates.empty()) return false;
 
     rng.shuffle(candidates);
     const int spacing = std::max(0, cfg.of(static_cast<int>(type)).minSpacing);
     for (const Vec2& p : candidates) {
-        bool tooClose = false;
-        for (const Resource& r : resources_) {
-            if (manhattan(r.position, p) < spacing) {
-                tooClose = true;
-                break;
-            }
-        }
-        if (tooClose) continue;
+        if (isTooClose(p, spacing)) continue;
         resources_.push_back(makeResource(type, p, SpawnOrigin::Natural));
         return true;
     }
@@ -185,7 +165,7 @@ void ResourceField::tickWander(const GameMap& map, Rng& rng) {
         std::vector<Vec2> choices;
         choices.reserve(5);
         choices.push_back(r.position);  // 允许不动
-        for (const Vec2& d : kNeighborDirs) {
+        for (const Vec2& d : kCardinalDirs) {
             const Vec2 next = r.position + d;
             if (map.at(next) != Tile::Floor) continue;  // 不进墙/水/矿/越界
             if (at(next) != nullptr) continue;          // 不与其他世界实体重叠
@@ -212,10 +192,6 @@ int ResourceField::countType(ResourceType type) const {
                                           [&](const Resource& r) { return r.type == type; }));
 }
 
-int ResourceField::respawnTimerTicks(ResourceType type) const {
-    return validType(type) ? respawnTimers_[indexOf(type)] : 0;
-}
-
 const Resource* ResourceField::at(const Vec2& p) const {
     for (const Resource& r : resources_) {
         if (r.position == p) return &r;
@@ -229,40 +205,6 @@ const Resource* ResourceField::findById(std::uint64_t id) const {
         if (r.id == id) return &r;
     }
     return nullptr;
-}
-
-const Resource* ResourceField::nearestOf(const Vec2& from, ResourceType type) const {
-    const Resource* best = nullptr;
-    int bestDist = 0;
-    for (const Resource& r : resources_) {
-        if (r.type != type) continue;
-        const int d = manhattan(r.position, from);
-        if (best == nullptr || d < bestDist) {
-            best = &r;
-            bestDist = d;
-        }
-    }
-    return best;
-}
-
-const Resource* ResourceField::nearestOf(const Vec2& from, ResourceType type,
-                                         const std::vector<Vec2>& excluded) const {
-    const Resource* best = nullptr;
-    int bestDist = 0;
-    for (const Resource& r : resources_) {
-        if (r.type != type) continue;
-        if (std::find(excluded.begin(), excluded.end(), r.position) != excluded.end()) continue;
-        const int d = manhattan(r.position, from);
-        if (best == nullptr || d < bestDist) {
-            best = &r;
-            bestDist = d;
-        }
-    }
-    return best;
-}
-
-const Resource* ResourceField::nearest(const Vec2& from) const {
-    return nearestOf(from, ResourceType::Tree);
 }
 
 bool ResourceField::removeAt(const Vec2& p) {

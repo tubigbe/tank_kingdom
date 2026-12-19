@@ -1,5 +1,5 @@
 // ============================================================================
-// contract.h —— 层与层之间的契约（v4 Stage 1）
+// contract.h —— 层与层之间的契约（v4 Stage 2）
 // ----------------------------------------------------------------------------
 // 王国层 ──KingdomDemand{木/肉/铁压力}──▶ 群体层 ──GroupOrder{任务,权重,契合度}──▶ 个体层
 //   ▲                                                                              │
@@ -45,7 +45,7 @@ enum class ResidentState {
     Idle,    // 待命：在据点内站着不动
     Work,    // 工作：按职业伐木 / 狩猎 / 采矿（河里半速）
     Return,  // 返回：回到 10x10 据点内未被占用的空格，踏入即交货
-    Rest,    // 休息：保留给后续 α 阶梯（当前不参与最优选择）
+    Rest,    // 休息：在据点内进食/回血休养（v4 Stage 2 随 α 启用）
 };
 
 // 顺序必须与群体层 kFitTable 的列顺序一致：Idle, Work, Return, Rest。
@@ -102,9 +102,10 @@ struct ActionResult {
     bool oreDepleted = false; // 本 tick 的挖掘使该矿脉格储量归零并变为 Floor
 
     // ---- v4 生理契约 ----
-    bool requestEatMeat = false;  // 本 tick 在据点内请求消费 1 块肉；内核 ⑥ 权威扣 game.meat
-    bool enteredWeakened = false; // 本 tick 刚进入虚弱（satiety 首次跌到 0）
-    bool tookStarveDamage = false;// 本 tick 虚弱扣血确实扣掉了 hp（到 minHpFloor 后不再置真）
+    bool requestEatMeat = false;   // 本 tick 在据点内请求消费 1 块肉；内核 ⑥ 权威扣 game.meat
+    bool enteredWeakened = false;  // 本 tick 刚进入虚弱（satiety 首次跌到 0；免疫职业不触发）
+    bool tookStarveDamage = false; // 本 tick 虚弱扣血确实扣掉了 hp（到 minHpFloor 后不再置真）
+    bool healedInRest = false;     // 本 tick 在据点 Rest 态恢复了血量
 };
 
 // ===========================================================================
@@ -112,6 +113,8 @@ struct ActionResult {
 // ---------------------------------------------------------------------------
 // 王国只认这份“居民回到据点亲口报上来”的副本；野外状态绝不上报，
 // 所以王国不会心灵感应野外个体的饱食度，反之野外个体也沿用旧令、不接最新命令。
+// meatSatietyRestore 由个体按自身职业特质填写（如猎人 10、其余 5），
+// 使王国无需依赖 ResidentRole 就能准确估算需肉块数（保持单向依赖）。
 struct ResidentStatusReport {
     std::uint64_t residentId = 0;
     int satiety = 0;
@@ -119,6 +122,7 @@ struct ResidentStatusReport {
     int hp = 0;
     int maxHp = 0;
     bool weakened = false;
+    int meatSatietyRestore = 0;  // 0 时由王国回退到 ResidentConfig::meatSatietyRestore
 };
 
 }  // namespace tk

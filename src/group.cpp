@@ -64,10 +64,6 @@ double GroupOrder::fit(ResidentState state) const {
     return kFitTable[row][col];
 }
 
-void KingdomGroup::reset() {
-    for (const char*& reason : reasons_) reason = nullptr;
-}
-
 GroupOrder KingdomGroup::buildOrder(const KingdomDemand& demand, const GroupConfig& cfg,
                                     GroupTask duty) const {
     // Standby 不是干活任务：调用方若误传则按木材处理。
@@ -77,29 +73,11 @@ GroupOrder KingdomGroup::buildOrder(const KingdomDemand& demand, const GroupConf
     if (pressure > 0 && pressure >= cfg.harvestPressureThreshold) {
         order.task = activeDuty;
         order.weight = clamp01(static_cast<double>(pressure) / 100.0);
-        switch (activeDuty) {
-            case GroupTask::Harvest: reasons_[taskIndex(activeDuty)] = "有木材缺口，按木压力比例派伐木"; break;
-            case GroupTask::Hunt: reasons_[taskIndex(activeDuty)] = "有肉类缺口，按肉压力比例派狩猎"; break;
-            case GroupTask::Mine: reasons_[taskIndex(activeDuty)] = "有铁矿缺口，按铁压力比例派采矿"; break;
-            case GroupTask::Standby: break;
-        }
     } else {
         order.task = GroupTask::Standby;
         order.weight = 1.0;
-        switch (activeDuty) {
-            case GroupTask::Harvest: reasons_[taskIndex(activeDuty)] = "无木材缺口，伐木工待命并返回据点"; break;
-            case GroupTask::Hunt: reasons_[taskIndex(activeDuty)] = "无肉类缺口，猎人待命并返回据点"; break;
-            case GroupTask::Mine: reasons_[taskIndex(activeDuty)] = "无铁矿缺口，矿工待命并返回据点"; break;
-            case GroupTask::Standby: break;
-        }
     }
     return order;
-}
-
-const char* KingdomGroup::lastReason(GroupTask duty) const {
-    const std::size_t row = taskIndex(duty);
-    if (row >= 4 || reasons_[row] == nullptr) return "";
-    return reasons_[row];
 }
 
 }  // namespace tk

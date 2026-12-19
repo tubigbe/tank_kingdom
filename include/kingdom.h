@@ -73,12 +73,9 @@ public:
     int target(CarryResource resource) const;
 
     int batchSize(CarryResource resource) const;
-    int orderBatchSize() const { return batchSize(CarryResource::Wood); }  // 旧面板兼容
     int deficit(CarryResource resource, int currentStock) const;
-    int deficit(int currentWood) const { return deficit(CarryResource::Wood, currentWood); }
 
     const KingdomBase& base() const { return base_; }
-    const char* sourceLabel() const { return source_; }
     std::uint64_t manualInjections() const { return injections_; }
 
     // 全部行为状态进指纹：据点几何、三套目标/批大小、三压力、
@@ -92,12 +89,12 @@ private:
     };
     static std::size_t slotOf(CarryResource resource);
     void refreshBatchSizes(const KingdomConfig& cfg);
+    void requestBatch(CarryResource resource, int currentStock, const KingdomConfig& cfg);
     void recalcPressure(CarryResource resource, int currentStock, const KingdomConfig& cfg);
 
     KingdomDemand demand_{};
     std::array<TargetPlan, 3> plans_{};  // Wood, Meat, Iron
     KingdomBase base_{};
-    const char* source_ = "尚未下达需求";
     std::uint64_t injections_ = 0;
 
     // ---- v4：全部进指纹 ----

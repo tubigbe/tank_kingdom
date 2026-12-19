@@ -52,7 +52,6 @@ public:
 
     int width() const { return width_; }
     int height() const { return height_; }
-    std::size_t tileCount() const { return tiles_.size(); }
 
     bool inBounds(const Vec2& p) const;
     Tile at(const Vec2& p) const;
@@ -76,11 +75,8 @@ public:
     int mineOreAt(const Vec2& p, int yieldAmount);
     int oreYieldPerMine() const { return oreYieldPerMine_; }
 
-    std::vector<Vec2> findPath(const Vec2& from, const Vec2& to) const;
     std::vector<Vec2> findPath(const Vec2& from, const Vec2& to,
                                const TileCostFn& tileCostFn) const;
-
-    bool hasLineOfSight(const Vec2& a, const Vec2& b) const;
 
     // 全部地形与每格剩余储量/生成参数进指纹。
     void mixInto(Fingerprint& fp) const;

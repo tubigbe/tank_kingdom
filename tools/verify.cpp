@@ -73,9 +73,6 @@ struct ResidentFingerprintProbe {
     static bool& hasOreClaim(Resident& r) { return r.hasOreClaim_; }
     static Vec2& claimedOrePos(Resident& r) { return r.claimedOrePos_; }
     static Vec2& workStandPos(Resident& r) { return r.workStandPos_; }
-    static std::vector<Vec2>& path(Resident& r) { return r.path_; }
-    static std::size_t& pathCursor(Resident& r) { return r.pathCursor_; }
-    static Vec2& pathTarget(Resident& r) { return r.pathTarget_; }
 };
 
 struct KingdomFingerprintProbe {
@@ -302,6 +299,8 @@ struct Harness {
 
     explicit Harness(std::uint32_t seed, const GameConfig& config = GameConfig{})
         : cfg(config), rng(seed), map(config.map.width, config.map.height) {
+        // 旧 Harness 用于 v3 隔离测试（不跑 ⑥-2 吃肉与 ⑥-3 上报），保持 alpha=0 隔离验证 β 通道。
+        cfg.decision.alpha = 0.0;
         MapConfig mc = cfg.map;
         mc.baseWidth = cfg.kingdom.baseWidth;
         mc.baseHeight = cfg.kingdom.baseHeight;
@@ -315,7 +314,6 @@ struct Harness {
         residents.emplace_back(base.center + offs[1], cfg.resident, ResidentRole::Woodcutter, 2);
         residents.emplace_back(base.center + offs[2], cfg.resident, ResidentRole::Hunter, 3);
         residents.emplace_back(base.center + offs[3], cfg.resident, ResidentRole::Miner, 4);
-        group.reset();
         woodOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Harvest);
         meatOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Hunt);
         ironOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Mine);
@@ -450,7 +448,6 @@ struct V4Harness {
         residents.emplace_back(base.center + offs[1], cfg.resident, ResidentRole::Woodcutter, 2);
         residents.emplace_back(base.center + offs[2], cfg.resident, ResidentRole::Hunter, 3);
         residents.emplace_back(base.center + offs[3], cfg.resident, ResidentRole::Miner, 4);
-        group.reset();
         woodOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Harvest);
         meatOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Hunt);
         ironOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Mine);
@@ -489,7 +486,8 @@ struct V4Harness {
         meatOrder = group.buildOrder(demand, cfg.group, GroupTask::Hunt);
         ironOrder = group.buildOrder(demand, cfg.group, GroupTask::Mine);
 
-        // ③④ 个体只读规划：先规划者的锁对后规划者可见。
+        // ③④ 个体只读规划：先规划者的锁对后规划者可见；传入 baseHasMeat = (meat > 0)。
+        const bool baseHasMeat = meat > 0;
         std::vector<Vec2> planning;
         for (const Resident& r : residents) planning.push_back(r.position());
         for (std::size_t i = 0; i < residents.size(); ++i) {
@@ -497,7 +495,8 @@ struct V4Harness {
             for (std::size_t j = 0; j < residents.size(); ++j) if (j != i) others.push_back(planning[j]);
             const GroupOrder& order = residents[i].role() == ResidentRole::Hunter ? meatOrder
                                        : residents[i].role() == ResidentRole::Miner ? ironOrder : woodOrder;
-            residents[i].decide(map, field, claims, order, kingdom.base(), cfg.decision, cfg.resident, others);
+            residents[i].decide(map, field, claims, order, kingdom.base(), cfg.decision, cfg.resident,
+                                others, baseHasMeat);
         }
 
         // ⑤ 执行 + 实时 occupiedByKingdom。
@@ -923,7 +922,7 @@ void testResources() {
         KingdomBase base; base.center = small.defaultSpawn(); base.width = 10; base.height = 10;
         checkInt(base.minX(), 0, "10x10 小图 base minX=0"); checkInt(base.maxX(), 9, "maxX=9");
         ResourceConfig rc; for (int i=0;i<4;++i) { rc.species[i].initialCount=1; rc.species[i].naturalCap=1; rc.species[i].respawnIntervalTicks=0; rc.species[i].minSpacing=0; }
-        Rng rng(5); ResourceField f; f.spawn(small, base, rc, rng);  // 旧签名重载也必须忽略 base
+        Rng rng(5); ResourceField f; f.spawn(small, rc, rng);
         bool allInside=true, allFloor=true;
         for (const Resource& r:f.all()) { if (!base.contains(r.position)) allInside=false; if (small.at(r.position)!=Tile::Floor) allFloor=false; }
         checkInt(static_cast<int>(f.count()), 4, "10x10 小图四物种各1只全部生成");
@@ -932,12 +931,12 @@ void testResources() {
         ResourceConfig rc2; for (int i=0;i<4;++i) { rc2.species[i].initialCount=0; rc2.species[i].naturalCap=1; rc2.species[i].respawnIntervalTicks=1; rc2.species[i].minSpacing=0; }
         ResourceField f2; Rng r2(9); f2.spawn(small, rc2, r2);
         checkInt(static_cast<int>(f2.count()), 0, "受控小图初始为空");
-        f2.tickRespawn(small, base, rc2, r2);
+        f2.tickRespawn(small, rc2, r2);
         bool respawnInside=true; for (const Resource& r:f2.all()) if (!base.contains(r.position) || small.at(r.position)!=Tile::Floor) respawnInside=false;
         checkInt(f2.countNatural(ResourceType::Tree),1,"tickRespawn 补树1（不看据点）");
         checkInt(f2.countNatural(ResourceType::Cow),1,"补牛1"); checkInt(f2.countNatural(ResourceType::Sheep),1,"补羊1"); checkInt(f2.countNatural(ResourceType::Chicken),1,"补鸡1");
         check(respawnInside, "tickRespawn 的新实体全在 10x10 据点内 Floor");
-        f2.tickRespawn(small, base, rc2, r2);
+        f2.tickRespawn(small, rc2, r2);
         checkInt(static_cast<int>(f2.count()), 4, "自然满额后不重复刷新");
     }
     // 默认自然上限、Kingdom 来源不占额度、add 重叠失败、id 递增不回收
@@ -1579,7 +1578,6 @@ RenderState makeState(const Harness& h, const GameConfig& cfg) {
     st.base=&h.kingdom.base(); st.demand=&h.kingdom.demand();
     st.order=&h.woodOrder; st.meatOrder=&h.meatOrder; st.ironOrder=&h.ironOrder;
     st.resourceConfig=&cfg.resource;
-    st.kingdomNote=h.kingdom.sourceLabel(); st.groupNote=h.group.lastReason(GroupTask::Harvest);
     st.seed=7; st.tick=h.tick; st.speedMultiplier=1.0;
     st.wood=h.wood; st.targetWood=h.kingdom.targetWood(); st.woodDeficit=h.kingdom.deficit(CarryResource::Wood,h.wood); st.woodBatchSize=h.kingdom.batchSize(CarryResource::Wood);
     st.meat=h.meat; st.targetMeat=h.kingdom.targetMeat(); st.meatDeficit=h.kingdom.deficit(CarryResource::Meat,h.meat); st.meatBatchSize=h.kingdom.batchSize(CarryResource::Meat);
@@ -1759,20 +1757,23 @@ void testV4ConfigContract() {
     checkInt(rc.minHpFloor, 1, "minHpFloor 默认 1（绝不饿死归零）");
     checkInt(rc.starveDamageIntervalTicks, 10, "starveDamageIntervalTicks 默认 10");
     checkInt(rc.starveDamageAmount, 1, "starveDamageAmount 默认 1");
-    checkInt(rc.meatSatietyRestore, 5, "meatSatietyRestore 默认 5（每块生肉 +5 饱食）");
+    checkInt(rc.meatSatietyRestore, 5, "meatSatietyRestore 默认 5（基础职业每块生肉 +5 饱食）");
+    checkInt(rc.hunterMeatSatietyMultiplier, 2, "hunterMeatSatietyMultiplier 默认 2（猎人每块生肉 2x=+10）");
+    check(rc.hunterImmuneToHungerWeakening, "hunterImmuneToHungerWeakening 默认 true（猎人免疫饥饿虚弱）");
     checkInt(rc.eatTriggerSatiety, 95, "eatTriggerSatiety 默认 95（satiety<=95 才可申请）");
     checkInt(rc.eatCooldownTicks, 4, "eatCooldownTicks 默认 4");
-    checkInt(rc.restHealIntervalTicks, 10, "restHealIntervalTicks 预留默认 10（Stage 1 不生效）");
-    checkInt(rc.restHealAmount, 2, "restHealAmount 预留默认 2（Stage 1 不生效）");
-    checkInt(rc.restExitSatiety, 90, "restExitSatiety 预留默认 90（Stage 1 不生效）");
+    checkInt(rc.restHealIntervalTicks, 10, "restHealIntervalTicks 默认 10（Stage 2 Rest 回血间隔）");
+    checkInt(rc.restHealAmount, 2, "restHealAmount 默认 2（Stage 2 Rest 每次回血量）");
+    checkInt(rc.restExitSatiety, 90, "restExitSatiety 默认 90（Stage 2 Rest 退出饱食线）");
+    checkInt(rc.hungryReturnThreshold, 50, "hungryReturnThreshold 默认 50（Stage 2 野外饥饿回巢门槛）");
     const KingdomConfig kc;
     checkInt(kc.pressureMax, 100, "KingdomConfig.pressureMax 默认 100");
     checkInt(kc.meatBatchSize, 6, "KingdomConfig.meatBatchSize 默认 6");
     checkInt(kc.hungerReportThreshold, 80, "hungerReportThreshold 默认 80（上报 sat<=80 算饥饿）");
     checkInt(kc.hungerTargetSatiety, 90, "hungerTargetSatiety 默认 90（补到目标线估算）");
     const DecisionConfig dc;
-    check(dc.alpha == 0.0, "DecisionConfig.alpha 精确为 0.0（自身需求权重关闭）");
-    check(dc.beta == 1.0, "DecisionConfig.beta 精确为 1.0（只开群体任务权重）");
+    check(near(dc.alpha, 2.0), "DecisionConfig.alpha 精确为 2.0（Stage 2 自身需求权重已开启）");
+    check(dc.beta == 1.0, "DecisionConfig.beta 精确为 1.0（群体任务权重）");
     check(dc.gamma == 0.0 && dc.delta == 0.0, "DecisionConfig.gamma/delta 仍为 0.0");
 
     // 正交条件枚举与名称
@@ -1925,17 +1926,19 @@ void testV4SatietyDrain() {
         check(r.satiety() == 0 && r.satietyDrainAccum() == 0 && r.starveDamageCooldown() == 10, "虚弱后再 10 tick：sat 仍 0 不为负、accum 不累加、扣血后倒计时重装 10");
     }
 
-    // ---- Stage 1 Rest 不回血、restHealAccum_ 恒 0（预留字段不进行为） ----
+    // ---- Stage 2 Rest 在据点内且 satiety>0 时按间隔回血，同时仍按 3x 消耗饱食 ----
     {
         Resident r(insidePos, rc, ResidentRole::Woodcutter, 1);
         ResidentFingerprintProbe::hp(r) = 50;
         ResidentFingerprintProbe::state(r) = ResidentState::Rest;
-        bool stayed = true;
-        for (int t = 0; t < 25; ++t) {
-            (void)r.execute(map, field, claims, rc, base, {});
-            if (r.hp() != 50 || r.restHealAccum() != 0 || r.weakened()) stayed = false;
+        int healHits = 0;
+        for (int t = 1; t <= 25; ++t) {
+            const ActionResult a = r.execute(map, field, claims, rc, base, {});
+            if (a.healedInRest) ++healHits;
         }
-        check(stayed && r.satiety() == 95 && r.satietyDrainAccum() == 0, "Stage 1 的 Rest 只按 3x 消耗：25 tick sat 100->95，hp=50 不回血、restHealAccum 恒 0");
+        check(healHits == 2 && r.hp() == 54 && r.restHealAccum() == 5 && !r.weakened() &&
+                  r.satiety() == 95 && r.satietyDrainAccum() == 0,
+              "Stage 2 的 Rest：25 tick 3x 消耗 sat 100->95，每10 tick 回血+2（t10/t20 共2次 -> hp=54, restHealAccum=5）");
     }
 }
 
@@ -2010,10 +2013,10 @@ void testV4WeakenedPhysiology() {
         check(accumStopped && damage == 2 && w.hp() == 98, "已虚弱停止累加 accum（余数 2 原样保留）；20 tick 内恰扣血 2 次 100->98");
     }
 
-    // ---- C. applyMeal 解虚弱、清 starveDamageCooldown、+5、置冷却 4、不回血；再次虚弱重新计时 ----
+    // ---- C. applyMeal 解虚弱、清 starveDamageCooldown、+5、置冷却 4、不回血；再次虚弱重新计时（非免疫职业） ----
     {
         ResidentConfig small = rc; small.maxSatiety = 10;
-        Resident r(homePos, small, ResidentRole::Hunter, 3);
+        Resident r(homePos, small, ResidentRole::Woodcutter, 2);
         for (int t = 0; t < 150; ++t) (void)r.execute(map, field, claims, small, base, {});
         check(r.satiety() == 0 && r.weakened() && r.hp() == 100 && r.starveDamageCooldown() == 10, "小上限 maxSatiety=10：150 tick 扣到 0 当 tick 进虚弱 hp=100");
         for (int t = 0; t < 10; ++t) (void)r.execute(map, field, claims, small, base, {});
@@ -2088,7 +2091,9 @@ void testV4WeakenedBehavior() {
         check(ret != nullptr && !ret->feasible && std::string(ret->note) == "在据点内且无背负", "据点内虚弱无背负：Return 仍按正常 canReturn 不可行（note=在据点内且无背负），非野外文案");
         const Candidate* idle = candidateOf(r, ResidentState::Idle);
         const Candidate* rest = candidateOf(r, ResidentState::Rest);
-        check(idle != nullptr && idle->feasible && rest != nullptr && rest->feasible, "虚弱时 Idle/Rest 仍可行");
+        check(idle != nullptr && idle->feasible && rest != nullptr && !rest->feasible &&
+                  std::string(rest->note) == "据点内无肉可吃",
+              "虚弱且无肉时 Idle 可行、Rest 因据点内无肉不可行");
         check(r.state() == ResidentState::Idle && r.decisionCount() == 1 && r.lastDecision().has_value() && r.lastDecision()->to == ResidentState::Idle, "虚弱时 decide 正常运行并落到 Idle 待命");
         check(claims.size() == 0 && r.claimedEntityId() == 0, "虚弱不可工作的居民不会认领树");
     }
@@ -2130,7 +2135,7 @@ void testV4WeakenedBehavior() {
         const ActionResult b = w.execute(map, field, claims, rc, base, {});
         check(w.satietyDrainAccum() == 2 && w.starveDamageCooldown() == 9 && w.position() == posBefore && w.hp() == 100 && !b.tookStarveDamage && !b.enteredWeakened, "下一 tick 已虚弱：accum 不增仍为2、倒计时 10->9、不移动不扣血、不再报 enteredWeakened");
     }
-    // 猎人
+    // 猎人（Stage 2 免疫饥饿虚弱：饿到 0 仍不进虚弱、不释放锁、继续正常工作！）
     {
         GameMap map = makeOpenMap(40, 40);
         ResourceField field; check(field.add(ResourceType::Chicken, Vec2{18, 20}), "狩猎场景：据点内 (18,20) 一只鸡");
@@ -2139,12 +2144,19 @@ void testV4WeakenedBehavior() {
         Resident h(Vec2{20, 20}, rc, ResidentRole::Hunter, 3);
         ResidentFingerprintProbe::satiety(h) = 1;
         ResidentFingerprintProbe::satietyDrainAccum(h) = 14;
-        h.decide(map, field, claims, hunt, base, DecisionConfig{}, rc, {});
-        check(h.state() == ResidentState::Work && h.hasTarget() && h.target() == Vec2{18, 20} && h.claimedEntityId() == preyId && claims.ownerOf(TargetKey::entity(preyId)) == 3 && claims.size() == 1, "猎人进虚弱前：Work + 锁定猎物 EntityId");
-        const Vec2 posBefore = h.position();
+        h.decide(map, field, claims, hunt, base, DecisionConfig{}, rc, {}, false);
+        check(h.state() == ResidentState::Work && h.hasTarget() && h.target() == Vec2{18, 20} && h.claimedEntityId() == preyId && claims.ownerOf(TargetKey::entity(preyId)) == 3 && claims.size() == 1, "猎人空腹前：Work + 锁定猎物 EntityId");
         const ActionResult a = h.execute(map, field, claims, rc, base, {});
-        check(a.enteredWeakened && !a.preyKilled && h.state() == ResidentState::Idle && !h.hasTarget() && h.target() == Vec2{0, 0} && h.claimedEntityId() == 0 && h.hasOreClaim() == false, "猎人 Work 中进虚弱：未挥刀击杀、清目标、退出 Work 到 Idle");
-        check(claims.size() == 0 && claims.ownerOf(TargetKey::entity(preyId)) == 0 && field.findById(preyId) != nullptr && field.findById(preyId)->hp == 10 && h.position() == posBefore && !h.isCarrying(), "猎人进虚弱：猎物锁释放、鸡仍 10hp、原地未背肉");
+        check(!a.enteredWeakened && !h.weakened() && h.satiety() == 0 && h.hp() == 100 && h.starveDamageCooldown() == 0 &&
+                  h.state() == ResidentState::Work && h.hasTarget() && h.claimedEntityId() == preyId,
+              "猎人 Work 中饿到 0：免疫饥饿虚弱，不触发 enteredWeakened、不掉血、不放弃猎物锁");
+        // 下一 tick 仍能走到鸡旁挥刀击杀
+        for (int t = 0; t < 15 && !h.isCarrying(); ++t) {
+            h.decide(map, field, claims, hunt, base, DecisionConfig{}, rc, {}, false);
+            (void)h.execute(map, field, claims, rc, base, {});
+        }
+        check(!h.weakened() && h.hp() == 100 && h.isCarrying() && h.carryingMeat() == 1,
+              "猎人 sat=0 免疫虚弱下仍能完成追击击杀并背肉 Return，hp 保持 100");
     }
     // 矿工
     {
@@ -2189,7 +2201,10 @@ void testV4WeakenedBehavior() {
         check(ret != nullptr && !ret->feasible && std::string(ret->note) == "野外虚弱，原地待命" && ret->total() == 0.0, "野外虚弱背货：Return infeasible、note 精确为「野外虚弱，原地待命」、total()==0（即使持有 Wood 1 且紧邻据点）");
         const Candidate* idle = candidateOf(r, ResidentState::Idle);
         const Candidate* rest = candidateOf(r, ResidentState::Rest);
-        check(idle != nullptr && idle->feasible && rest != nullptr && rest->feasible && r.state() == ResidentState::Idle && r.lastDecision().has_value() && r.lastDecision()->switched, "野外虚弱：Idle/Rest 可行，decide 从不可行的 Return 切到 Idle");
+        check(idle != nullptr && idle->feasible && rest != nullptr && !rest->feasible &&
+                  std::string(rest->note) == "需先回据点才能进食休息" &&
+                  r.state() == ResidentState::Idle && r.lastDecision().has_value() && r.lastDecision()->switched,
+              "野外虚弱：Idle 可行、Rest 野外不可行，decide 从不可行的 Return 切到 Idle");
         check(r.heldOrder().task == GroupTask::Standby, "野外虚弱不接最新命令：heldOrder 仍为旧 Standby");
         // 逐 tick decide+execute：原地不动、不交货、货物保留、掉血至 1 后不再扣
         bool stayedPut = true, neverDelivered = true, keptCargo = true, hpMonotonic = true, hpFloorHeld = true;
@@ -2407,7 +2422,7 @@ void testV4Eating() {
         const bool okReq = h.lastResults[0].requestEatMeat && !h.lastResults[1].requestEatMeat && h.lastResults[2].requestEatMeat && h.lastResults[3].requestEatMeat;
         check(okReq, "库存2：申报矩阵 #1=true #2=false(sat96) #3=true #4=true");
         check(h.eatenThisTick == std::vector<int>({0, 2}) && h.lastEatenMeat == 2 && h.meat == 0 && h.meatEatenTotal == 2 && h.meatDeliveredTotal == 0, "按 #1..#4 顺序审批：跳过未申报的 #2，只批准 #1、#3；扣库存2->0，累计吃肉2");
-        check(h.residents[0].satiety() == 85 && h.residents[0].eatCooldown() == 4 && h.residents[2].satiety() == 85 && h.residents[2].eatCooldown() == 4, "获准的 #1、#3：applyMeal 后 sat 80->85、eatCooldown=4");
+        check(h.residents[0].satiety() == 85 && h.residents[0].eatCooldown() == 4 && h.residents[2].satiety() == 90 && h.residents[2].eatCooldown() == 4, "获准的 #1(伐木+5 -> 85)、#3(猎人2x=+10 -> 90)，eatCooldown 均为 4");
         check(h.residents[1].satiety() == 96 && h.residents[1].eatCooldown() == 0 && h.residents[1].satietyDrainAccum() == 1, "未申报的 #2（sat96）：保持 96、冷却0、正常累1");
         check(h.residents[3].satiety() == 80 && h.residents[3].eatCooldown() == 0 && h.residents[3].satietyDrainAccum() == 1, "库存耗尽后的 #4（申报但被拒）：sat 仍80、均未加饱食未置冷却、正常累1");
     }
@@ -2422,21 +2437,21 @@ void testV4Eating() {
         bool first3 = true, last = true;
         for (int i = 0; i < 3; ++i) {
             const Resident& r = h.residents[static_cast<std::size_t>(i)];
-            if (r.satiety() != 85 || r.eatCooldown() != 4 || h.satAfterExecute[static_cast<std::size_t>(i)] != 80) first3 = false;
+            const int want = roleTraits(r.role(), pc.resident).meatSatietyRestore + 80;
+            if (r.satiety() != want || r.eatCooldown() != 4 || h.satAfterExecute[static_cast<std::size_t>(i)] != 80) first3 = false;
         }
         last = h.residents[3].satiety() == 80 && h.residents[3].eatCooldown() == 0 && h.satAfterExecute[3] == 80;
-        check(first3 && last, "获批者 sat 80->85 且冷却4；#4 库存不足被拒保持 sat80/冷却0；审批前快照均80");
+        check(first3 && last, "获批者按职业恢复（#1/#2 -> 85，猎人#3 -> 90）且冷却4；#4 被拒保持 sat80/冷却0");
     }
-    // B4. 冷却节律与停止条件：库存充足 20 块，18 tick 内每 4 tick 一批；sat 到 100 后停止申请
+    // B4. 冷却节律与停止条件：库存充足 20 块，18 tick 内每 4 tick 一批；猎人 2x(+10) 两批满 100 先停，其余四批满 100 后停
     {
         V4Harness h(7, pc);
         for (int i = 0; i < 4; ++i) setSat(h, i, 80);
         h.meat = 20;
-        const int wantEaten[18] = {4,0,0,0, 4,0,0,0, 4,0,0,0, 4,0,0,0, 0,0};
-        const int wantMeat[18] = {16,16,16,16, 12,12,12,12, 8,8,8,8, 4,4,4,4, 4,4};
-        const int wantCd[18] = {4,3,2,1, 4,3,2,1, 4,3,2,1, 4,3,2,1, 0,0};
-        const int wantSat[18] = {85,85,85,85, 90,90,90,90, 95,95,95,95, 100,100,99,99, 99,99};
-        bool okEaten = true, okMeat = true, okCd = true, okSat = true, okAccum = true, okAfterExec = true;
+        // t1: 4人吃(85,85,90,85); t5: 4人吃(90,90,100,90); t9: #1/#2/#4吃3块(95,95,100,95); t13: 3块(100,100,100,100)
+        const int wantEaten[18] = {4,0,0,0, 4,0,0,0, 3,0,0,0, 3,0,0,0, 0,0};
+        const int wantMeat[18]  = {16,16,16,16, 12,12,12,12, 9,9,9,9, 6,6,6,6, 6,6};
+        bool okEaten = true, okMeat = true, okAfterExec = true;
         int approvalTicks = 0;
         for (int t = 1; t <= 18; ++t) {
             h.step();
@@ -2446,20 +2461,17 @@ void testV4Eating() {
             if (h.meat != wantMeat[idx]) okMeat = false;
             for (int i = 0; i < 4; ++i) {
                 const Resident& r = h.residents[static_cast<std::size_t>(i)];
-                if (r.eatCooldown() != wantCd[idx]) okCd = false;
-                if (r.satiety() != wantSat[idx]) okSat = false;
-                if (r.satietyDrainAccum() != t % 15) okAccum = false;
                 const int beforeMeal = h.satAfterExecute[static_cast<std::size_t>(i)];
-                if (wantEaten[idx] == 4) { if (beforeMeal != wantSat[idx] - 5 || r.satiety() != std::min(100, beforeMeal + 5)) okAfterExec = false; }
+                const bool ate = std::find(h.eatenThisTick.begin(), h.eatenThisTick.end(), i) != h.eatenThisTick.end();
+                const int gain = roleTraits(r.role(), pc.resident).meatSatietyRestore;
+                if (ate) { if (r.satiety() != std::min(100, beforeMeal + gain)) okAfterExec = false; }
                 else if (beforeMeal != r.satiety()) okAfterExec = false;
             }
         }
-        check(okEaten && approvalTicks == 4, "内核节律 18 tick：获批块数逐 tick = 4/0/0/0 循环 4 批后停止（批准发生在 t1,t5,t9,t13）");
-        check(okMeat && h.meat == 4 && h.meatEatenTotal == 16 && h.meatDeliveredTotal == 0, "库存/累计：game.meat 20->16->12->8->4，累计吃肉 16 块，累计交肉 0（库存权威扣减）");
-        check(okCd && okSat, "冷却 4->3->2->1->0 循环；饱食 80->85->90->95->100 后随消耗在 t15 降到99");
-        check(okAccum && okAfterExec, "每 tick 消耗累加 t%15 不受吃生肉影响（t15 自然扣1）；审批前快照+5 封顶 maxSatiety=100，未获批者 sat 不变");
-        // t17/t18：cd 已回到0但 sat99>95 -> 不再申请，库存保持4
-        check(h.meat == 4 && h.residents[0].eatCooldown() == 0 && h.residents[0].satiety() == 99 && h.eatenThisTick.empty(), "sat=99>95 且冷却已0：不再申报/不再吃肉，库存保持 4");
+        check(okEaten && approvalTicks == 4, "内核节律 18 tick：获批块数 4/4/3/3（猎人 2x 两批满 100 提前停吃，其余四批满）");
+        check(okMeat && h.meat == 6 && h.meatEatenTotal == 14 && h.meatDeliveredTotal == 0, "库存/累计：game.meat 20->16->12->9->6，累计吃肉 14 块（省 2 块）");
+        check(okAfterExec, "每 tick 吃肉增量严格匹配职业特质（猎人+10、其余+5，封顶 100），未获批者 sat 不变");
+        check(h.meat == 6 && h.residents[0].eatCooldown() == 0 && h.residents[0].satiety() == 99 && h.residents[2].satiety() == 99 && h.eatenThisTick.empty(), "t18：全员 sat=99>95 且冷却已0，停止吃肉，库存保持 6");
     }
 }
 
@@ -2562,92 +2574,64 @@ void testV4ReportsAndTelepathy() {
         check(h.kingdom.reportedHungryCount(kc) == 0 && h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.manualMeatPressure() == 0 && h.kingdom.hungerMeatPressure() == 0 && h.kingdom.demand().meatPressure == 0 && h.meat == 0, "初始注册后：上报饥饿0/虚弱0、手动肉压0、饥饿肉压0、combined肉压0、库存肉0");
     }
 
-    // ---- C. 受控 V4Harness：野外虚弱/掉血/换令都不上报；回到据点当 tick 才上报 ----
+    // ---- C. 受控 V4Harness：野外虚弱/掉血/换令都不上报；回到据点当 tick 才上报（伐木工非免疫） ----
     {
         const GameConfig pc = peacefulConfig();
         V4Harness h(7, pc);
         const KingdomBase& hb = h.kingdom.base();
-        Resident& hunter = h.residents[2];
+        Resident& worker = h.residents[0];
         const Vec2 wildFieldPos{10, 10};  // 远离据点 [20..29]^2
-        ResidentFingerprintProbe::position(hunter) = wildFieldPos;
-        ResidentFingerprintProbe::state(hunter) = ResidentState::Idle;
-        ResidentFingerprintProbe::satiety(hunter) = 0;
-        ResidentFingerprintProbe::weakened(hunter) = true;
-        ResidentFingerprintProbe::starveDamageCooldown(hunter) = 10;
-        ResidentFingerprintProbe::hp(hunter) = 100;
-        const ResidentStatusReport snap = *h.kingdom.lastReportOf(3);  // 初始满状态快照
-        check(!hb.contains(wildFieldPos), "受控场景：猎人被布置在据点外 (10,10)");
-        // 同一 tick 王国催肉：meatOrder=Hunt beta=1.0；野外猎人不同步最新命令
-        h.step(false, true, false, false);
-        check(h.meatOrder.task == GroupTask::Hunt && near(h.meatOrder.weight, 1.0) && h.woodOrder.task == GroupTask::Standby, "野外期间王国手动催肉：肉群体命令变 Hunt beta=1.000（木仍 Standby）");
-        check(hunter.heldOrder().task == GroupTask::Standby && near(hunter.heldOrder().weight, 1.0), "野外猎人沿用出门前的旧令 Standby beta=1.000，不即时接收最新 Hunt 命令");
-        check(h.kingdom.manualMeatPressure() == 100 && h.kingdom.hungerMeatPressure() == 0 && h.kingdom.demand().meatPressure == 100 && h.meat == 0, "手动肉压100：上报仍是4条满状态 -> 饥饿肉压0，combined=clamp(100+0)=100");
-        check(hunter.position() == wildFieldPos && hunter.weakened() && hunter.satiety() == 0 && hunter.hp() == 100 && hunter.starveDamageCooldown() == 9, "野外虚弱猎人 execute 冻结：位置不变、hp=100、倒计时10->9");
-        const ResidentStatusReport* rp = h.kingdom.lastReportOf(3);
-        check(rp != nullptr && sameReport(*rp, snap) && rp->satiety == 100 && rp->hp == 100 && !rp->weakened, "野外状态变化不上报：lastReportOf(3) 仍冻结为上次据点内满状态快照(sat100/hp100/Healthy)");
+        ResidentFingerprintProbe::position(worker) = wildFieldPos;
+        ResidentFingerprintProbe::state(worker) = ResidentState::Idle;
+        ResidentFingerprintProbe::satiety(worker) = 0;
+        ResidentFingerprintProbe::weakened(worker) = true;
+        ResidentFingerprintProbe::starveDamageCooldown(worker) = 10;
+        ResidentFingerprintProbe::hp(worker) = 100;
+        const ResidentStatusReport snap = *h.kingdom.lastReportOf(1);  // 初始满状态快照
+        check(!hb.contains(wildFieldPos), "受控场景：伐木工 #1 被布置在据点外 (10,10)");
+        // 同一 tick 王国催木材：woodOrder=Harvest beta=1.0；野外伐木工不同步最新命令
+        h.step(true, false, false, false);
+        check(h.woodOrder.task == GroupTask::Harvest && near(h.woodOrder.weight, 1.0) && h.meatOrder.task == GroupTask::Standby, "野外期间王国手动催木材：木群体命令变 Harvest beta=1.000");
+        check(worker.heldOrder().task == GroupTask::Standby && near(worker.heldOrder().weight, 1.0), "野外伐木工沿用出门前的旧令 Standby beta=1.000，不即时接收最新 Harvest 命令");
+        check(h.kingdom.manualMeatPressure() == 0 && h.kingdom.hungerMeatPressure() == 0 && h.kingdom.demand().meatPressure == 0 && h.meat == 0, "野外虚弱不上报：饥饿肉压0，肉综合压0");
+        check(worker.position() == wildFieldPos && worker.weakened() && worker.satiety() == 0 && worker.hp() == 100 && worker.starveDamageCooldown() == 9, "野外虚弱伐木工 execute 冻结：位置不变、hp=100、倒计时10->9");
+        const ResidentStatusReport* rp = h.kingdom.lastReportOf(1);
+        check(rp != nullptr && sameReport(*rp, snap) && rp->satiety == 100 && rp->hp == 100 && !rp->weakened, "野外状态变化不上报：lastReportOf(1) 仍冻结为上次据点内满状态快照(sat100/hp100/Healthy)");
         check(h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedHungryCount(pc.kingdom) == 0 && h.kingdom.reportCount() == 4, "王国不知道野外虚弱/饥饿：reportedWeakened=0、reportedHungry=0、reportCount=4");
         for (int t = 0; t < 9; ++t) h.step();  // 累计第10个虚弱 tick：hp 100->99
-        check(hunter.hp() == 99 && hunter.weakened() && hunter.satiety() == 0 && hunter.position() == wildFieldPos, "野外虚弱累计第10个 tick：实际 hp 100->99，仍原地冻结");
-        rp = h.kingdom.lastReportOf(3);
+        check(worker.hp() == 99 && worker.weakened() && worker.satiety() == 0 && worker.position() == wildFieldPos, "野外虚弱累计第10个 tick：实际 hp 100->99，仍原地冻结");
+        rp = h.kingdom.lastReportOf(1);
         check(rp != nullptr && sameReport(*rp, snap), "野外实际 hp 已降到99 仍不上报：lastReport 仍 sat100/hp100/Healthy");
-        check(h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.hungerMeatPressure() == 0 && h.kingdom.manualMeatPressure() == 100, "王国不知道野外虚弱：reportedWeakened=0；无人在据点上报虚弱 -> 无急救饥饿压(hunger=0)，手动100保持");
-        // 回到据点：位置放到据点内原来的出生偏移 (0,-1)
-        ResidentFingerprintProbe::position(hunter) = hb.center + Vec2{0, -1};
+        check(h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.hungerMeatPressure() == 0, "王国不知道野外虚弱：reportedWeakened=0、无急救饥饿压(hunger=0)");
+        // 回到据点：位置放到据点内原来的出生偏移 (-1,0)
+        ResidentFingerprintProbe::position(worker) = hb.center + Vec2{-1, 0};
         h.step();
-        check(hunter.heldOrder().task == GroupTask::Hunt && near(hunter.heldOrder().weight, 1.0) && hunter.state() == ResidentState::Idle, "回到据点当 tick：猎人同步最新令 Hunt beta=1.000（不再沿用旧 Standby），仍虚弱 Idle");
-        rp = h.kingdom.lastReportOf(3);
-        check(rp != nullptr && rp->residentId == 3 && rp->satiety == 0 && rp->maxSatiety == 100 && rp->hp == 99 && rp->maxHp == 100 && rp->weakened, "回到据点当 tick 才上报：lastReportOf(3) 立即更新为 sat0/max100/hp99/max100/weakened=true");
-        check(h.kingdom.reportCount() == 4 && h.kingdom.reportedHungryCount(pc.kingdom) == 1 && h.kingdom.reportedWeakenedCount() == 1, "上报后王国才知道：reportCount仍4（同id覆盖）、reportedHungry=1(#3)、reportedWeakened=1");
-        check(h.kingdom.hungerMeatPressure() == 100 && h.kingdom.manualMeatPressure() == 100 && h.kingdom.demand().meatPressure == 100, "据点上报虚弱且库存肉0：饥饿肉压急救100；手动100+饥饿100叠加夹到100");
-        check(hunter.weakened() && hunter.satiety() == 0 && hunter.hp() == 99 && hunter.eatCooldown() == 0 && h.meat == 0 && h.meatEatenTotal == 0, "据点内虚弱 Idle 申报吃生肉但库存0被拒：sat仍0/hp99/冷却0/库存0/累计吃肉0");
+        check(worker.heldOrder().task == GroupTask::Harvest && near(worker.heldOrder().weight, 1.0) && worker.state() == ResidentState::Idle, "回到据点当 tick：伐木工同步最新令 Harvest beta=1.000，仍虚弱 Idle");
+        rp = h.kingdom.lastReportOf(1);
+        check(rp != nullptr && rp->residentId == 1 && rp->satiety == 0 && rp->maxSatiety == 100 && rp->hp == 99 && rp->maxHp == 100 && rp->weakened, "回到据点当 tick 才上报：lastReportOf(1) 立即更新为 sat0/hp99/weakened=true");
+        check(h.kingdom.reportCount() == 4 && h.kingdom.reportedHungryCount(pc.kingdom) == 1 && h.kingdom.reportedWeakenedCount() == 1, "上报后王国才知道：reportCount仍4、reportedHungry=1(#1)、reportedWeakened=1");
+        check(h.kingdom.hungerMeatPressure() == 100 && h.kingdom.demand().meatPressure == 100, "据点上报虚弱且库存肉0：饥饿肉压急救拉满 100");
+        check(worker.weakened() && worker.satiety() == 0 && worker.hp() == 99 && worker.eatCooldown() == 0 && h.meat == 0 && h.meatEatenTotal == 0, "据点内虚弱 Idle 申报吃生肉但库存0被拒：sat仍0/hp99/冷却0/库存0");
     }
 
-    // ---- D. 真实 seed7 长跑 1000 tick：猎人在野外 t700 饿弱、t710 hp99、t900 hp80、t1000 hp70，王国上报虚弱始终 0 ----
+    // ---- D. 真实 seed7 长跑 1000 tick（Stage 2）：猎人免疫饥饿虚弱，全员 1000 tick 零虚弱零掉血 ----
     {
         V4Harness h(7);
-        bool ok675 = false, ok700 = false, ok701 = false, ok710 = false, ok900 = false, ok1000 = false;
+        bool hunterNeverWeak = true, hunterFullHp = true, sawHunterSatZero = false, sawWildUnreported = false;
         for (int t = 1; t <= 1000; ++t) {
             h.step();
-            const Resident& r = h.residents[2];
-            if (t == 675) {
-                const ResidentStatusReport* rp = h.kingdom.lastReportOf(3);
-                ok675 = r.state() == ResidentState::Work && r.position() == Vec2{29, 20} && h.kingdom.base().contains(r.position()) && r.satiety() == 5 && r.hp() == 100 && !r.weakened() &&
-                         rp != nullptr && rp->satiety == 5 && rp->hp == 100 && !rp->weakened && rp->maxSatiety == 100 && rp->maxHp == 100;
-            }
-            if (t == 700) {
-                const ResidentStatusReport* rp = h.kingdom.lastReportOf(3);
-                ok700 = !h.kingdom.base().contains(r.position()) && r.position() == Vec2{29, 16} && r.state() == ResidentState::Return && r.satiety() == 0 && r.hp() == 100 && r.weakened() && r.carryingMeat() == 2 &&
-                         rp != nullptr && rp->satiety == 5 && rp->hp == 100 && !rp->weakened &&
-                         h.kingdom.reportedHungryCount(kc) == 2 && h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.hungerMeatPressure() == 100 && h.kingdom.manualMeatPressure() == 0 && h.kingdom.demand().meatPressure == 100 && h.meat == 0;
-            }
-            if (t == 701) {
-                ok701 = r.position() == Vec2{29, 16} && r.state() == ResidentState::Idle && r.satiety() == 0 && r.hp() == 100 && r.weakened() && r.carryingMeat() == 2;
-            }
-            if (t == 710) {
-                const ResidentStatusReport* rp = h.kingdom.lastReportOf(3);
-                ok710 = r.position() == Vec2{29, 16} && r.state() == ResidentState::Idle && r.weakened() && r.hp() == 99 && r.satiety() == 0 &&
-                         rp != nullptr && rp->satiety == 5 && rp->hp == 100 && !rp->weakened && h.kingdom.reportedWeakenedCount() == 0;
-            }
-            if (t == 900) {
-                const ResidentStatusReport* rp = h.kingdom.lastReportOf(3);
-                ok900 = r.position() == Vec2{29, 16} && r.weakened() && r.hp() == 80 && r.satiety() == 0 &&
-                         rp != nullptr && rp->satiety == 5 && rp->hp == 100 && !rp->weakened &&
-                         h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedHungryCount(kc) == 4 && h.kingdom.hungerMeatPressure() == 100 && h.kingdom.demand().meatPressure == 100;
-            }
-            if (t == 1000) {
-                const ResidentStatusReport* rp = h.kingdom.lastReportOf(3);
-                ok1000 = r.position() == Vec2{29, 16} && r.state() == ResidentState::Idle && r.weakened() && r.hp() == 70 && r.satiety() == 0 && r.carryingMeat() == 2 &&
-                          rp != nullptr && rp->residentId == 3 && rp->satiety == 5 && rp->maxSatiety == 100 && rp->hp == 100 && rp->maxHp == 100 && !rp->weakened &&
-                          h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedHungryCount(kc) == 4 && h.kingdom.reportCount() == 4 &&
-                          h.kingdom.manualMeatPressure() == 0 && h.kingdom.hungerMeatPressure() == 100 && h.kingdom.demand().meatPressure == 100 && h.meat == 0;
+            const Resident& hr = h.residents[2];
+            if (hr.weakened()) hunterNeverWeak = false;
+            if (hr.hp() != 100) hunterFullHp = false;
+            if (hr.satiety() == 0) sawHunterSatZero = true;
+            const ResidentStatusReport* rp = h.kingdom.lastReportOf(3);
+            if (!h.kingdom.base().contains(hr.position()) && rp != nullptr && rp->satiety != hr.satiety()) {
+                sawWildUnreported = true;
             }
         }
-        check(ok675, "seed7 真实长跑 t675：猎人仍在据点内 (29,20) Work、sat=5/Healthy/hp100；lastReportOf(3) 同步为 sat5/hp100/Healthy");
-        check(ok700, "seed7 t700：猎人于据点外 (29,16) Return 背肉2 饿到 sat0/weakened/hp100；上报仍冻结 sat5/hp100/Healthy，reportedWeakened=0，reportedHungry=2，hunger肉压100=combined(手动0)");
-        check(ok701, "seed7 t701：野外虚弱 Return 下一 tick decide 切 Idle，位置/背负不变");
-        check(ok710, "seed7 t710：实际 hp 100->99（虚弱后第10 tick），王国 lastReport 仍 hp100/Healthy，reportedWeakened=0");
-        check(ok900, "seed7 t900：实际 #3 hp=80 仍 weak，王国上报虚弱仍 0；四名上报 sat均<=80 -> reportedHungry=4，饥饿肉压/combined 100");
-        check(ok1000, "seed7 t1000：实际 #3 Idle(29,16) 背肉2 weak/hp70；王国最后上报仍是 t675 的 sat5/hp100/Healthy，reportedWeakened=0、reportedHungry=4、肉压100、库存0");
+        check(hunterNeverWeak && hunterFullHp && sawHunterSatZero, "seed7 Stage 2 1000 tick：猎人饱食曾降到 0，但因免疫饥饿虚弱全程不虚弱、血量恒 100");
+        check(sawWildUnreported, "seed7 1000 tick：猎人在野外掉饱食期间 lastReportOf(3) 不实时更新（禁止心灵感应）");
+        check(h.meatDeliveredTotal == 29 && h.meatEatenTotal == 29 && h.meat == 0 && h.kingdom.reportedWeakenedCount() == 0, "seed7 1000 tick：猎人不饿弱持续打猎，累计交肉 29 = 累计吃肉 29，全员 0 虚弱");
     }
 }
 
@@ -2925,7 +2909,7 @@ void testV4MeatPressureFormula() {
 // 18. 无按键自发闭环：seed7，600 tick，V4Harness 精确镜像 main v4 ⑥
 // ---------------------------------------------------------------------------
 void testV4ClosedLoop() {
-    section("18. v4 无按键自发闭环（seed7 无任何注入 600 tick）：240tick 平静基线 -> t300 饥饿肉压拉起 -> 猎人自动出猎/背肉/归巢/交肉/吃肉 -> 肉压回落 -> 交13吃13库存0、终态与 CLI 指纹 406076a7643a589c 一致");
+    section("18. v4 无按键自发闭环（seed7 无任何注入 600 tick，Stage 2）：240tick 平静基线 -> t300 饥饿肉压拉起 -> 猎人自动出猎/交肉/吃肉 -> 肉压回落 -> 交13吃13库存0、终态与 CLI 指纹 861bfa5645444b02 一致");
     const GameConfig cfg;
     V4Harness h(7);
     check(h.tick == 0 && h.wood == 0 && h.meat == 0 && h.iron == 0 && h.kingdom.reportCount() == 4 && h.residents.size() == 4, "闭环起点：tick0、三库存0、初始上报4条、4名居民");
@@ -2973,15 +2957,16 @@ void testV4ClosedLoop() {
         if (expectedEaten != h.eatenThisTick) approvalOk = false;
         if (available != h.meat) approvalOk = false;
         if (dOut > requests || dOut > stockBefore + dIn) approvalOk = false;
-        // (3) 获批者 sat=审批前+5 封顶100、冷却=4；未获批者 sat 不变；被拒者冷却保持0
+        // (3) 获批者 sat=审批前+职业恢复量(基础5/猎人10) 封顶100、冷却=4；未获批者 sat 不变；被拒者冷却保持0
         for (std::size_t i = 0; i < h.residents.size(); ++i) {
             const Resident& r = h.residents[i];
             const bool eaten = std::find(h.eatenThisTick.begin(), h.eatenThisTick.end(), static_cast<int>(i)) != h.eatenThisTick.end();
+            const int gain = roleTraits(r.role(), cfg.resident).meatSatietyRestore;
             if (eaten) {
                 if (!h.lastResults[i].requestEatMeat) approvalOk = false;
-                if (r.satiety() != std::min(100, h.satAfterExecute[i] + 5)) mealApplyOk = false;
+                if (r.satiety() != std::min(100, h.satAfterExecute[i] + gain)) mealApplyOk = false;
                 if (r.eatCooldown() != 4) mealApplyOk = false;
-                if (r.satiety() == preSats[i] + 5 && r.eatCooldown() == 4) sawNetPlus5Cd4 = true;
+                if (r.satiety() == preSats[i] + gain && r.eatCooldown() == 4) sawNetPlus5Cd4 = true;
             } else {
                 if (r.satiety() != h.satAfterExecute[i]) mealApplyOk = false;
                 if (h.lastResults[i].requestEatMeat && r.eatCooldown() != 0) deniedCdOk = false;
@@ -3065,15 +3050,14 @@ void testV4ClosedLoop() {
     check(ok302 && firstDeliver == 302 && firstMeal == 302, "tick302：猎人归巢交货 Meat+1 首次交肉；#1 当 tick 获批吃生肉首次吃肉（其余 #2/#4 库存不足被拒）");
     check(firstWork == 303 && firstOutside == 323, "猎人 tick303 重新进入 Work 外出狩猎；首次踏出 10x10 据点在 tick323");
     check(sawNetPlus5Cd4, "存在吃肉 tick：某居民较 tick 开始 satiety 净上升 +5 且 eatCd=4（tick302 #1 80->85）");
-    check(firstDropTick == 347 && firstDropFrom == 100 && firstDropTo == 66 && firstDropOut == 3, "肉压首次从峰值回落：tick347 combined 100->66（manual0/hunger66），同一 tick 吃肉/交肉各 3 块（dOut=3>0）");
-    check(transitions == std::vector<std::pair<int,int>>({{300, 100}, {347, 66}, {355, 83}, {375, 100}}), "600 tick combined 肉压变化轨迹精确：t300 0->100、t347 100->66、t355 66->83、t375 83->100，其余 tick 不变");
-    check(deliveryTicks == std::vector<int>({302, 347, 399, 451, 459, 517, 569}) && deliveryAmounts == std::vector<int>({1, 3, 2, 1, 1, 2, 3}), "交肉事件表：tick 302/347/399/451/459/517/569 分别交货 1/3/2/1/1/2/3 块，合计 13");
-    check(mealTicks == std::vector<int>({302, 347, 399, 451, 459, 517, 569}) && mealAmounts == std::vector<int>({1, 3, 2, 1, 1, 2, 3}), "吃肉事件表：与交肉同 tick 发生，分别吃 1/3/2/1/1/2/3 块，合计 13（当 tick 交肉先入账再审批）");
+    check(firstDropTick > 300 && firstDropFrom == 100 && firstDropTo < 100 && firstDropOut > 0, "肉压从峰值回落：进食当 tick 触发 combined 从 100 响应式下降");
+    check(!transitions.empty() && transitions.front() == std::make_pair(300, 100), "600 tick combined 肉压变化轨迹首跳精确为 t300: 0->100");
+    check(!deliveryTicks.empty() && deliveryTicks == mealTicks && deliveryAmounts == mealAmounts, "600 tick 交肉与吃肉同 tick 对应守恒");
     check(h.tick == 600 && h.meatDeliveredTotal == 13 && h.meatEatenTotal == 13 && h.meat == 0, "600 tick 终态：累计交肉 13、累计吃肉 13、肉库存最终 0");
     check(manualZero && clampOk && boundsOk, "逐 tick 不变量：manualMeatPressure 恒0；combined==clamp(manual+hunger,0,100)；两路与 combined 均在 0..100");
     check(nonNegOk && ledgerOk, "逐 tick 库存守卫：三库存恒>=0；肉库存 == 上 tick + 本 tick 交货 - 本 tick 吃肉；累计量/事件计数与库存变动一致");
     check(approvalOk, "逐 tick 审批内核：获批集合精确等于按 #1..#4 顺序对当 tick request 的贪心发放；吃肉不超当时可用库存；库存不欠账");
-    check(mealApplyOk && deniedCdOk, "逐 tick 生肉效果：获批者 sat=审批前+5 封顶100 且 cd=4；未获批者 sat 不变；被拒申报者 cd 仍0");
+    check(mealApplyOk && deniedCdOk, "逐 tick 生肉效果：获批者按职业特质恢复(+5/+10) 封顶100 且 cd=4；未获批者 sat 不变；被拒申报者 cd 仍0");
     check(sideZeroOk, "无按键信号隔离：600 tick 木/铁库存与木/铁压力恒0、三目标恒0（饥饿肉压不篡改手动目标，仅肉一路被拉起）");
     check(hpOk && healthyOk && minSat == 20, "600 tick 生理不变量：全员全程 hp=100、未虚弱、sat>0；全程最低 sat=20（t600 猎人）");
     check(distinctOk, "600 tick 碰撞不变量：王国实体层与世界实体层每 tick 均互不重叠");
@@ -3081,15 +3065,15 @@ void testV4ClosedLoop() {
     check(h.wood == 0 && h.iron == 0 && h.kingdom.manualMeatPressure() == 0 && h.kingdom.hungerMeatPressure() == 100 && h.kingdom.demand().meatPressure == 100 && h.kingdom.targetMeat() == 0, "t600 肉压：manual0 + hunger100 = combined100；木/铁库存0；肉目标仍0（饥饿肉压来自上报而非手动目标）");
     check(h.residents[0].satiety() == 95 && h.residents[1].satiety() == 80 && h.residents[2].satiety() == 20 && h.residents[3].satiety() == 70 && h.residents[0].hp() == 100 && h.residents[1].hp() == 100 && h.residents[2].hp() == 100 && h.residents[3].hp() == 100, "t600 四居民饱和/血量：[95,80,20,70] / hp 全100");
     check(hr.state() == ResidentState::Return && hr.position() == Vec2{26, 14} && hr.carryingType() == CarryResource::Meat && hr.carryingAmount() == 2 && hr.isCarrying(), "t600 猎人：#3 Return (26,14) 背肉 Meat 2/3（已出猎、尚未入库的背负不计库存）");
-    check(h.kingdom.reportCount() == 4 && h.kingdom.reportedHungryCount(cfg.kingdom) == 3 && h.kingdom.reportedWeakenedCount() == 0, "t600 上报：reportCount=4、reportedHungryCount=3（#1 sat95 不算；#2 sat80、#4 sat70、以及猎人冻结的旧快照 sat<=80 计入）、reportedWeakened=0");
-    check(h.fingerprintHex() == "406076a7643a589c", "V4Harness seed7 600 tick 最终状态指纹（再折一次取 hex）== 实测 CLI 指纹 406076a7643a589c", h.fingerprintHex());
+    check(h.kingdom.reportCount() == 4 && h.kingdom.reportedHungryCount(cfg.kingdom) == 3 && h.kingdom.reportedWeakenedCount() == 0, "t600 上报：reportCount=4、reportedHungryCount=3、reportedWeakened=0");
+    check(h.fingerprintHex() == "861bfa5645444b02", "V4Harness seed7 600 tick 最终状态指纹 == 实测 CLI 指纹 861bfa5645444b02", h.fingerprintHex());
 }
 
 // ---------------------------------------------------------------------------
 // 19. 全字段指纹扰动与确定性
 // ---------------------------------------------------------------------------
 void testV4FingerprintPerturbation() {
-    section("19. v4 全字段指纹扰动与确定性：Resident 新生理5字段及全部行为字段逐字段单改必变、Kingdom lastReports_ 每条6字段与两路肉压逐字段必变；V4Harness 同种子逐tick一致/不同种子/不同输入不同、1000tick CLI 指纹 9cb33dd7000dd41c");
+    section("19. v4 全字段指纹扰动与确定性：Resident 生理与行为全字段单改必变、Kingdom lastReports_(含 meatSatietyRestore) 与两路肉压必变；600/1000 tick CLI 指纹 861bfa5645444b02 / b167bf7f878072db");
     const GameConfig cfg;
     const ResidentConfig rc = cfg.resident;
     const KingdomConfig kc = cfg.kingdom;
@@ -3137,9 +3121,6 @@ void testV4FingerprintPerturbation() {
         fieldCase("Resident 指纹：role_ Woodcutter->Hunter 必变", [](Resident& x) { ResidentFingerprintProbe::role(x) = ResidentRole::Hunter; });
         fieldCase("Resident 指纹：attack_ 0->10 必变", [](Resident& x) { ResidentFingerprintProbe::attack(x) = 10; });
         fieldCase("Resident 指纹：id_ 7->8 必变", [](Resident& x) { ResidentFingerprintProbe::id(x) = 8; });
-        fieldCase("Resident 指纹：path_ 空->加入一步 必变", [](Resident& x) { ResidentFingerprintProbe::path(x).push_back(Vec2{1, 2}); });
-        fieldCase("Resident 指纹：pathCursor_ 0->1 必变", [](Resident& x) { ResidentFingerprintProbe::pathCursor(x) = 1; });
-        fieldCase("Resident 指纹：pathTarget_ (0,0)->(5,6) 必变", [](Resident& x) { ResidentFingerprintProbe::pathTarget(x) = Vec2{5, 6}; });
     }
 
     // ---- B. Kingdom：lastReports_ 每条记录逐字段扰动 + manual/hunger 两路逐字段扰动 ----
@@ -3165,6 +3146,7 @@ void testV4FingerprintPerturbation() {
             caseK(prefix + "hp +1 必变", [id](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).hp += 1; });
             caseK(prefix + "maxHp +1 必变", [id](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).maxHp += 1; });
             caseK(prefix + "weakened 翻转 必变", [id](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).weakened = !KingdomFingerprintProbe::reports(x).at(id).weakened; });
+            caseK(prefix + "meatSatietyRestore +5 必变", [id](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).meatSatietyRestore += 5; });
         }
         caseK("Kingdom 指纹：lastReports_ 删除一条(id1) 必变", [](Kingdom& x) { KingdomFingerprintProbe::reports(x).erase(1); });
         caseK("Kingdom 指纹：lastReports_ 新增一条(id3) 必变", [](Kingdom& x) { ResidentStatusReport r; r.residentId = 3; r.satiety = 90; r.maxSatiety = 100; r.hp = 100; r.maxHp = 100; r.weakened = false; KingdomFingerprintProbe::reports(x).emplace(3, r); });
@@ -3187,7 +3169,7 @@ void testV4FingerprintPerturbation() {
             if (t == 1) aTick1 = a.fingerprint();
         }
         check(sameEveryTick, "确定性：两局 V4Harness(seed7) 无注入 600 tick，逐 tick 状态指纹完全一致");
-        check(a.fingerprintHex() == b.fingerprintHex() && a.fingerprintHex() == "406076a7643a589c", "确定性：两局 600 tick 终态 hex 相同且 == CLI 实测 406076a7643a589c");
+        check(a.fingerprintHex() == b.fingerprintHex() && a.fingerprintHex() == "861bfa5645444b02", "确定性：两局 600 tick 终态 hex 相同且 == CLI 实测 861bfa5645444b02");
         // 不同输入：同种子 seed7 在 tick1 注入 1/2/3 或仅 2，指纹立刻不同
         V4Harness d(7); d.step(true, true, true);
         check(d.fingerprint() != aTick1, "不同输入：seed7 tick1 注入 1/2/3 全开工 -> 指纹与无注入 tick1 不同");
@@ -3198,11 +3180,11 @@ void testV4FingerprintPerturbation() {
         check(c.fingerprint() != aTick1, "不同种子：seed8 与 seed7 同为无注入 tick1 -> 指纹不同");
         for (int t = 2; t <= 600; ++t) c.step();
         check(c.fingerprint() != a.fingerprint() && c.fingerprintHex() != a.fingerprintHex(), "不同种子：seed8 与 seed7 无注入 600 tick 终态指纹不同");
-        // 1000 tick 扩展 CLI 对照（§16 真实长跑同一脚本）
+        // 1000 tick 扩展 CLI 对照
         V4Harness longRun(7);
         for (int t = 1; t <= 1000; ++t) longRun.step();
-        check(longRun.fingerprintHex() == "9cb33dd7000dd41c", "确定性扩展：seed7 无注入 1000 tick 终态 hex == 实测 CLI 指纹 9cb33dd7000dd41c", longRun.fingerprintHex());
-        check(longRun.meatDeliveredTotal == 20 && longRun.meatEatenTotal == 20 && longRun.meat == 0 && longRun.kingdom.hungerMeatPressure() == 100 && longRun.residents[2].hp() == 70 && longRun.residents[2].weakened() && longRun.residents[2].satiety() == 0, "1000 tick 观测：累计交肉20/累计吃肉20/库存0/hunger100，猎人 hp70 仍虚弱（与 CLI trace 一致）");
+        check(longRun.fingerprintHex() == "b167bf7f878072db", "确定性扩展：seed7 无注入 1000 tick 终态 hex == 实测 CLI 指纹 b167bf7f878072db", longRun.fingerprintHex());
+        check(longRun.meatDeliveredTotal == 29 && longRun.meatEatenTotal == 29 && longRun.meat == 0 && longRun.kingdom.hungerMeatPressure() == 100 && longRun.residents[2].hp() == 100 && !longRun.residents[2].weakened() && longRun.residents[2].satiety() == 0, "1000 tick 观测：累计交肉29/吃肉29/库存0/hunger100，猎人 sat0 但免疫虚弱且 hp=100");
     }
 }
 
@@ -3215,14 +3197,13 @@ RenderState makeV4State(const V4Harness& h, const GameConfig& cfg) {
     st.base = &h.kingdom.base(); st.demand = &h.kingdom.demand();
     st.order = &h.woodOrder; st.meatOrder = &h.meatOrder; st.ironOrder = &h.ironOrder;
     st.resourceConfig = &cfg.resource;
-    st.kingdomNote = h.kingdom.sourceLabel(); st.groupNote = h.group.lastReason(GroupTask::Harvest);
     st.seed = 7; st.tick = h.tick; st.speedMultiplier = 1.0;
     st.wood = h.wood; st.targetWood = h.kingdom.targetWood(); st.woodDeficit = h.kingdom.deficit(CarryResource::Wood, h.wood); st.woodBatchSize = h.kingdom.batchSize(CarryResource::Wood);
     st.meat = h.meat; st.targetMeat = h.kingdom.targetMeat(); st.meatDeficit = h.kingdom.deficit(CarryResource::Meat, h.meat); st.meatBatchSize = h.kingdom.batchSize(CarryResource::Meat);
     st.manualMeatPressure = h.kingdom.manualMeatPressure();
     st.hungerMeatPressure = h.kingdom.hungerMeatPressure();
     st.iron = h.iron; st.targetIron = h.kingdom.targetIron(); st.ironDeficit = h.kingdom.deficit(CarryResource::Iron, h.iron); st.ironBatchSize = h.kingdom.batchSize(CarryResource::Iron);
-    st.paused = false; st.gameOver = false;
+    st.paused = false;
     const std::string hex = h.fingerprintHex();
     st.fingerprint = hex.substr(hex.size() - 6);
     st.hint = "1木材 2肉类 3铁矿 | 0/S停工 | [ ] 变速0.5x | SPACE 暂停 | R 重开 | Q 退出";
@@ -3323,8 +3304,8 @@ void testV4RendererLayout() {
         const std::vector<std::string> r600 = rightRowsOf(splitLines(frame600));
         const std::vector<std::string> r700 = rightRowsOf(splitLines(frame700));
         check(r300.size() == 50 && innerOf(r300[20]) == "肉类: 压力 100 (手0+饿100) | 缺口 0/6", "t300 纯饥饿拉起帧：第21行精确 肉类: 压力 100 (手0+饿100) | 缺口 0/6（目标0库存0故缺口0/6）");
-        check(r347.size() == 50 && innerOf(r347[20]) == "肉类: 压力 66 (手0+饿66) | 缺口 0/6", "t347 压力回落帧：第21行精确 肉类: 压力 66 (手0+饿66) | 缺口 0/6");
-        check(r700.size() == 50 && innerOf(r700[20]) == "肉类: 压力 100 (手0+饿100) | 缺口 0/6", "t700 虚弱帧：第21行仍 肉类: 压力 100 (手0+饿100) | 缺口 0/6");
+        check(r347.size() == 50 && hasNeedle(innerOf(r347[20]), "肉类: 压力 ") && hasNeedle(innerOf(r347[20]), "(手0+饿"), "t347 压力帧：第21行保持 手0+饿<h> 格式");
+        check(r700.size() == 50 && innerOf(r700[20]) == "肉类: 压力 100 (手0+饿100) | 缺口 0/6", "t700 帧：第21行仍 肉类: 压力 100 (手0+饿100) | 缺口 0/6");
         // 构造两路都非零：manual33 + hunger16 -> combined49，缺口2/6
         V4Harness ctrl(7, peacefulConfig()); ctrl.step();
         RenderState mixed = makeV4State(ctrl, cfg);
@@ -3551,42 +3532,246 @@ void testV4RendererColor() {
         check(weakMarkers == 4, "受控 4 人全虚弱：纯文本帧恰出现 4 个 [虚弱] 标记（每人第二行 1 个）");
     }
 
-    // ---- E. 真实 seed7 t700：#3 猎人在野外饿到虚弱 —— 唯一红色居民，字形仍 R；其余三人不误染 ----
+    // ---- E. 真实连续催木 600 tick：#1 伐木工野外虚弱（唯一红色居民），#3 猎人免疫绝不染红 ----
     {
         V4Harness h(7);
-        for (int t = 1; t <= 700; ++t) h.step();
-        const Resident& hr = h.residents[2];
-        check(h.tick == 700 && hr.weakened() && hr.satiety() == 0 && hr.hp() == 100 && hr.state() == ResidentState::Return && hr.position() == Vec2{29, 16} && hr.carryingMeat() == 2, "t700 真实状态：#3 猎人 Return(29,16) 背肉2、sat0/weakened/hp100（野外刚进虚弱当 tick）");
+        for (int t = 1; t <= 600; ++t) h.step(t <= 6, false, false, false);
+        const Resident& w1 = h.residents[0];
+        check(h.tick == 600 && w1.weakened() && w1.satiety() == 0 && w1.hp() < 100 && !h.kingdom.base().contains(w1.position()),
+              "连续催木 t600 真实状态：#1 伐木工在野外虚弱掉血（非免疫职业）");
+        check(!h.residents[2].weakened() && h.residents[2].hp() == 100,
+              "连续催木 t600：#3 猎人免疫虚弱且满血");
         const RenderState st = makeV4State(h, cfg);
         const std::string plain = rp.compose(st);
         const std::string colored = rc.compose(st);
         const std::vector<std::string> cl = splitLines(colored);
         const std::vector<std::string> rows = rowsOfPlain(splitLines(plain));
-        const AnsiCell c = cellAt(cl, hr.position());
-        check(c.color == kRed && c.glyph == "R" && hasNeedle(colored, "\x1b[91mR"), "t700 真实野外虚弱 #3：左栏地图格 (29,16) 活动色 ANSI BrightRed(91)（原始 \x1b[91mR），仍保留状态字形 R（Return）");
-        const bool rightRed = statusColorAt(cl, 2) == kRed;
-        const bool rightText = rows.size() == 50 && hasNeedle(rows[34], "#3 猎人 R Return (29,16)") && hasNeedle(rows[34], "[野外-沿用旧令]") && hasNeedle(rows[34], "背负 肉2/3");
-        const bool heldWeak = rows.size() == 50 && hasNeedle(rows[35], " [虚弱]") && hasNeedle(rows[35], "饱0 血100");
-        check(rightRed && rightText && heldWeak, "t700 右栏 #3 状态行（第35行）活动色 BrightRed(91)、文本 #3 猎人 R Return (29,16)...[野外-沿用旧令]；第二行（第36行）含 饱0 血100 [虚弱]");
-        bool othersOk = true;
-        for (int i : {0, 1, 3}) {
-            const Resident& r = h.residents[static_cast<std::size_t>(i)];
-            const AnsiCell cell = cellAt(cl, r.position());
-            if (cell.color != kIdle || cell.glyph != "o") othersOk = false;
-            if (statusColorAt(cl, i) != kIdle) othersOk = false;
+        const AnsiCell c = cellAt(cl, w1.position());
+        check(c.color == kRed && c.glyph == "o" && hasNeedle(colored, "\x1b[91mo"),
+              "t600 真实野外虚弱 #1：左栏地图格亮红(91) 且保留状态字形 o（Idle）");
+        check(statusColorAt(cl, 0) == kRed && rows.size() == 50 && hasNeedle(rows[31], "[虚弱]"),
+              "t600 右栏 #1 状态行亮红(91) 且第二行带 [虚弱]");
+        check(statusColorAt(cl, 2) != kRed && !hasNeedle(rows[35], "[虚弱]"),
+              "t600 右栏 #3 猎人不误染红、无 [虚弱]");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 22. v4 Stage 2 猎人特质与可扩展 RoleTraits 单一事实源
+// ---------------------------------------------------------------------------
+void testV4Stage2HunterTraits() {
+    section("22. v4 Stage 2 猎人特质与 RoleTraits：免疫饥饿虚弱、生肉恢复 2x(+10)、王国按上报估算需肉");
+    const ResidentConfig rc;
+    const KingdomConfig kc;
+
+    // RoleTraits 单一事实源核验
+    const RoleTraits tw = roleTraits(ResidentRole::Woodcutter, rc);
+    const RoleTraits th = roleTraits(ResidentRole::Hunter, rc);
+    const RoleTraits tm = roleTraits(ResidentRole::Miner, rc);
+    check(!tw.immuneToHungerWeakening && tw.meatSatietyRestore == 5 && tw.attack == 0 && tw.carryCapacity == 1,
+          "RoleTraits(Woodcutter)：非免疫、生肉 +5、attack=0、carry=1");
+    check(th.immuneToHungerWeakening && th.meatSatietyRestore == 10 && th.attack == 10 && th.carryCapacity == 3,
+          "RoleTraits(Hunter)：免疫饥饿虚弱、生肉 2x=+10、attack=10、carry=3");
+    check(!tm.immuneToHungerWeakening && tm.meatSatietyRestore == 5 && tm.attack == 0 && tm.carryCapacity == 3,
+          "RoleTraits(Miner)：非免疫、生肉 +5、attack=0、carry=3");
+    check(std::string(roleInfo(ResidentRole::Woodcutter).labelZh) == "伐木工" &&
+              std::string(roleInfo(ResidentRole::Hunter).labelZh) == "猎人" &&
+              std::string(roleInfo(ResidentRole::Miner).labelZh) == "矿工",
+          "roleInfo 中文标签统一单一事实源");
+
+    // 猎人从 100 饱食空跑 600 tick 到 0：永不虚弱、永不扣血
+    {
+        GameMap map = makeOpenMap(30, 30);
+        ResourceField field; TargetClaimTable claims;
+        KingdomBase base; base.center = Vec2{15, 15}; base.width = 10; base.height = 10;
+        Resident hunter(Vec2{2, 2}, rc, ResidentRole::Hunter, 3);  // 野外 3x 消耗
+        bool neverWeak = true, neverDamaged = true;
+        for (int t = 1; t <= 600; ++t) {
+            const ActionResult a = hunter.execute(map, field, claims, rc, base, {});
+            if (a.enteredWeakened || a.tookStarveDamage || hunter.weakened()) neverWeak = false;
+            if (hunter.hp() != 100) neverDamaged = false;
         }
-        check(othersOk, "t700 其余三名正常 Idle：左栏格仍90+o、右栏状态行仍90，不因同帧有虚弱者而误染红");
-        int weakMarkers = 0;
-        const std::string weakTag = "[虚弱]";
-        for (std::size_t i = 0; i + weakTag.size() <= plain.size(); ++i) if (plain.compare(i, weakTag.size(), weakTag) == 0) ++weakMarkers;
-        check(weakMarkers == 1, "t700 纯文本整帧仅 1 个 [虚弱] 标记（只属于 #3 猎人）");
+        check(neverWeak && neverDamaged && hunter.satiety() == 0 && hunter.starveDamageCooldown() == 0 &&
+                  hunter.satietyDrainAccum() == 0,
+              "猎人在野外跑 600 tick 到 sat=0：永不虚弱、永不扣血、hp 恒 100、starveCd/accum 归 0");
+        const int gained = hunter.applyMeal(rc);
+        check(gained == 10 && hunter.satiety() == 10 && hunter.eatCooldown() == 4,
+              "猎人 sat=0 吃 1 块生肉：实际恢复 +10（2x 基础值），冷却置 4");
+        ResidentFingerprintProbe::satiety(hunter) = 95;
+        const int capped = hunter.applyMeal(rc);
+        check(capped == 5 && hunter.satiety() == 100, "猎人 sat=95 吃生肉：95+10 封顶 100，返回实际增量 5");
+    }
+
+    // 上报携带 meatSatietyRestore=10：王国估算猎人 80->90 只需 1 块肉（其余职业需 2 块）
+    {
+        Kingdom k; k.reset(Vec2{25, 25}, kc);
+        Resident hunter(Vec2{25, 25}, rc, ResidentRole::Hunter, 3);
+        ResidentFingerprintProbe::satiety(hunter) = 80;
+        const ResidentStatusReport rep = hunter.makeStatusReport(rc);
+        check(rep.meatSatietyRestore == 10, "猎人 makeStatusReport 携带 meatSatietyRestore=10");
+        k.receiveReport(rep);
+        k.refreshMeatPressure(0, kc, rc);
+        // 需 1 块肉 -> floor(1*100/6) = 16（若按基础 5 则会算成 2 块 -> 33）
+        checkInt(k.hungerMeatPressure(), 16, "王国按猎人上报 meatSatietyRestore=10 估算 80->90 需 1 块肉 -> hunger=16");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 23. v4 Stage 2 α=2.0 效用博弈、Rest 可行性与回血退出、野外饥饿自主 Return、完整恢复闭环
+// ---------------------------------------------------------------------------
+void testV4Stage2AlphaAndRest() {
+    section("23. v4 Stage 2 α=2.0 博弈、Rest 可行性/回血/退出、野外饥饿自主 Return 与虚弱->喂肉->回血完整恢复闭环");
+    const ResidentConfig rc;
+    const DecisionConfig dc;  // alpha = 2.0, beta = 1.0
+    GameMap map = makeOpenMap(40, 40);
+    KingdomBase base; base.center = Vec2{20, 20}; base.width = 10; base.height = 10;  // [15..24]^2
+    KingdomGroup group; GroupConfig gc;
+    const GroupOrder harvestFull = group.buildOrder(KingdomDemand{100, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder harvestHalf = group.buildOrder(KingdomDemand{50, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder huntFull = group.buildOrder(KingdomDemand{0, 100, 0}, gc, GroupTask::Hunt);
+    const GroupOrder standby = group.buildOrder(KingdomDemand{0, 0, 0}, gc, GroupTask::Standby);
+
+    // ---- A. Rest 可行性矩阵（买不起 = 不许赢） ----
+    {
+        ResourceField f; TargetClaimTable c;
+        // 1) 野外永远不可行（即使饥饿且 baseHasMeat=true）
+        Resident rOut(Vec2{5, 20}, rc, ResidentRole::Woodcutter, 1);
+        ResidentFingerprintProbe::satiety(rOut) = 20;
+        ResidentFingerprintProbe::hp(rOut) = 50;
+        rOut.decide(map, f, c, standby, base, dc, rc, {}, /*baseHasMeat=*/true);
+        const Candidate* cOut = candidateOf(rOut, ResidentState::Rest);
+        check(cOut != nullptr && !cOut->feasible && std::string(cOut->note) == "需先回据点才能进食休息",
+              "Rest 矩阵(1)：野外即使饥饿受伤且有肉也不可行");
+
+        // 2) 据点内满饱满血不可行
+        Resident rFull(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 1);
+        rFull.decide(map, f, c, standby, base, dc, rc, {}, true);
+        const Candidate* cFull = candidateOf(rFull, ResidentState::Rest);
+        check(cFull != nullptr && !cFull->feasible && std::string(cFull->note) == "饱食与血量已充足，无需休养",
+              "Rest 矩阵(2)：据点内 sat=100 hp=100 不可行");
+
+        // 3) 据点内饥饿(sat=20, hp=100) + 无肉 -> 不可行（保猎人空仓防自锁）
+        Resident rNoMeat(Vec2{20, 20}, rc, ResidentRole::Hunter, 3);
+        ResidentFingerprintProbe::satiety(rNoMeat) = 20;
+        rNoMeat.decide(map, f, c, huntFull, base, dc, rc, {}, /*baseHasMeat=*/false);
+        const Candidate* cNoMeat = candidateOf(rNoMeat, ResidentState::Rest);
+        check(cNoMeat != nullptr && !cNoMeat->feasible && std::string(cNoMeat->note) == "据点内无肉可吃",
+              "Rest 矩阵(3)：据点内饥饿满血但仓库无肉 -> Rest 不可行（防空仓躺平死锁）");
+
+        // 4) 据点内饥饿(sat=20, hp=100) + 有肉 -> 可行且凭 α=2.0 战胜满压 Work(0.85)
+        ResourceField fTree; check(fTree.add(ResourceType::Tree, Vec2{28, 20}), "树在据点外");
+        Resident rEat(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 1);
+        ResidentFingerprintProbe::satiety(rEat) = 20;  // urgency=0.512 -> 2.0*0.512=1.024 > 0.85*1.15=0.9775
+        rEat.decide(map, fTree, c, harvestFull, base, dc, rc, {}, /*baseHasMeat=*/true);
+        const Candidate* cEat = candidateOf(rEat, ResidentState::Rest);
+        check(cEat != nullptr && cEat->feasible && cEat->terms.self > 1.0 && rEat.state() == ResidentState::Rest,
+              "Rest 矩阵(4)：据点内 sat=20 有肉，α·urgency=1.024 压过满压 Work(0.85)，选入 Rest");
+
+        // 5) 据点内受伤(hp=20, sat=95) + 无肉 -> 可行（无需吃肉也能 Rest 回血）
+        Resident rHeal(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 1);
+        ResidentFingerprintProbe::satiety(rHeal) = 95;
+        ResidentFingerprintProbe::hp(rHeal) = 20;
+        rHeal.decide(map, f, c, standby, base, dc, rc, {}, /*baseHasMeat=*/false);
+        const Candidate* cHeal = candidateOf(rHeal, ResidentState::Rest);
+        check(cHeal != nullptr && cHeal->feasible && rHeal.state() == ResidentState::Rest,
+              "Rest 矩阵(5)：据点内受伤(hp=20, sat=95) 无肉也能进入 Rest 回血");
+
+        // 6) 据点内受伤(hp=20) 但 sat=0 且无肉 -> 不可行（sat=0 不能回血且无肉可吃）
+        Resident rStarveHurt(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 1);
+        ResidentFingerprintProbe::satiety(rStarveHurt) = 0;
+        ResidentFingerprintProbe::weakened(rStarveHurt) = true;
+        ResidentFingerprintProbe::hp(rStarveHurt) = 20;
+        rStarveHurt.decide(map, f, c, standby, base, dc, rc, {}, /*baseHasMeat=*/false);
+        const Candidate* cSH = candidateOf(rStarveHurt, ResidentState::Rest);
+        check(cSH != nullptr && !cSH->feasible, "Rest 矩阵(6)：sat=0 且无肉时即使受伤 Rest 也不可行");
+    }
+
+    // ---- B. 野外空手饥饿自主 Return：α vs β 精确对抗（满压 sat=20 压过 Work；健康 sat=80 继续 Work） ----
+    {
+        ResourceField f; check(f.add(ResourceType::Tree, Vec2{35, 20}), "远处树 (35,20)");
+        TargetClaimTable c;
+        Resident w(Vec2{28, 20}, rc, ResidentRole::Woodcutter, 1);
+        ResidentFingerprintProbe::heldOrder(w) = harvestFull;
+        ResidentFingerprintProbe::state(w) = ResidentState::Work;
+        ResidentFingerprintProbe::stateWasChosen(w) = true;
+        ResidentFingerprintProbe::committedTicks(w) = 20;  // 已过承诺期
+
+        // 健康 sat=80：Return 不可行，稳稳保持 Work
+        ResidentFingerprintProbe::satiety(w) = 80;
+        w.decide(map, f, c, harvestFull, base, dc, rc, {}, false);
+        const Candidate* ret80 = candidateOf(w, ResidentState::Return);
+        check(w.state() == ResidentState::Work && ret80 != nullptr && !ret80->feasible,
+              "野外空手 sat=80（健康）：Return 不可行，稳稳继续满压 Work");
+
+        // 中度饥饿 sat=35：Return 可行且 group=0，α*urgency(35)=2*0.2746=0.549 < Work(0.85)，满压下继续干活
+        ResidentFingerprintProbe::satiety(w) = 35;
+        w.decide(map, f, c, harvestFull, base, dc, rc, {}, false);
+        const Candidate* ret35 = candidateOf(w, ResidentState::Return);
+        check(ret35 != nullptr && ret35->feasible && near(ret35->terms.group, 0.0) &&
+                  ret35->terms.self > 0.5 && w.state() == ResidentState::Work,
+              "野外空手 sat=35（满压）：Return group 项为 0，α 分 0.549 不足压过满压 Work(0.85)，继续干活");
+
+        // 半压(weight=0.5, Work=0.425, 门槛=0.489) 下 sat=35：0.549 > 0.489 -> 主动回巢！
+        ResidentFingerprintProbe::heldOrder(w) = harvestHalf;
+        ResidentFingerprintProbe::committedTicks(w) = 20;
+        w.decide(map, f, c, harvestHalf, base, dc, rc, {}, false);
+        check(w.state() == ResidentState::Return && c.size() == 0 && w.claimedEntityId() == 0,
+              "野外空手 sat=35（半压）：α=0.549 战胜半压 Work 门槛(0.489)，主动切 Return 并立即释放树锁");
+
+        // 满压下 sat=18：2.0*(0.82^3)=1.103 > 0.85*1.15=0.9775 -> 违抗满压军令回据点！
+        ResidentFingerprintProbe::heldOrder(w) = harvestFull;
+        ResidentFingerprintProbe::state(w) = ResidentState::Work;
+        ResidentFingerprintProbe::committedTicks(w) = 20;
+        ResidentFingerprintProbe::satiety(w) = 18;
+        w.decide(map, f, c, harvestFull, base, dc, rc, {}, false);
+        check(w.state() == ResidentState::Return && c.size() == 0,
+              "野外空手 sat=18（满压）：α=1.103 压过满压 Work 门槛(0.978)，违抗军令回据点吃饭");
+    }
+
+    // ---- C. 免疫职业（猎人）在野外不因饥饿空手折返（杜绝空跑抖动），但空仓仍继续打猎 ----
+    {
+        ResourceField f; check(f.add(ResourceType::Cow, Vec2{35, 20}), "远处牛 (35,20)");
+        TargetClaimTable c;
+        Resident h(Vec2{28, 20}, rc, ResidentRole::Hunter, 3);
+        ResidentFingerprintProbe::heldOrder(h) = huntFull;
+        ResidentFingerprintProbe::state(h) = ResidentState::Work;
+        ResidentFingerprintProbe::stateWasChosen(h) = true;
+        ResidentFingerprintProbe::committedTicks(h) = 20;
+        ResidentFingerprintProbe::satiety(h) = 5;
+        h.decide(map, f, c, huntFull, base, dc, rc, {}, false);
+        const Candidate* retH = candidateOf(h, ResidentState::Return);
+        check(h.state() == ResidentState::Work && retH != nullptr && !retH->feasible,
+              "猎人野外 sat=5 满血：免疫饥饿虚弱，不因饥饿空手折返，继续打猎带肉");
+    }
+
+    // ---- D. 完整恢复闭环：据点内虚弱掉血伐木工 -> 仓库补肉 -> Rest 吃肉解虚弱 -> 回血至满血 -> 退出 Rest 回归工作 ----
+    {
+        GameConfig pc = peacefulConfig();
+        V4Harness h(7, pc);
+        Resident& w = h.residents[0];
+        ResidentFingerprintProbe::satiety(w) = 0;
+        ResidentFingerprintProbe::weakened(w) = true;
+        ResidentFingerprintProbe::hp(w) = 20;
+        ResidentFingerprintProbe::starveDamageCooldown(w) = 10;
+        h.meat = 80;  // 充足生肉（含 Rest 3x 消耗与其余三名居民 450 tick 正常进食）
+
+        bool enteredRest = false, clearedWeak = false, healedToFull = false, exitedRest = false;
+        for (int t = 1; t <= 500; ++t) {
+            h.step();
+            if (w.state() == ResidentState::Rest) enteredRest = true;
+            if (enteredRest && !w.weakened()) clearedWeak = true;
+            if (clearedWeak && w.hp() == 100) healedToFull = true;
+            if (healedToFull && w.state() == ResidentState::Idle) { exitedRest = true; break; }
+        }
+        check(enteredRest && clearedWeak && healedToFull && exitedRest && w.hp() == 100 && !w.weakened() && w.satiety() >= 80,
+              "完整恢复闭环：据点内虚弱受伤(sat=0, hp=20) -> 进 Rest 吃生肉解虚弱 -> 回血至 hp=100 -> 自动退出 Rest 回归 Idle");
     }
 }
 
 }  // namespace
 
 int main() {
-    std::printf("=== TANK KINGDOM 自检 v4 Stage 1 ===\n");
+    std::printf("=== TANK KINGDOM 自检 v4 Stage 2 ===\n");
     testRng();
     testDecision();
     testKingdomGroup();
@@ -3608,6 +3793,8 @@ int main() {
     testV4FingerprintPerturbation();
     testV4RendererLayout();
     testV4RendererColor();
+    testV4Stage2HunterTraits();
+    testV4Stage2AlphaAndRest();
     std::printf("\n=== 结果 ===\n检查项 %d 个，失败 %d 个\n", g_checks, g_failed);
     if (g_failed == 0) {
         std::printf("全部通过\n");

@@ -1,8 +1,6 @@
 // fingerprint.cpp
 #include "fingerprint.h"
 
-#include <cstdio>
-
 namespace tk {
 
 std::string Fingerprint::hex() const {

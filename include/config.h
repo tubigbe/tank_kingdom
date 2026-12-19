@@ -10,13 +10,13 @@
 //     每帧仍只跑 1 tick，只是帧间睡眠翻倍（frameIntervalMs * 2）。
 // 所以 0.5x / 1x / 10x / --turbo 在同一串 tick 级输入下世界逐位一致。
 //
-// 【权重全 0 是什么意思】
+// 【效用公式的四个权重】
 // DecisionConfig 是效用公式的四个权重：
 //     行为分 = α·自身需求 + β·群体任务 + γ·环境 − δ·代价
-// 当前只有 β = 1.0，其余全 0。这是故意的隔离实验：
-// 只开 β 时，个体 100% 服从群体给出的契合度表；α/γ/δ 的开关留给后续阶梯。
-// 群体下发的 β 有效值 = DecisionConfig::beta * GroupOrder::weight，
-// 后者随王国三类资源的缺口比例实时变化。
+// v4 Stage 2 打开了 α = 2.0 与 β = 1.0 共存：
+//   * 饱食度/血量充足时 urgency 接近 0，个体主要听群体命令；
+//   * 饥饿或受伤时 α·urgency 急剧抬头，可压过 β 主动回据点吃生肉/休养回血。
+// 群体下发的 β 有效值 = DecisionConfig::beta * GroupOrder::weight。
 // ============================================================================
 #pragma once
 
@@ -124,7 +124,7 @@ struct ResidentConfig {
     int minerMineTicks = 10;    // 矿工在矿脉相邻格读条多少 tick 挖一次
     int minerCarryCapacity = 3; // 矿工一趟背 3 铁矿
 
-    // ---- v4 生理（Stage 1：饱食度消耗 / 虚弱扣血 / 据点内吃生肉）----
+    // ---- v4 生理（饱食度消耗 / 虚弱扣血 / 猎人特质 / 据点吃生肉 / Rest 休养回血）----
     // 饱食度按“消耗点”累计：只有据点内 Idle 按 satietyDrainIdle(1) 累加（1×），
     // 其余所有状态与位置（Work/Return/Rest、任何据点外）一律 satietyDrainWork(3)（3×）。
     // 每累计满 satietyCostPerPoint(15) 点扣 1 点 satiety_：故 Idle 15 tick 掉 1 点，
@@ -133,23 +133,27 @@ struct ResidentConfig {
     int satietyDrainIdle = 1;      // 据点内 Idle 每 tick 累加的消耗点（1×）
     int satietyDrainWork = 3;      // 其余状态/位置每 tick 累加的消耗点（3×）
 
-    // 饿到 satiety_==0 进入虚弱（ResidentCondition::Weakened）：停止累计消耗点，
+    // 饿到 satiety_==0 进入虚弱（ResidentCondition::Weakened，猎人免疫）：停止累计消耗点，
     // 每 starveDamageIntervalTicks 扣 starveDamageAmount 点血，最多扣到 minHpFloor。
-    // 绝不饿死、绝不删除实体。Stage 1 的虚弱只饿血，不回血。
+    // 绝不饿死、绝不删除实体。
     int minHpFloor = 1;                 // 饥饿扣血的最低血量（绝不归 0）
     int starveDamageIntervalTicks = 10; // 虚弱后每隔多少 tick 扣血一次
     int starveDamageAmount = 1;         // 每次饥饿扣血量
 
     // 据点内吃生肉：satiety_ <= eatTriggerSatiety 的 Idle/Rest 可申请吃 1 块，
-    // 由内核 ⑥ 权威扣库存肉 1 块后才调用 applyMeal。每块恢复 meatSatietyRestore。
-    int meatSatietyRestore = 5;  // 每块生肉恢复的饱食度
-    int eatTriggerSatiety = 95;  // 据点内允许申请吃生肉的上限（satiety <= 95）
-    int eatCooldownTicks = 4;    // 吃生肉冷却（防单 tick 连吃）
+    // 由内核 ⑥ 权威扣库存肉 1 块后才调用 applyMeal。
+    // 职业特质：猎人免疫饥饿虚弱，且每块生肉恢复量为基础值的 hunterMeatSatietyMultiplier 倍（默认 2x = +10）。
+    int meatSatietyRestore = 5;            // 基础职业每块生肉恢复的饱食度
+    int hunterMeatSatietyMultiplier = 2;   // 猎人吃生肉的饱食恢复倍率（5 * 2 = 10）
+    bool hunterImmuneToHungerWeakening = true;  // 猎人不会因饥饿进入虚弱或饥饿扣血
+    int eatTriggerSatiety = 95;            // 据点内允许申请吃生肉的上限（satiety <= 95）
+    int eatCooldownTicks = 4;              // 吃生肉冷却（防单 tick 连吃）
 
-    // 预留给 Stage 2 Rest 回血（Stage 1 不读取、不生效；restHealAccum_ 已进指纹）。
-    int restHealIntervalTicks = 10;  // Rest 每隔多少 tick 回一次血（Stage 2）
-    int restHealAmount = 2;          // Rest 每次回血量（Stage 2）
-    int restExitSatiety = 90;        // Rest 退出饱食度线（Stage 2）
+    // Stage 2：据点内 Rest 回血与野外饥饿/受伤自主 Return 门控。
+    int restHealIntervalTicks = 10;  // Rest 在据点内且 satiety>0 时每隔多少 tick 回一次血
+    int restHealAmount = 2;          // Rest 每次回血量（封顶 maxHp）
+    int restExitSatiety = 90;        // Rest 吃肉恢复的目标退出线（satiety>=90 且满血后退出）
+    int hungryReturnThreshold = 50;  // 野外空手时饱食 <=50（或不满血）允许 Return 参与 α vs β 竞争
 };
 
 // ---------------------------------------------------------------------------
@@ -160,7 +164,7 @@ struct ResidentConfig {
 // heldOrder_ 只在个体踏入 10×10 据点范围内时同步；野外沿用出门前的旧令。
 // ---------------------------------------------------------------------------
 struct DecisionConfig {
-    double alpha = 0.0;  // 自身需求 —— 留给后续阶梯
+    double alpha = 2.0;  // 自身需求（v4 Stage 2 开启，满压下饱食<=21可压过群体主动回巢）
     double beta = 1.0;   // 群体任务的基准权重
     double gamma = 0.0;  // 环境 —— 关闭
     double delta = 0.0;  // 代价（距离） —— 关闭
@@ -225,9 +229,7 @@ struct GameConfig {
     KingdomConfig kingdom;
     ViewConfig view;
 
-    int tickMs = 33;                     // 一个逻辑 tick 多长（逻辑时间的唯一来源）
-    int frameIntervalMs = 33;            // 两帧之间至少睡多久（只影响观感）
-    int defaultSpeedMultiplier = 1;      // 初始倍速（档位表在 main）
+    int frameIntervalMs = 33;  // 两帧之间至少睡多久（只影响观感，逻辑只看整数 tick）
 };
 
 }  // namespace tk

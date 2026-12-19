@@ -4,9 +4,9 @@ C++17 终端**鱼缸**。
 
 > 玩家不操控任何角色。玩家在缸外面：调需求、变速、暂停，然后**看王国在它自己的控制程序驱动下怎么应对、怎么发展**。
 
-当前是 **v4 Stage 1（Phase A 隔离闭环，叠在 v3 骨架上）**：默认完整的 50×50 世界——聚团山体、可涉水河流、山脚有限储量的铁矿脉、会游荡也会被猎杀的动物。王国有 **10×10 据点**与 **4 名居民：2 伐木工 + 1 猎人 + 1 矿工**；可分别手动催**木材 / 肉类 / 铁矿**，也可停工。界面仍是**左右分栏的严格全图**。
+当前是 **v4 Stage 2（Phase B：α=2.0 共存博弈 + 猎人特质 + Rest 回血）**：默认完整的 50×50 世界——聚团山体、可涉水河流、山脚有限储量的铁矿脉、会游荡也会被猎杀的动物。王国有 **10×10 据点**与 **4 名居民：2 伐木工 + 1 猎人 + 1 矿工**；可分别手动催**木材 / 肉类 / 铁矿**，也可停工。界面仍是**左右分栏的严格全图**。
 
-**v4 Stage 1 新在哪**：四名居民有会随时间消耗的**饱食度**和会被饿掉的**血量**（`Healthy/Weakened` 与 `Idle/Work/Return/Rest` 四态正交）。饿到 0 进虚弱，此后每 10 tick 扣 1 血、最低 1 血，绝不死亡/删实体；据点内 Idle/Rest 的居民可申请吃生肉（每块 +5 饱食、可解除虚弱，但只回饱食不回血）。居民**只在据点内上报**自己的饱食/血量/虚弱，王国凭此自主算出一路**饥饿肉压**，与玩家手动肉压直接叠加，驱动猎人外出打猎、回据点交货，再由据点内饥饿者吃掉。仍 `alpha=0.0, beta=1.0, gamma=0.0, delta=0.0`（β 主导的隔离实验，不开启 α）；`Rest` 回血等留给 Stage 2。
+**v4 Stage 2 新在哪**：在 Stage 1 饱食消耗、据点内上报、王国自主饥饿肉压与生肉补给闭环之上，本轮开启 **`DecisionConfig::alpha = 2.0` 与 `beta = 1.0` 共存博弈**，落地 **据点内 `Rest` 休养回血**（每 10 tick +2 血，饱食 ≥90 且满血自动退出）和 **野外饥饿/受伤自主 `Return` 抗命回巢**；新增可扩展的 **`RoleTraits` 职业特质表**，赋予猎人**免疫饥饿虚弱**与**吃生肉 2× 饱食恢复（+10，其余职业 +5）**，并通过 `ResidentStatusReport::meatSatietyRestore` 上报让王国准确估算需肉量；同时清除了全仓库历史冗余接口并收拢公共逻辑。
 
 > 一页纸架构规格：[`.dsh/logs/design/架构.md`](.dsh/logs/design/架构.md) ← **先看这个**
 > 来源与路线图：[`.dsh/logs/design/项目来源与展望.md`](.dsh/logs/design/项目来源与展望.md) · 工程日志：[`.dsh/logs/工程日志.md`](.dsh/logs/工程日志.md)（只追加） · 改动须知：[`AGENTS.md`](AGENTS.md)
@@ -56,11 +56,12 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Iinclude main.cpp src/*.cpp -o tank
 ### v4 自动行为：饿 → 虚弱 → 上报 → 自主催猎 → 吃生肉（都不需要按键）
 
 - **饱食消耗**：开局饱食 100、血量 100。每 tick 结算一次：只有**据点内且当前状态 Idle** 累加 1 消耗点（1×），每满 15 点扣 1 点饱食 → **15 tick 扣 1 点**；其余所有状态与位置（据点内 Work/Return/Rest、任何据点外包括野外 Idle）累加 3 消耗点（3×）→ **5 tick 扣 1 点**。余数保留到下次；虚弱期间停止累加。
-- **饿到 0 → 虚弱**：饱食首次跌到 0 的那个 tick 进入虚弱（`Weakened`），**当 tick 不扣血**，装填 10 tick 倒计时；之后每 10 tick 扣 1 血，最低到 **1 血**，绝不死亡、绝不删实体。无自然回血；`Rest` 在 Stage 1 不回血。
+- **饿到 0 → 虚弱（猎人免疫）**：非免疫职业（伐木工/矿工）饱食首次跌到 0 的那个 tick 进入虚弱（`Weakened`），**当 tick 不扣血**，装填 10 tick 倒计时；之后每 10 tick 扣 1 血，最低到 **1 血**，绝不死亡、绝不删实体。**猎人特质**：免疫饥饿虚弱（饱食 0 也不进虚弱、不扣血、不打断打猎与归巢），保证食物链不断裂。
 - **虚弱限制**：虚弱时不能工作（`Work` 不可行，note“虚弱饥饿，无法工作”；若正在 Work 中饿到 0，当 tick 立即释放目标转 Idle）。据点外虚弱者被冻结：即使背着货、状态是 Return，也不移动、不归巢、不交货，只能原地继续扣血；据点内虚弱者可待命、可正常回巢交货，也可以申请吃生肉。虚弱不改字形，但左栏地图与右栏状态行都把它染成**亮红**。
-- **吃生肉**：仅当居民**在据点内、状态是 Idle 或 Rest、吃生肉冷却为0、饱食 ≤95** 时在 ⑤ 末尾申报请求；不要求已经虚弱（普通饥饿也吃），也不看库存。⑥ 内核按 #1→#4 顺序审批：库存至少有 1 块肉才扣 1 块并回调进食——饱食 **+5**（封顶 100）；若饱食变为 >0 则解除虚弱并清饥饿扣血倒计时；每次成功进食后吃冷却置 **4**（之后每 tick 递减，4 tick 后冷却归0可再申请）。没有肉时请求被拒：不扣库存、不恢复、也不置冷却。吃生肉**只恢复饱食，不回血**。
-- **据点内上报**：每个 tick 的 ⑥-3，仅此刻在据点内的居民把 `{satiety, hp, weakened}` 报给王国；王国按居民 id 覆盖保存最后一份，野外状态不上报、王国不心灵感应。王国已知的“上报饥饿/上报虚弱”都是这份最后报告的口径，可能滞后于活体。
-- **两路肉压**：`手动肉压` 来自玩家的手动肉目标缺口；`饥饿肉压` 来自最后上报与当前肉库存（饱食 ≤80 视为上报饥饿，每人按 `ceil((90 - 饱食)/5)` 块估算，汇总减去现有肉库存得块缺口，再按肉批次 6 换算为 0..100；若已知有上报虚弱且肉库存 ≤0 直接拉满 100）。最终 `肉压力 = clamp(手动 + 饥饿, 0, 100)`，直接相加不互相覆盖。王国每 tick 都重算，所以压力会随交货、吃肉、上报变化而升降，并非一次性闩锁；完整公式、`stopAll` 语义与实测见 **3.7**。
+- **吃生肉与 Rest 回血**：仅当居民**在据点内、状态是 Idle 或 Rest、吃生肉冷却为0、饱食 ≤95** 时在 ⑤ 末尾申报请求；⑥ 内核按 #1→#4 顺序审批，库存 ≥1 才扣 1 块并回调进食——基础职业饱食 **+5**，**猎人 2×=+10**（封顶 100），若饱食变为 >0 则解除虚弱并清饥饿扣血倒计时，吃冷却置 **4**。吃生肉只回饱食不直接回血；**Stage 2 启用 `Rest` 回血**：据点内进入 `Rest` 且 `satiety > 0 && hp < maxHp` 时每 **10 tick 回 +2 血**，直到 `satiety >= 90 && hp >= maxHp` 自动退出。
+- **α=2.0 自主回巢博弈**：当非免疫职业在野外空手且 `satiety <= 50`（或任意职业不满血）时，允许 `Return` 参与 `α·urgency` 与 `β·Work` 的真刀真枪竞争（群体契合度归 0）；满压下非免疫工人饿到 `satiety <= 21` 时会主动违抗军令释放目标锁回据点吃饭。猎人免疫饥饿虚弱，野外不因饥饿空手折返（仅受伤折返）。
+- **据点内上报**：每个 tick 的 ⑥-3，仅此刻在据点内的居民把 `{satiety, hp, weakened, meatSatietyRestore}` 报给王国；王国按居民 id 覆盖保存最后一份，野外状态不上报、王国不心灵感应。王国已知的“上报饥饿/上报虚弱”都是这份最后报告的口径，可能滞后于活体。
+- **两路肉压**：`手动肉压` 来自玩家的手动肉目标缺口；`饥饿肉压` 来自最后上报与当前肉库存（饱食 ≤80 视为上报饥饿，每人按 `ceil((90 - 饱食)/report.meatSatietyRestore)` 块估算——猎人按 10、其余按 5，汇总减去现有肉库存得块缺口，再按肉批次 6 换算为 0..100；若已知有上报虚弱且肉库存 ≤0 直接拉满 100）。最终 `肉压力 = clamp(手动 + 饥饿, 0, 100)`，直接相加不互相覆盖。王国每 tick 都重算，完整公式、`stopAll` 语义与实测见 **3.7**。
 
 ### 图例（左栏）
 
@@ -71,7 +72,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Iinclude main.cpp src/*.cpp -o tank
 | `o` | 暗灰 | 居民 `Idle`：待命 |
 | `@` | 亮黄 | 居民 `Work`：按职业工作（伐木工/猎人/矿工都可能是 `@`；河里半速） |
 | `R` | 亮绿 | 居民 `Return`：回据点 / 踏入即交货 |
-| `z` | 亮青 | 居民 `Rest`：保留状态（Stage 1 无恢复量、不回血；预留参数给 Stage 2） |
+| `z` | 亮青 | 居民 `Rest`：据点内进食/回血休养（每 10 tick +2 血；饱食 ≥90 且满血退出） |
 | `B` | 亮青 | 据点中心（默认 (25,25)） |
 | `.` | 青色 | 据点 10×10 内其余空平地（默认 x,y∈[20..29]） |
 | `T` / `C` / `S` / `k` | 绿 / 黄 / 亮白 / 亮黄 | Tree 树 / Cow 牛 / Sheep 羊 / Chicken 鸡 |
@@ -82,7 +83,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Iinclude main.cpp src/*.cpp -o tank
 
 ---
 
-## 3. 三层架构与 v4 Stage 1 机制（沿用 v3 骨架）
+## 3. 三层架构与 v4 Stage 2 机制（α=2.0 + 猎人特质 + Rest 回血）
 
 ```
 王国层 Kingdom ──KingdomDemand{木压力, 肉压力=手动+饥饿, 铁压力}──▶ 群体层 KingdomGroup
@@ -97,7 +98,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Iinclude main.cpp src/*.cpp -o tank
 | 层 | 现在做什么 |
 | --- | --- |
 | **王国层** `Kingdom` | 木/肉/铁各一套**手动** `{target, batchSize}`（默认 5 / 6 / 9）；木/铁压力 = `clamp(floor(缺口 * 100 / 批次), 0, 100)`。v4 肉压分两路：`manualMeatPressure_`（手动目标缺口）+ `hungerMeatPressure_`（据点上报估算的饥饿缺口，默认阈值80/目标90），最终 `demand.meatPressure=clamp(手动+饥饿,0,压力上限)`；⑥-3 每 tick 都按 `lastReports_` 与当前肉库存重算饥饿路、并按冻结的手动目标与当前肉库存重算手动路。持有 `KingdomBase`：默认 `center=(25,25), level=1, width=10, height=10` → `[20..29]²` 共100格 |
-| **群体层** `KingdomGroup` | 无行为状态纯函数（别名 `WoodcutterGroup` 保留）：每职业只读自己那份压力；`p>0 且 p>=阈值(默认1)` → `Harvest/Hunt/Mine`、`weight=clamp01(p/100)`；否则 `Standby`、`weight=1.0`。狩猎读的是叠加后的 `demand.meatPressure`，不区分手动/饥饿来源 |
+| **群体层** `KingdomGroup` | 完全无状态纯函数：每职业只读自己那份压力；`p>0 且 p>=阈值(默认1)` → `Harvest/Hunt/Mine`、`weight=clamp01(p/100)`；否则 `Standby`、`weight=1.0`。狩猎读的是叠加后的 `demand.meatPressure`，不区分手动/饥饿来源 |
 | **个体层** `Resident` ×4 | ③④ 只读：据点内同步本职业最新命令 → 探测未锁定目标 → 四候选打分选状态（虚弱使 `Work`/野外 `Return` 不可行）→ `Work` 时独占认领；⑤ 固定顺序执行：冷却递减 → 生理结算（饱食消耗/虚弱/饥饿扣血）→ 未被冻结时走/砍/攻击/采矿/归巢交货 → 末尾申报吃生肉请求；⑥ 经内核落账/审批进食/上报刷新肉压 |
 
 ### 3.1 三类资源的账与压力
@@ -137,10 +138,10 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Iinclude main.cpp src/*.cpp -o tank
 
 ```
 行为分 = α·自身需求 + (β · heldOrder_.weight)·群体契合度 + γ·环境 − δ·代价
-当前 alpha=0, beta=1.0, gamma=0, delta=0（仅群体项生效）；四项特征先归一化；Candidate.total()=可行?总分:0
+当前 alpha=2.0, beta=1.0, gamma=0, delta=0（α 与 β 共存博弈）；四项特征先归一化；Candidate.total()=可行?总分:0
 ```
 
-木材压力 100 时 `beta=1.000`，Work 群体项 `1.0×1.0×0.85=0.850`；交货后压力 80，据点内个体下一 tick 同步新令后 Work 项 `1.0×0.8×0.85=0.680`。右栏 `四项` 与 `Top3` 显示同一份 `ScoreTerms`。
+木材压力 100 时 `beta=1.000`，Work 群体项 `1.0×1.0×0.85=0.850`；交货后压力 80，据点内个体下一 tick 同步新令后 Work 项 `1.0×0.8×0.85=0.680`。当饱食度/血量下降时，自身项 `α·urgency` 随之抬头，可在 `Return`（野外空手）或 `Rest`（据点内）与群体命令竞争。右栏 `四项` 与 `Top3` 显示同一份 `ScoreTerms`。
 
 | 群体任务 | Idle | Work | Return | Rest | beta（weight） |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -149,9 +150,10 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Iinclude main.cpp src/*.cpp -o tank
 | `Hunt` 狩猎 | 0.20 | 0.85 | 1.00 | 0.00 | `clamp01(meatPressure/100)` |
 | `Mine` 采矿 | 0.20 | 0.85 | 1.00 | 0.00 | `clamp01(ironPressure/100)` |
 
-- **四状态**：`Idle` 待命不动；`Work` 按职业工作；`Return` 归巢交货；`Rest` 保留（α 未开、Stage 1 无恢复量/不回血）。v4 `satiety/hp` 已动态，但 `selfFit`/环境/代价权重仍为0，当前打分只由群体项决定；`Rest` 的 `selfFit` 公式保留但不影响当前分数。
-- **`Work` 可行（v4）** = **不虚弱**（`!weakened_`）**且**未满载（`carryingAmount_ < carryCapacity_`）**且**探测到可用目标（未锁、树格/站位未被其他王国实体占、矿有可达站位）。不可行原因优先：虚弱 → `虚弱饥饿，无法工作`（无论是否满载/有无目标）；否则如`已满载，先回据点交货`、`地图上没有…`、`所有树/猎物/矿脉已被队友锁定`、`无可用未锁定资源`。`Top3` 仍列出不可行候选并标 `[不可行]`、分数0，但永远不会被选中。
-- **`Return` 可行（v4）** = **不是“虚弱且在据点外”**，并且（背上有货，**或**（在据点外且（手持旧令为 `Standby` 或 当前没有可行工作）））。据点内空手想 Return 仍不可行；**虚弱者在据点外一律不可行**（note `野外虚弱，原地待命`，哪怕背货/旧令为 Return）；据点内虚弱者有货仍可 Return 交货。
+- **四状态**：`Idle` 待命不动（`selfFit=0.0`）；`Work` 按职业工作；`Return` 归巢交货/野外饥饿受伤自主折返；`Rest` 据点内进食/回血休养（每 10 tick +2 血，饱食 ≥90 且满血退出；休养回血中带 `0.15` 底分防被 `Standby Idle` 打断）。
+- **`Work` 可行（v4）** = **不虚弱**（`!weakened_`，猎人免疫饥饿虚弱）**且**未满载（`carryingAmount_ < carryCapacity_`）**且**探测到可用目标。`Top3` 仍列出不可行候选并标 `[不可行]`、分数0，但永远不会被选中。
+- **`Return` 可行（v4 Stage 2）** = **不是“虚弱且在据点外”**，并且（背上有货，或野外待命/无活可干，**或**（在据点外且（非免疫职业 `satiety <= 50` 或 任意职业 `hp < maxHp`）））。野外仅因自身需求触发的空手 `Return` 其群体契合度记为 `0.0`，须靠 `α·urgency` 压过 `β·Work`（满压下非免疫工人 `satiety <= 21` 主动回巢）；猎人不因饥饿空手折返。
+- **`Rest` 可行（v4 Stage 2）** = 在据点内，且（（仓库有肉 `baseHasMeat` 且 `satiety < 90`）或（`hp < maxHp` 且 `satiety > 0`））。野外、满状态、空仓满血、空腹无肉时均不可行（杜绝空仓躺平死锁）。
 - 迟滞：`switchMargin=1.15`、`commitTicks=10`；挑战者须超过当前分×1.15（当前分<=0 时 >0 即可）。但**当前状态不可行时立即换**；`stateComplete_`（刚完成任务）豁免承诺期。
 - **归巢**：若已在 10×10 据点内立即交货（有背货则整份申报并清空背负；空手也完成归巢，申报 None/0）。在外则每次走一步前收集据点矩形内**在界内、可通行（Floor/Water）、未被其他王国实体占用**的格，按到当前位置的曼哈顿距离升序（平局 y 小、再 x 小），依次尝试加权最短路，第一个有路的走一步；踏入矩形任意合法格的当 tick 立即交货。
 
@@ -228,15 +230,16 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Iinclude main.cpp src/*.cpp -o tank
 
 - **上报**：`receiveReport(report)` 按 `residentId` 覆盖该居民最后报告。字段：`residentId, satiety, maxSatiety, hp, maxHp, weakened`（`max*` 取自配置）。新局 `reset` 清空；开局四名出生后立刻在据点内上报（满值/Healthy）并刷新 → 两路皆0。
 - **每 tick 上报与刷新（⑥-3）**：仅此刻 `base.contains(position)` 的居民调用 `makeStatusReport` 上报；随后**每 tick 无条件**调用 `refreshMeatPressure(game.meat, cfg.kingdom, cfg.resident)`。野外者不更新报告，其旧报告会一直保留到下次回据点覆盖或新开一局；因此“上报饥饿/上报虚弱”是王国账本口径，可能滞后于活体。⑥-2 吃生肉先发生，故 ⑥-3 上报的是吃后/扣血后的饱食血量与扣后的肉库存。
-- **饥饿肉压（`hungerMeatPressure_`）公式**（常量默认值来自 `KingdomConfig: hungerReportThreshold=80, hungerTargetSatiety=90` 与 `ResidentConfig: meatSatietyRestore=5`）：
+- **饥饿肉压（`hungerMeatPressure_`）公式**（默认 `hungerReportThreshold=80, hungerTargetSatiety=90`，基础 `meatSatietyRestore=5`、猎人通过 `report.meatSatietyRestore` 上报 `10`）：
 
 ```
-restore = max(1, meatSatietyRestore)                                  // 默认 5
+defaultRestore = max(1, meatSatietyRestore)                           // 默认 5（回退值）
 need = 0; anyWeakened = false
 对 lastReports_ 中每条报告（按 residentId 升序）:
     if report.satiety <= hungerReportThreshold:                       // 默认 <=80 算上报饥饿
+        restore = report.meatSatietyRestore > 0 ? report.meatSatietyRestore : defaultRestore
         gap = max(1, hungerTargetSatiety - report.satiety)            // 默认 90 - satiety，至少1
-        need += ceil(gap / restore) = (gap + restore - 1) / restore  // 每人补到90线所需块数，向上取整
+        need += ceil(gap / restore) = (gap + restore - 1) / restore  // 猎人 80->90 需 1 块，其余需 2 块
     anyWeakened = anyWeakened || report.weakened
 
 autoDeficit = max(0, need - max(0, 当前肉库存 game.meat))             // 还差几块
@@ -245,31 +248,31 @@ hunger = clamp(floor(autoDeficit * 100 / batch), 0, max(0, pressureMax))
 if anyWeakened && 当前肉库存 <= 0: hunger = max(0, pressureMax)       // 已知有人虚弱且一块肉都没有：保底拉满
 ```
 
-  例：饱食80 → gap10 → `ceil(10/5)=2` 块；饱食79 → gap11 → 3 块；饱食85 不算上报饥饿。四人都报80、库存0 → need8 → `floor(8*100/6)=133` → 夹到100。虚弱保底只看报告里的 `weakened` 与库存是否 ≤0，不要求该人仍满足饥饿线。库存为负按0算（正常不会为负）。
+  例：非猎人饱食80 → `ceil(10/5)=2` 块；猎人饱食80 → `ceil(10/10)=1` 块；四名（3非猎人+1猎人）都报80、库存0 → `need=7` → `floor(7*100/6)=116` 夹到100；tick302 #1 吃掉首块肉后 `need=5 → floor(5*100/6)=83`，即刻回落。虚弱保底只看报告里的 `weakened` 与库存是否 ≤0。
 - **手动肉压（`manualMeatPressure_`）公式**：`manual = clamp(floor(max(0, targetMeat - max(0, game.meat)) * 100 / max(1, 肉批次)), 0, pressureMax)`。它只由手动目标与当前库存决定；`requestMeatBatch`、`stopAll`、`onDelivered(Meat)` 以及每 tick 的 `refreshMeatPressure` 都会按此式重算它（`refresh` 还会先按配置刷新批次）。
 - **直接叠加**：`demand_.meatPressure = clamp(manualMeatPressure_ + hungerMeatPressure_, 0, pressureMax)`。两路各自先夹到上限再相加再夹一次，不互相覆盖；例如 `manual=50, hunger=50 → 100`；两路都100时最终仍100。群体层只读最终 `demand_.meatPressure`：p=100 → `Hunt weight=1.000`；p=66 → `weight=0.660`。
 - **这是每 tick 重算的响应式反馈**：⑥-3 必刷新，所以交货抬高库存、吃肉降低库存并改善上报、饱食继续下降使上报跨线，都会改变下一轮 manual/hunger/composite。压力不是“一次交货永久归零”的闩锁：库存被吃空后饥饿需求仍在就会回到高位；反过来也可能回落后再升。实测种子7中 manual 全程0，仅靠 hunger 就驱动了完整打猎—交货—吃肉循环。
 - **只读访问器**：`Kingdom::manualMeatPressure()`、`hungerMeatPressure()`、`reportedHungryCount(kcfg)`（最后报告中 `satiety<=threshold` 条数）、`reportedWeakenedCount()`（最后报告中 `weakened==true` 条数）、`lastReportOf(id)`（指针或 `nullptr`）、`reportCount()`、`demand()`。摘要与 `--trace` 的读取口径见 §9/§10。
 
-#### 实测：seed 7 无按键 600 tick 自主闭环
+#### 实测：seed 7 无按键 600 / 1000 tick 自主闭环（v4 Stage 2）
 
-以下为本轮构建在同一配置下的实测闭环（由门控产物记录；指纹只对该配置成立，不是常量）：
+以下为当前构建在同一配置下的实测闭环（指纹只对该配置成立，不是常量）：
 
 | tick | 发生的事（实测） |
 |---:|---|
-| 300 | 四名居民此前都在据点内 Idle；1× 消耗使饱食从 100 降到 80（无人虚弱）。⑥-3 上报饱食80命中阈值：need=4人×2块=8，库存0 → `floor(8*100/6)=133` 夹到100。`hungerMeatPressure=100`、manual=0、综合100。该 tick ①/② 仍用旧压力0，猎人也仍 Idle。 |
-| 301 | ①/② 读到综合肉压100 → `meatOrder = Hunt [狩猎], beta=1.000`；猎人在据点内同步并选 `Work` 外出狩猎。 |
-| 302 | 猎人首次回据点交货入库1块（⑥-1）；⑥-2 居民#1获批吃掉这块肉：饱食 80→85（+5），`eatCooldown=4`；肉库存扣回0。manual 仍0。 |
-| 347 | 居民 #1/#2/#4 同一 tick 各吃1块（共3块）；⑥-3 刷新后综合肉压从 100 回落到 66（manual 仍0）。这是压力随局面的响应式回落，而非一次归零。 |
-| 600 | 累计交肉 13 块、累计吃肉 13 块、库存肉 0；终态 manual=0、hunger=100、综合=100；最终指纹 `406076a7643a589c`。饥饿需求仍在、库存被吃空，所以压力保持高位。 |
+| 300 | 四名居民此前都在据点内 Idle；1× 消耗使饱食从 100 降到 80（无人虚弱）。⑥-3 上报饱食80命中阈值：3名非猎人各2块 + 猎人（2×上报10）1块 → `need=7`，库存0 → `floor(7*100/6)=116` 夹到100。`hungerMeatPressure=100`、manual=0、综合100。 |
+| 301 | ①/② 读到综合肉压100 → `meatOrder = Hunt [狩猎], beta=1.000`；猎人在据点内同步并外出狩猎。 |
+| 302 | 猎人首次回据点交货入库1块（⑥-1）；⑥-2 居民#1获批吃掉这块肉：饱食 80→85（+5），`eatCooldown=4`；剩余需肉 7→5，⑥-3 刷新后饥饿肉压与综合肉压即刻从 **100 回落到 83**（manual 仍0）。 |
+| 600 | 累计交肉 13 块 = 累计吃肉 13 块、库存肉 0、全员 `hp=100` 0 虚弱；终态 manual=0、hunger=100、综合=100；最终指纹 `861bfa5645444b02`。 |
+| 1000 | 1000 tick 长跑累计交肉 29 = 累计吃肉 29，全员 `hp=100` 0 虚弱；猎人虽降到 `sat=0` 但因免疫饥饿虚弱持续正常供肉；最终指纹 `b167bf7f878072db`。 |
 
-> 结论口径：Stage 1 打通了“饿 → 上报 → 王国自主产肉压 → 猎人打猎交货 → 据点内吃生肉”的闭环，并实测到肉压因上报改善/吃肉而回落（100→66）；**不要写成“压力会稳定恢复到0”**——600 tick 终态饥饿肉压与综合仍为100，库存0、需求仍在。
+> 结论口径：Stage 2 在打通反馈闭环的基础上解决了 Stage 1 猎人在野外饿弱停摆的问题，并在连续催木 600 tick 实测中验证了非免疫伐木工 `#2` 在野外 `sat=15` 时凭 `α=2.0` 压过满压 `β=1.0` 主动切 `Return` 回据点吃饭。
 
 #### 实测：停工 `0/S` 后手动肉压可以重新出现（v4 重要推论）
 
 - v3 里三项库存只增不减：停工把目标冻结为当时库存后缺口恒0，所以“停工后压力保持0”对木/铁仍成立。**v4 肉库存会被吃**：⑥-3 每 tick 仍调用 `refreshMeatPressure`，用冻结的手动目标减最新库存重算 manual；一旦 `game.meat` 被吃到低于停工目标，`max(0, targetMeat - meat)` 重新为正，手动肉压按同一公式重新出现，并与仍然保留的饥饿肉压相加。`stopAll` 清掉的只是当刻手动目标对应的 manual 值（置0后重算），不是永久免于手动缺口。
 - `stopAll` 也不清 `lastReports_` 和 `hungerMeatPressure_`，所以按 `0/S` 当刻及之后综合肉压仍可能 >0，猎人可能继续出猎。
-- 本轮脚本实测（`tools/smoke_test.ps1`）：按 `0` 的脚本后段观察到 `manualMeatPressure=16`、`combined=16`；按 `S` 的脚本后段观察到 `manual=50`、`hunger=100`、综合 `combined=100`。
+- Stage 2 脚本实测（`tools/smoke_test.ps1`）：按 `0` 的脚本后段观察到 `manualMeatPressure=16`、`combined=16`；按 `S` 的脚本后段观察到 `manual=66`、`hunger=100`、综合 `combined=100`。
 - 木/铁库存不会被消耗，停工后不会因消费反弹；晚到的肉仍入账抬高库存，之后被吃又可能压低——手动与饥饿两路都随公式动态变化。
 
 ---
@@ -313,10 +316,10 @@ if anyWeakened && 当前肉库存 <= 0: hunger = max(0, pressureMax)       // �
 
 - `tick`；`GameMap::mixInto`：宽高/矿参数/**每格地形+剩余矿储量**；`ResourceField::mixInto`：四刷新计时器、`nextId_`、每实例 `id/position/type/origin/hp/moveCooldown`；
 - `TargetClaimTable::mixInto`：条目数 + 按 key 有序的每条 `kind/entityId/tile.x/tile.y/owner`；
-- **`Kingdom::mixInto`（v4 扩展顺序）**：据点 `base_`（`center/level/width/height`）→ 三套 `target,batchSize` → 三压力 `demand_.woodPressure, meatPressure, ironPressure`（肉为叠加后综合值）→ `manualMeatPressure_` → `hungerMeatPressure_` → `lastReports_.size()` → 按 `residentId` 升序每条报告 `residentId, satiety, maxSatiety, hp, maxHp, weakened?1:0`。随后内核账本 `wood,meat,iron`；
-- 居民数组长度 + 每个 `Resident::mixInto`：id、职业、攻击/攻击冷却、位置/状态、目标/进度/所需tick、`hp,satiety,armor` → **紧接 v4 的 `satietyDrainAccum_, starveDamageCooldown_, eatCooldown_, restHealAccum_, weakened_?1:0`（`restHealAccum_` Stage 1 恒0也进指纹）** → 移动冷却、承诺计数/标记、**`heldOrder_.task` + `weight` 的 double 位模式**、背负类型/数量/容量、实体锁/矿格锁/站位、缓存路径；最后 `Rng::draws()`。
+- **`Kingdom::mixInto`（v4 Stage 2）**：据点 `base_`（`center/level/width/height`）→ 三套 `target,batchSize` → 三压力 `demand_.woodPressure, meatPressure, ironPressure`（肉为叠加后综合值）→ `manualMeatPressure_` → `hungerMeatPressure_` → `lastReports_.size()` → 按 `residentId` 升序每条报告 `residentId, satiety, maxSatiety, hp, maxHp, weakened?1:0, meatSatietyRestore`。随后内核账本 `wood,meat,iron`；
+- 居民数组长度 + 每个 `Resident::mixInto`：id、职业、攻击/攻击冷却、位置/状态、目标/进度/所需tick、`hp,satiety,armor` → `satietyDrainAccum_, starveDamageCooldown_, eatCooldown_, restHealAccum_, weakened_?1:0` → 移动冷却、承诺计数/标记、**`heldOrder_.task` + `weight` 的 double 位模式**、背负类型/数量/容量、实体锁/矿格锁/站位（已移除未复用的路径缓存字段）；最后 `Rng::draws()`。
 
-**不进指纹**：观测字段——面板理由、`source_`、`injections_`、`lastDecision_/lastCandidates_/decisionCount_`、消息与 TTL、倍速、暂停、渲染状态；v4 的 `Game::meatDeliveredTotal` / `meatEatenTotal` 累计观测只供摘要/`--trace`/验收，不参与决策也不进指纹。`lastReports_`、两路肉压与居民生理字段都是行为状态，均已进指纹；任何一项改变都会改变后续历史/指纹。
+**不进指纹**：观测字段——`injections_`、`lastDecision_/lastCandidates_/decisionCount_`、消息与 TTL、倍速、暂停、渲染状态；v4 的 `Game::meatDeliveredTotal` / `meatEatenTotal` 累计观测只供摘要/`--trace`/验收，不参与决策也不进指纹。`lastReports_`、两路肉压与居民生理字段都是行为状态，均已进指纹；任何一项改变都会改变后续历史/指纹。
 
 ---
 
@@ -356,7 +359,7 @@ std::vector<Vec2> findPath(const Vec2& from, const Vec2& to,
                            const TileCostFn& tileCostFn) const; // 回调返回 <=0 视作不可走
 ```
 
-- 默认二参 `findPath` 每格代价1；加权重载按固定 **Up,Down,Left,Right** 松弛，最小堆键 `(累计代价, 行优先格下标)` 稳定破平，只在严格更小时更新前驱。返回不含起点、含终点的最短路；起终点任一不可走/相同/空回调/不可达返回空。
+- 唯一寻路入口 `findPath(from, to, tileCostFn)` 按固定 **kCardinalDirs（Up,Down,Left,Right）** 松弛，最小堆键 `(累计代价, 行优先格下标)` 稳定破平，只在严格更小时更新前驱。返回不含起点、含终点的最短路；起终点任一不可走/相同/空回调/不可达返回空（历史无用的二参等权重载与 `hasLineOfSight` 已清理）。
 - 唯一地形代价 `Resident::terrainMoveCost(Tile)`：Floor→1、Water→2、Wall/Ore→0。居民每步重算最短路，回调为 `其他王国实体当前占位 ? 0 : terrainMoveCost(map.at(p))`；移动前再执行层校验一次。
 - 寻路与移动冷却共用代价：`moveCooldown_ = max(1, moveIntervalTicks=2) * terrainMoveCost(next)` → 进入平地后每 2 tick 一格、水格每 4 tick 一格，**河中严格半速**；走水路还是绕陆路由同一代价决定，寻路代价与真实到达时间不漂移。
 
@@ -377,11 +380,11 @@ std::vector<Vec2> findPath(const Vec2& from, const Vec2& to,
 - **自然刷新 `tickRespawn(map,cfg,rng)`（⑥ 后，无 base 参数）**：每物种独立整数计时器。仅当 `countNatural(type) < max(0,naturalCap)` 且 `respawnIntervalTicks>0` 时逐 tick +1；满间隔尝试补 1 个 `Natural`：候选为 `Floor` 且无世界实体的格，洗牌后优先满足 `minSpacing`（与任意世界实体曼哈顿≥间距），都太密则退回候选首格保证数量；成功清零计时器，失败（无可用 Floor 空格）保持到期值下 tick 重试。满额/上限0/间隔≤0 → 计时器清零且**不消耗随机数**。刷新在游荡后，新个体本 tick 不游荡。
 - **开局 `spawn(map,cfg,rng)`**：按 Tree→Cow→Sheep→Chicken，`want=min(max(0,initialCount),max(0,naturalCap))`；候选=所有 Floor 且无世界实体的格，洗牌后第一轮按 `minSpacing` 贪心，第二轮放宽间距补足 want。**数量是约束，间距是偏好**。全部 `origin=Natural`。
 - **来源 `SpawnOrigin`**：`Natural` 计入自然数/自然上限，会被自然刷新补充；`Kingdom` 不占自然上限、不计入自然数，仅由 `add(type,pos,Kingdom)` 放入（预留给未来王国培育）。`add` 是直接放置接口：只检查类型合法、坐标非负、该格无世界实体；不检查地形/自然上限/据点（调用方负责合法地形）；成功即分配新 id、满血、满冷却。
-- **与据点解耦**：`spawn(map,cfg,rng)`、`tickWander(map,rng)`、`tickRespawn(map,cfg,rng)` 都不接 `KingdomBase`；带 `base` 的旧重载完全忽略它。自然生成/刷新/游荡只认 `Floor` + 世界实体层内部互斥，不避开 10×10 据点、不看居民、不再有 `minDistanceFromSpawn`。世界实体可落在据点内/出生格上/与居民同格（跨层允许）；但任意两个世界实体永不同格。
+- **与据点解耦**：`spawn(map,cfg,rng)`、`tickWander(map,rng)`、`tickRespawn(map,cfg,rng)` 均不接 `KingdomBase`（历史兼容重载已清理）。自然生成/刷新/游荡只认 `Floor` + 世界实体层内部互斥，不避开 10×10 据点、不看居民、不再有 `minDistanceFromSpawn`。世界实体可落在据点内/出生格上/与居民同格（跨层允许）；但任意两个世界实体永不同格。
 
 ---
 
-## 7. 界面：方案 1A 左右分栏 + 严格全图（v4 Stage 1 观测台）
+## 7. 界面：方案 1A 左右分栏 + 严格全图（v4 Stage 2 观测台）
 
 - **总尺寸**：左栏 102 列（50×2 内容+2 边框）+ 右栏 56 列（内宽54+2 边框）= **158 列**；高度 50 行地图 + 上下边框 = **52 行**。`frameWidth()/frameHeight()` 恒等于实际 `compose()` 输出。
 - **固定取景**：`RenderState` 无 focus，`computeOrigin` 不读任何居民/资源坐标；完整视口 origin=(0,0)，显式小视口固定居中，越界格留空。
@@ -414,20 +417,20 @@ std::vector<Vec2> findPath(const Vec2& from, const Vec2& to,
 
 ```powershell
 .\build.ps1                              # 配置+编译 tank_kingdom.exe（零编译警告目标）
-cmake --build build --target verify       # 编译自检器 build\bin\verify.exe（v4 Stage 1）
+cmake --build build --target verify       # 编译自检器 build\bin\verify.exe（v4 Stage 2）
 .\build\bin\verify.exe                   # 退出码 0、失败 0、输出“全部通过”
 .\tools\smoke_test.ps1                   # 端到端回归：退出码 0、全部 [PASS]
 ```
 
-全部零编译警告、全绿才算完成。**测试口径（实测）**：旧 v2 的 `verify 351 项 / smoke 57 项` 与 v3 的 `verify 453 项 / smoke 113 项` 均属历史基线。**v4 Stage 1** 最终干净门控实测：`.\build.ps1 -Clean` 与 `cmake --build build --target verify` 均零编译警告；`.\build\bin\verify.exe` **842 / 842 全部通过**，`.\tools\smoke_test.ps1` **215 / 215 全部通过**（退出码均为 0）。
+全部零编译警告、全绿才算完成。**测试口径（实测）**：历史基线为 v2（`351 / 57`）、v3（`453 / 113`）、v4 Stage 1（`842 / 215`）。**v4 Stage 2** 最终干净门控实测：`.\build.ps1 -Clean` 与 `cmake --build build --target verify` 均零编译警告；`.\build\bin\verify.exe` **863 / 863 全部通过**，`.\tools\smoke_test.ps1` **222 / 222 全部通过**（退出码均为 0）。
 
 ### 8.1 `verify.exe`（C++ 可执行规格）
 
-`tools/verify.cpp` 链接当前 v4 Stage 1 源码，逐节输出 `[标题]` 与 `ok/FAIL`，末尾 `检查项 N 个，失败 M 个`，退出码 0 表示全过。**v3 时期覆盖（历史）**：Rng/打分基础；地图 50×50、边框、10×10 保护、河避让、矿脉边缘与连通、视线；矿 30 储量/每趟3/10次枯竭成 Floor、非法挖掘返回0、`mixInto` 含储量；等权/加权 Dijkstra、地形与占位代价0；生态表/id唯一递增/只落Floor不避据点/游荡含原地无逃跑/刷新计时上限/`damageById`/指纹；认领两类键/严格独占/幂等/释放/有序 `mixInto`；王国批次5/6/9、三种压力示例、二次催货、停工晚到、10×10边界、契合度表、三职业读压与动态β、Input脚本映射；三职业属性/移动节奏/伐木6tick/猎人10伤4tick/矿工10tick/枯竭、完成即转Return、10×10归巢空位排序、按职业无心灵感应、独占不共享、余量承诺；七段全链路木/肉/铁/stopAll与账本守恒；渲染158×52/右栏50行/配色/字形/降级/显式视口；指纹确定性。**v4 Stage 1** 的自检扩写以当前 `tools/verify.cpp` 实际实现为准（新增行为的目标面包括：饱食 1×/3× 消耗与余数、虚弱时序/扣血下限/不回血、据点外冻结与工作打断、吃生肉申请/审批/冷却、上报覆盖与两路肉压公式/直接叠加/`stopAll` 后手动重现、新动作事件与旧契约兼容、渲染第21行与饱/血/[虚弱]/亮红、指纹新字段扰动与确定性、seed7 闭环等）；检查项总数和结果读本轮 `verify.log`。
+`tools/verify.cpp` 链接当前 v4 Stage 2 源码，逐节输出 `[标题]` 与 `ok/FAIL`，末尾 `检查项 N 个，失败 M 个`，退出码 0 表示全过。除保留 v3 与 Stage 1 全量模块断言外，Stage 2 新增 §22（`RoleTraits` 职业特质源、猎人 600 tick 免疫饥饿虚弱与 2× 生肉 `+10`、王国按上报 `meatSatietyRestore` 估算需肉）与 §23（`alpha=2.0` 博弈、`Rest` 六种可行性矩阵、野外饥饿自主 `Return` 违抗满/半压军令、猎人不因饥饿空手折返、据点内虚弱受伤 `hp=20 → Rest 吃肉回血至 100 → 自动退出` 完整恢复闭环），实测 **863 / 863 全部通过**。
 
 ### 8.2 `tools\smoke_test.ps1`（黑盒进程级）
 
-驱动真实 `build/bin/tank_kingdom.exe`（`--script/--frames/--trace/--turbo/--plain/--view/--speed`），核对退出码、stdout 摘要/帧、stderr trace。**v3 时期覆盖（历史）**：verify门禁；确定性（同种子同输入重复、turbo与正常、相同tick输入下0.5x/1x/10x一致、显示模式不改世界、换种子/换输入变指纹、0.5x显示、`[`降到0.5x、`--speed`小数/越界取最近档）；降级提示与 `--view 50x50/40x15/4x3`；右栏50行与宽度/歧义字符审计；仅木/仅肉/仅铁/三项全催端到端与`--trace`；`0`与`S`停工、野外沿用旧令、晚到入库；无命令基线（不砍/不猎/不挖，但动物照常游荡）；边界地图/重开/`--help`；v3 当时共 113 项断言实测全部通过。**v4 Stage 1** 扩充覆盖右栏 v4 新文案/宽度、`--trace` 与摘要 v4 观测字段、seed7 无按键自主闭环、`0`/`S` 后手动肉压重现、个体生理/虚弱/吃生肉与 600 tick 长程确定性，实测 **215 / 215 项全部通过**。
+驱动真实 `build/bin/tank_kingdom.exe`（`--script/--frames/--trace/--turbo/--plain/--view/--speed`），核对退出码、stdout 摘要/帧、stderr trace。v4 Stage 2 在既有确定性、严格全图/降级/排版、三资源催单与停工、seed7 600 tick 自治闭环之外，新增 §9 Stage 2 专测（seed7 无按键 1000 tick 长跑猎人不饿弱持续供肉、指纹 `b167bf7f878072db`；连续催木下伐木工 `#2` 野外 `sat=15` 凭 `α=2.0` 压过满压 `β` 主动切 `Return` 回据点），实测 **222 / 222 项全部通过**（UTF-8 BOM + CRLF）。
 
 > ⚠ 版面断言量**显示宽度 `displayWidth`**，不是字节数。项目曾因按字节补齐导致面板变梯形，而按字节量的断言却通过了——错误断言比没有断言更危险。
 
@@ -450,7 +453,7 @@ cmake --build build --target verify       # 编译自检器 build\bin\verify.exe
   --turbo           不 sleep，全速跑完（同一 tick 级输入下世界与正常速度逐位一致）
   --trace N         tick 数能被 N 整除的帧后往 stderr 打一行（含 tick=0 初始帧）；原有字段：16位指纹、木/肉/铁库存、三压力、树数、矿格数、居民数及每人角色/状态/坐标/背负；v4 行尾追加两路肉压/上报统计/累计交吃肉/每人饱食血量虚弱与冷却（见下）；不污染 stdout
 显示
-  --plain / --color  关闭/强制 ANSI 颜色与光标控制；-h / --help 显示帮助（含 v4 Stage 1 简介）
+  --plain / --color  关闭/强制 ANSI 颜色与光标控制；-h / --help 显示帮助（含 v4 Stage 2 简介）
 ```
 
 **v4 可观测输出（只读、不进指纹）**：
@@ -463,9 +466,9 @@ cmake --build build --target verify       # 编译自检器 build\bin\verify.exe
 
 ## 10. 配置与"想改什么，改哪里"
 
-`include/config.h` 是唯一数字源。**v3 沿用关键默认**：据点宽高10（`kDefaultBaseWidth/Height`，MapConfig/KingdomConfig共用）、三批 **5/6/9**、pressureMax100、初始人数 **2/1/1**；矿 **每格储量30/每趟产量3**、oreClusters3/orePerCluster2、wallDensityPercent10/wallSmoothingIterations3/generateRiver=true/spawnClearRadius3；`ResourceConfig::species` 见第6节（已删 `minDistanceFromSpawn`）；`ResidentConfig` moveIntervalTicks2/carryCapacity1/hunterAttack10/hunterAttackIntervalTicks4/hunterCarryCapacity3/minerMineTicks10/minerCarryCapacity3；`DecisionConfig` switchMargin1.15/commitTicks10；`GroupConfig::harvestPressureThreshold1`；`GameConfig` tickMs33、frameIntervalMs33、defaultSpeedMultiplier1（运行时起始档实取 main 的 kDefaultSpeedIndex=1；tickMs/defaultSpeedMultiplier当前无读取点）。
+`include/config.h` 是唯一数字源。**v3 沿用关键默认**：据点宽高10（`kDefaultBaseWidth/Height`，MapConfig/KingdomConfig共用）、三批 **5/6/9**、pressureMax100、初始人数 **2/1/1**；矿 **每格储量30/每趟产量3**、oreClusters3/orePerCluster2、wallDensityPercent10/wallSmoothingIterations3/generateRiver=true/spawnClearRadius3；`ResourceConfig::species` 见第6节；`ResidentConfig` moveIntervalTicks2/carryCapacity1/hunterAttack10/hunterAttackIntervalTicks4/hunterCarryCapacity3/minerMineTicks10/minerCarryCapacity3；`DecisionConfig` switchMargin1.15/commitTicks10；`GroupConfig::harvestPressureThreshold1`；`GameConfig::frameIntervalMs=33`（已移除无读取点的 `tickMs`/`defaultSpeedMultiplier`）。
 
-**v4 Stage 1 新增参数（全部在 `include/config.h`）**：
+**v4 Stage 2 生效参数（全部在 `include/config.h`）**：
 
 | 参数 | 默认 | 含义 / 生效情况 |
 | --- | ---: | --- |
@@ -475,19 +478,20 @@ cmake --build build --target verify       # 编译自检器 build\bin\verify.exe
 | `ResidentConfig::minHpFloor` | 1 | 饥饿扣血最低血量，绝不降到更低/删实体 |
 | `ResidentConfig::starveDamageIntervalTicks` | 10 | 虚弱时每隔多少tick扣一次血（进入当tick不扣；计时下限按 `max(1,..)`） |
 | `ResidentConfig::starveDamageAmount` | 1 | 每次饥饿扣血（`max(0,..)` 参与，只有实际掉血才置 `tookStarveDamage`） |
-| `ResidentConfig::meatSatietyRestore` | 5 | 每块生肉恢复饱食（封顶 maxSatiety；不回血；饥饿估算 `restore=max(1,..)`） |
+| `ResidentConfig::meatSatietyRestore` | 5 | 基础职业每块生肉恢复饱食（封顶 maxSatiety；不直接回血） |
+| `ResidentConfig::hunterMeatSatietyMultiplier` | 2 | **Stage 2 新增**：猎人吃生肉恢复倍率（`5 * 2 = +10`，并经上报透传给王国） |
+| `ResidentConfig::hunterImmuneToHungerWeakening` | `true` | **Stage 2 新增**：猎人免疫饥饿虚弱与饥饿扣血 |
 | `ResidentConfig::eatTriggerSatiety` | 95 | 据点内 Idle/Rest 可申请吃生肉的饱食上限（`satiety <= 95`，含等号） |
-| `ResidentConfig::eatCooldownTicks` | 4 | 成功吃一块后置的吃冷却（Stage 1 读取并生效） |
-| `ResidentConfig::restHealIntervalTicks` | 10 | **仅 Stage 2 预留回血**：Stage 1 无读取点、不生效 |
-| `ResidentConfig::restHealAmount` | 2 | **仅 Stage 2 预留回血**：Stage 1 无读取点、不生效 |
-| `ResidentConfig::restExitSatiety` | 90 | **仅 Stage 2 预留** Rest 退出饱食度线：Stage 1 无读取点、不生效（`restHealAccum_` 恒0但进指纹） |
+| `ResidentConfig::eatCooldownTicks` | 4 | 成功吃一块后置的吃冷却 |
+| `ResidentConfig::restHealIntervalTicks` | 10 | **Stage 2 生效**：据点内 `Rest` 且 `satiety > 0` 时每隔多少 tick 回一次血 |
+| `ResidentConfig::restHealAmount` | 2 | **Stage 2 生效**：据点内 `Rest` 每次回血量（封顶 `maxHp`） |
+| `ResidentConfig::restExitSatiety` | 90 | **Stage 2 生效**：`Rest` 退出饱食线（`satiety >= 90 && hp >= maxHp` 时退出） |
+| `ResidentConfig::hungryReturnThreshold` | 50 | **Stage 2 新增**：非免疫职业野外空手 `satiety <= 50` 允许 `Return` 参与 `α vs β` 博弈 |
 | `KingdomConfig::hungerReportThreshold` | 80 | 上报 `satiety <= 80` 计入“上报饥饿”并参与补肉块数估算 |
 | `KingdomConfig::hungerTargetSatiety` | 90 | 每位上报饥饿居民供王国估算补到的目标饱食线（块数向上取整） |
-| `DecisionConfig::alpha` | 0.0 | **Stage 1 仍关闭**自身需求权重（v4 虽已让饱食/血量动态，α 留给 Stage 2） |
+| `DecisionConfig::alpha` | **2.0** | **Stage 2 启用**：自身需求权重（满压下非免疫工人饱食 ≤21 压过群体主动回巢） |
 | `DecisionConfig::beta` | 1.0 | 群体任务基准权重；实际系数 `beta * heldOrder_.weight` |
 | `DecisionConfig::gamma` / `delta` | 0.0 / 0.0 | 环境/代价项仍关闭 |
-
-> 口径提醒：`restHeal*`/`restExitSatiety` 虽已在 `ResidentConfig` 中给默认值并（`restHealAccum_`）进指纹，但 Stage 1 的运行代码没有任何读取点，**不属于已生效玩法**。`meatSatietyRestore`、`satietyCostPerPoint` 等修改后会影响实测指纹/行为；若调整阈值/批次请同步 §3.6、§3.7 公式与自检。
 
 | 想做的事 | 改哪里 |
 | --- | --- |
@@ -507,13 +511,13 @@ cmake --build build --target verify       # 编译自检器 build\bin\verify.exe
 
 ## 11. 已知边界（诚实清单）
 
-- **v4 Stage 1 仍是 β 主导的隔离闭环（Phase A）。** `alpha=0.0, beta=1.0, gamma=0.0, delta=0.0` 未变；自身需求权重 α 留给 Stage 2，不参与当前打分。`Rest` 仍是保留状态，Stage 1 不回血；`restHealIntervalTicks=10 / restHealAmount=2 / restExitSatiety=90` 仅 Stage 2 预留、当前无读取点、不生效（`restHealAccum_` 恒0但进指纹）。
-- **v4 居民生理边界**：`satiety/hp` 已动态、`armor` 仍恒0且不参与。只有**饥饿扣血**：虚弱时每10 tick 扣1到 `minHpFloor=1` 为止，绝不归0、不死亡、不删除实体；没有自然回血、没有战斗受伤、`Rest` 不回血；吃生肉只恢复饱食（+5，封顶、可解除虚弱并清扣血倒计时），不回血。普通饥饿（饱食≤95但>0）也可在据点内 Idle/Rest 申请吃生肉，虚弱不是吃肉的必要条件。**据点外虚弱被冻结**（即使背货也不能移动/交货/归巢/申请吃肉，只原地扣血到1）；据点内虚弱可待命/归巢交货/申请生肉；虚弱者一律不可 `Work`，Work 中饿到0当 tick 打断转 Idle 并释放认领。
-- **v4 王国知识与压力边界**：王国只认每名居民最后一次**据点内**上报（按 id 覆盖，离据点不清），野外状态/虚弱不上报，因此“上报饥饿/上报虚弱”可能滞后于活体；`lastReports_` 只有新局清空。肉压 = 手动 + 饥饿直接叠加（各夹0..100再求和再夹），`refreshMeatPressure` 每 tick 在 ⑥-3 重算；**是响应式而非一次归零闩锁**——seed7 600 tick 实测曾从100回落到66，但终态库存0、饥饿肉压与综合仍100，不能宣称会稳定恢复到0。**`stopAll` 不抹除上报/饥饿肉压，也不保证手动肉压永为0**：它只冻结三项目标并清当刻手动值，之后吃肉使肉库存低于冻结目标会让手动缺口按公式重新出现（实测 `0` 后段 manual=16、combined=16；`S` 后段 manual=50、hunger=100、综合100）。木/铁不被消耗，停工后仍保持0不反弹。王国自主立项仅限饥饿上行驱动的猎人出猎；不会自动发木/铁订单，玩家手动催货继续有效并与饥饿叠加。
+- **v4 Stage 2 已开启 `alpha = 2.0`、`Rest` 休养回血与猎人特质**，但 `gamma = 0.0, delta = 0.0`（环境项与距离代价项）仍关闭。
+- **v4 居民生理与职业特质边界**：`satiety/hp` 已动态、`armor` 仍恒0且不参与。非免疫职业（伐木工/矿工）饿到 0 进入 `Weakened`，每 10 tick 扣 1 血至 `minHpFloor=1`（绝不死亡/删实体），据点外虚弱被冻结；猎人免疫饥饿虚弱且吃生肉恢复 2×（+10），野外不因饥饿空手折返（仅受伤折返）。吃生肉本身只回饱食，回血通过据点内 `Rest` 态（`satiety > 0` 时每 10 tick +2 血，饱食 ≥90 且满血自动退出）完成。
+- **v4 王国知识与压力边界**：王国只认每名居民最后一次**据点内**上报（按 id 覆盖，含 `meatSatietyRestore`），野外虚弱不上报；`refreshMeatPressure` 每 tick 在 ⑥-3 重算，`stopAll` 冻结三项目标并保留上报与饥饿肉压，吃肉消耗库存低于冻结目标时手动肉压按公式重新出现（Stage 2 实测 `0` 后段 manual=16/combined=16、`S` 后段 manual=66/hunger=100/combined=100）。木/铁不被消耗，停工后仍保持0不反弹。
 - **动物会动也可被猎杀，但没有逃跑/反击 AI、不繁殖**；只有 Cow/Sheep/Chicken 三种动物与 Tree，产出只分 Wood/Meat，没有皮革/羽毛等副产物。
-- **矿脉可采且会枯竭，但铁矿只作库存与需求目标**；没有冶炼、工具、装备或建造消耗；`add(..., Kingdom)` 是给将来王国种树/培育预留的接口（不占自然上限），当前没有生产建造系统。
+- **矿脉可采且会枯竭，但铁矿只作库存与需求目标**；没有冶炼、工具、装备或建造消耗；`add(..., Kingdom)` 是预留接口（不占自然上限），当前没有生产建造系统。
 - **据点 `level` 恒 1**：`width/height` 可配、已进指纹，但没有升级曲线或自动扩张逻辑；玩家仍不能直接指挥个体或凭空加库存，也不能直接喂食/改饱食血量。
-- **没有怪物、难度曲线、存档/读档、胜负结束**（`game.over/gameOver` 保留未启用）；指纹只验证确定性，不能保存状态。
+- **没有怪物、难度曲线、存档/读档、胜负结束**；指纹只验证确定性，不能保存状态。
 - **默认严格全图要求终端至少 158×52**；小终端请拉大/调小字号或用 `--view WxH` 固定视口调试（右栏会被视口高度截取）。
-- **测试状态（实测）**：v3 的 453 项/113 项属历史基线；v4 Stage 1 最终干净构建零编译警告，`verify.exe` **842 / 842 通过**，`tools/smoke_test.ps1` **215 / 215 通过**。
+- **测试状态（实测）**：历史基线为 v3（453/113）与 v4 Stage 1（842/215）；v4 Stage 2 最终干净构建零编译警告，`verify.exe` **863 / 863 通过**，`tools/smoke_test.ps1` **222 / 222 通过**。
 - `build.ps1` / `tools/smoke_test.ps1` 带 UTF-8 BOM；Windows PowerShell 5.1 读无 BOM 的 UTF-8 脚本会按 ANSI 解码，改 `.ps1` 请保留 BOM 与 CRLF。
