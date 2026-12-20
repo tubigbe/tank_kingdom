@@ -392,11 +392,11 @@ function Get-AnsiColorAt([string]$RawLine, [int]$VisibleCol) {
     return ""
 }
 
-Write-Host "TANK KINGDOM v4 Stage 2 端到端回归（生理三态 Healthy / Weakened / Starving）" -ForegroundColor Cyan
+Write-Host "TANK KINGDOM v5 Step 2 端到端回归（v4 三态回归 + 三层压缩 + 1x1 住房 + 无家可归 + 400 人胜利）" -ForegroundColor Cyan
 Write-Host ("游戏: " + $Exe + [Environment]::NewLine + "自检: " + $Verify + [Environment]::NewLine + "临时: " + $tmp) -ForegroundColor DarkGray
 
 # ===========================================================================
-Write-Section "1. 模块层自检（verify.exe v4 三态门控）"
+Write-Section "1. 模块层自检（verify.exe v5 三态 + Step2 住房/无家可归/奖励/胜利门控）"
 # ===========================================================================
 $vr = Invoke-GameRaw $Verify @()
 $vTotal = -999; $vFail = -999
@@ -407,9 +407,9 @@ Check ($vr.StdOut -match "全部通过") "verify.exe 输出 全部通过"
 Check ($vTotal -ge 1450) "verify.exe 断言项数 >= 1450（含新增外生增口/锁职/动态转职全量门控）" "total=$vTotal"
 Check ($vFail -eq 0) "verify.exe 失败 0 项" "fail=$vFail"
 Check ($vr.StdOut -notmatch "(?m)^\s*FAIL\b") "verify.exe 输出没有 FAIL 行"
-$v4Keywords = @("v4 Stage 2", "三态", "Weakened", "Starving", "饥饿肉压", "虚弱", "饱食", "吃生肉", "闭环", "指纹", "无按键自发闭环", "全字段指纹", "上报", "上报饥饿态", "叠加", "饥饿阈值边界80/81", "BrightRed(91)", "BrightYellow(93)", "猎人特质", "动态注意力 B2", "精确加权往返饱食门控", "饱食不足以完成往返", "healFloor=0.25", "无承诺期", "5c8a9fb0de61b5c9","R7 标定 DecisionConfig.alpha 精确为 3.20","R7 标定 DecisionConfig.alphaGroupSuppression 精确为 0.20","R7 标定 wheatYieldPerTile 默认 3","46fcddf8966d56d6","2380a11a13e97d19","f82bb374bce5b4e3","95664d5a6c25d0da","GATE:v5ThreeGroupCompressionPass","GATE:v5NewbornCivilianPass","GATE:v5EquipCostAndDismissPass","GATE:v5EqualMortalityCleanupPass","GATE:v5No48CapPass")
+$v4Keywords = @("v4 Stage 2", "三态", "Weakened", "Starving", "饥饿肉压", "虚弱", "饱食", "吃生肉", "闭环", "指纹", "无按键自发闭环", "全字段指纹", "上报", "上报饥饿态", "叠加", "饥饿阈值边界80/81", "BrightRed(91)", "BrightYellow(93)", "猎人特质", "动态注意力 B2", "精确加权往返饱食门控", "饱食不足以完成往返", "healFloor=0.25", "无承诺期", "5c8a9fb0de61b5c9","R7 标定 DecisionConfig.alpha 精确为 3.20","R7 标定 DecisionConfig.alphaGroupSuppression 精确为 0.20","R7 标定 wheatYieldPerTile 默认 3","46fcddf8966d56d6","2380a11a13e97d19","f82bb374bce5b4e3","95664d5a6c25d0da","GATE:v5ThreeGroupCompressionPass","GATE:v5NewbornCivilianPass","GATE:v5EquipCostAndDismissPass","GATE:v5EqualMortalityCleanupPass","GATE:v5No48CapPass","GATE:v5HouseBuildAndStackPass","GATE:v5HomelessOrderAndCurePass","GATE:v5NewRewardAndBottlenecksPass","GATE:v5VictoryAndDeterminismPass","GATE:v5HouseRenderGlyphsPass")
 $vMiss = @($v4Keywords | Where-Object { $vr.StdOut.IndexOf($_) -lt 0 })
-Check ($vMiss.Count -eq 0 -and $vr.StdOut -match "TANK KINGDOM 自检 v4 Stage 2") "verify.exe 输出覆盖 v4 Stage 2 生理三态、农业底座与自主演化关键断言" ($vMiss -join " , ")
+Check ($vMiss.Count -eq 0 -and $vr.StdOut -match "TANK KINGDOM 自检 v4 Stage 2") "verify.exe 输出覆盖 v4 三态/农业与 v5 Step1/Step2 三层压缩、住房、无家可归、奖励与 400 人胜利关键断言" ($vMiss -join " , ")
 Write-Host "  [VERIFY-METRICS] title=TANK KINGDOM 自检 v4 Stage 2 total=$vTotal fail=$vFail exit=$($vr.ExitCode) v4Keywords=$($v4Keywords.Count - $vMiss.Count)/$($v4Keywords.Count)" -ForegroundColor Yellow
 
 # ===========================================================================
@@ -981,7 +981,7 @@ $r3View = Run-Game @("--seed","7","--auto-economy","--script",$r3Script,"--frame
 $r3ViewOut = $r3View.StdOut
 $r3Fp = Get-Fingerprint $r3Out
 $r3ViewFp = Get-Fingerprint $r3ViewOut
-$r3ExpectedFp = "15eb1f425e27b98b"
+$r3ExpectedFp = "a2e28454fa0d66ad"
 Check ($r3Small.ExitCode -eq 0 -and $r3View.ExitCode -eq 0 -and (Get-SummaryInt $r3Out "经过 tick") -eq 3000 -and $r3Fp -eq $r3ExpectedFp -and $r3ViewFp -eq $r3ExpectedFp) "自主演化 3000 tick 确定性：--auto-economy 零按键双视图（10x6/50x50）状态指纹均为 $r3ExpectedFp" "fp=$r3Fp/$r3ViewFp"
 
 $r3Grown = Get-SummaryInt $r3Out "自然增口"
@@ -1011,9 +1011,35 @@ $r3Help = Run-Game @("--help")
 Check ($r3Help.ExitCode -eq 0 -and $r3Help.StdOut -match "--auto-economy" -and $r3Help.StdOut -match "100 tick") "CLI --help：列出 --auto-economy 与每 100 tick 增口/动态转职说明"
 $buildHelpOut = (& (Join-Path $root "build.ps1") -Help 6>&1 | Out-String)
 Check ($LASTEXITCODE -eq 0 -and $buildHelpOut -match "-AutoEconomy" -and $buildHelpOut -match "-Help" -and $buildHelpOut -match "初始 4 位创世元老" -and $buildHelpOut -match "每 100 tick") "build.ps1 -Help：退出码0，清晰展示启动命令、初始 4 元老、每 100 tick 增口与动态转职功能总览"
-$r3VerifyNeedles = @("GATE:boundaryMetricsScalePass", "GATE:pureRewardMonotonicPass", "GATE:kingdomAffordabilityGatePass", "GATE:autonomousEconomyClosedLoopPass", "GATE:determinismPass Round 3 自治经济")
+$r3VerifyNeedles = @("GATE:v5ThreeGroupCompressionPass", "GATE:v5NewbornCivilianPass", "GATE:v5EquipCostAndDismissPass", "GATE:v5EqualMortalityCleanupPass", "GATE:v5No48CapPass", "GATE:v5HouseBuildAndStackPass", "GATE:v5HomelessOrderAndCurePass", "GATE:v5NewRewardAndBottlenecksPass", "GATE:v5VictoryAndDeterminismPass", "GATE:v5HouseRenderGlyphsPass")
 $r3VerifyMiss = @($r3VerifyNeedles | Where-Object { $vr.StdOut.IndexOf($_) -lt 0 })
-Check ($r3VerifyMiss.Count -eq 0 -and $vr.ExitCode -eq 0 -and $vTotal -ge 1450 -and $vFail -eq 0) "verify 输出覆盖全部五项自主演化门控，断言数=$vTotal 且失败 0" ($r3VerifyMiss -join " , ")
+Check ($r3VerifyMiss.Count -eq 0 -and $vr.ExitCode -eq 0 -and $vTotal -ge 1465 -and $vFail -eq 0) "verify 输出覆盖全部十项 v5 门控，断言数=$vTotal 且失败 0" ($r3VerifyMiss -join " , ")
+
+# ===========================================================================
+Write-Section "13. v5 Step 2 E2E：seed7 --auto-economy 12000 tick 零手动输入 -> 自主规划/建造 1x1 住房（H/h/+ 字形）、无家可归 0、R=(N-N_dying)/400、摘要与 HUD 一致"
+# ===========================================================================
+$v5Script = "." * 12000
+$v5Long = Run-Game @("--seed","7","--auto-economy","--script",$v5Script,"--frames","120","--speed","100","--turbo","--plain","--view","50x50")
+$v5Out = $v5Long.StdOut
+Check ($v5Long.ExitCode -eq 0 -and $v5Long.StdErr -eq "" -and (Get-SummaryInt $v5Out "经过 tick") -eq 12000) "v5 住房 12000 tick：退出码0、stderr 为空、经过 tick=12000" "exit=$($v5Long.ExitCode) tick=$(Get-SummaryInt $v5Out '经过 tick')"
+Check ($v5Out -match "奖励分\s*:\s*0\.3100 \(124/400\)" -and $v5Out -match "住房容量\s*:\s*124/184" -and $v5Out -match "住房状态\s*:\s*规划4 施工0 完工28 \(自动规划32 累计完工28\)") "v5 住房摘要：R=0.3100 (124/400)、容量 124/184（100+28*3）、规划4/施工0/完工28、累计自动规划32/完工28"
+Check ($v5Out -match "三群体\s*:\s*居民108 工作16 士兵0 \| 饿死0 无房死0" -and $v5Out -match "手动注入\s*:\s*0 次" -and $v5Out -match "撤回居民\s*:\s*1" -and $v5Out -match "装备耗木\s*:\s*20" -and $v5Out -match "装备耗铁\s*:\s*11") "v5 住房期三群体/死亡/装备账本：108+16+0=124、饿死0/无房死0、手动注入0、撤回1、装备耗木20/铁11"
+$v5FramesSeen = ([regex]::Matches($v5Out, "(?m)^\+- TANK KINGDOM")).Count
+Check ($v5FramesSeen -eq 120) "v5 住房 12000 tick：--frames 120 / --speed 100 恰好输出 120 帧" "frames=$v5FramesSeen"
+$v5F = Get-LastFrame $v5Out 52
+Test-FrameShape $v5F 50 50 "v5住房12000最终帧"
+$v5Rt = Get-RightText $v5F 50 50
+Check ($v5Rt.IndexOf("[自主经济] R=0.310 (124/400)") -ge 0 -and $v5Rt.IndexOf("住房 124/184 (完28 施0 规4) | 无房0") -ge 0) "v5 住房 HUD：右栏显示 [自主经济] R=0.310 (124/400) 与 住房 124/184 (完28 施0 规4) | 无房0"
+$sawHouseBuild = $false; $sawHousePlan = $false
+foreach ($ln in ($v5Out -split "\r?\n")) {
+    if ($ln.StartsWith("|") -and $ln.Length -ge 102) {
+        $lm = $ln.Substring(0, 102)
+        if ($lm.IndexOf("h") -ge 0) { $sawHouseBuild = $true }
+        if ($lm.IndexOf("+") -ge 0) { $sawHousePlan = $true }
+    }
+}
+Check ($sawHouseBuild -and $sawHousePlan) "v5 住房渲染：12000 tick 自主演化过程中左栏地图实际出现 h（在建）与 +（规划）1x1 字形；完工空房 H 字形由 verify GATE:v5HouseRenderGlyphsPass 专项覆盖（实景中完工房多被居民 o 覆盖）" "h=$sawHouseBuild +=$sawHousePlan"
+Check ((Get-Fingerprint $v5Out) -eq "02888b35ffa9394d") "v5 住房 12000 tick 确定性锚点：状态指纹=02888b35ffa9394d" (Get-Fingerprint $v5Out)
 
 # ===========================================================================
 Write-Host ([Environment]::NewLine + "===== 端到端回归结果 =====") -ForegroundColor Cyan

@@ -66,17 +66,21 @@ struct Game {
     int meatEatenTotal = 0;
     int woodDeliveredTotal = 0;
     int woodSpentTotal = 0;
+    int ironSpentTotal = 0;
     int wheatDeliveredTotal = 0;
     int wheatEatenTotal = 0;
     int farmsStartedTotal = 0;
     int farmsCompletedTotal = 0;
+    int housesStartedTotal = 0;
+    int housesCompletedTotal = 0;
     int cropsSowedTotal = 0;
     int cropsHarvestedTotal = 0;
 
-    // --- v5 自主演化经济与死亡观测/状态 ---
+    // --- v5 自主演化经济、住房与胜利观测/状态 ---
     // nextResidentId 是行为状态（外生增口分配新 id），折进 fingerprintOf；其余仅观测不进指纹。
     std::uint64_t nextResidentId = 1;
     int totalFarmsAutoPlanned = 0;
+    int totalHousesAutoPlanned = 0;
     int totalPopulationGrown = 0;
     int totalRoleReassignments = 0;
     int totalDismissals = 0;
@@ -84,6 +88,8 @@ struct Game {
     int equipIronSpentTotal = 0;
     int totalStarveDeaths = 0;
     int totalHomelessDeaths = 0;
+    bool victory = false;
+    std::uint64_t victoryTick = 0;
 
     tk::Rng rng;
     unsigned seed = 0;
@@ -103,6 +109,9 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg);
 
 // ⑥-3 末尾的自治经济落盘（仅 cfg.kingdom.autonomousEconomy 开启时生效）。
 void runAutonomousEconomy(Game& game, const tk::GameConfig& cfg);
+
+// 确定性按 id 升序分配床位：前 housingCapacity 名存活居民有房，超出部分置 homeless=true。
+void refreshHomelessStatus(Game& game, const tk::GameConfig& cfg);
 
 // 仅据点内居民向所属群体上报 -> 群体聚合 O(1) 摘要 -> 王国刷新 6 路压力（开局与 ⑥-3 共用）。
 void reportBaseResidentsAndRefresh(Game& game, const tk::GameConfig& cfg);

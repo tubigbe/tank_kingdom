@@ -60,6 +60,7 @@ set_target_properties(tank_kingdom PROPERTIES
 # ---------------------------------------------------------------------------
 add_executable(verify EXCLUDE_FROM_ALL
     tools/verify.cpp
+    src/simulation.cpp   # v5 Step 2：真实 tickWorld 的 400 人胜利与确定性回放门控
     src/building.cpp
     src/contract.cpp
     src/map.cpp

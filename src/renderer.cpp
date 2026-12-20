@@ -236,20 +236,26 @@ void appendCell(FrameBuilder& fb, const RenderState& state, const Vec2& p) {
         }
     }
 
-    // Round 2：建筑/农场层在居民之下、资源之上。单格仍恰好 2 列（ASCII 字形 + 空格）。
-    //   Planned 'P' / UnderConstruction 'h' / 完工农场按 9 格 CropStage: Empty '_'、Growing 'g'、Mature 'W'。
+    // 建筑层（据点外 3x3 农场 / 据点内 1x1 住房）在居民之下、资源之上。单格仍恰好 2 列。
+    //   Farm : Planned 'P' / UnderConstruction 'h' / Completed Empty '_' Growing 'g' Mature 'W'
+    //   House: Planned '+' / UnderConstruction 'h' / Completed 'H'
     if (state.buildings != nullptr) {
         for (const Building& b : state.buildings->all()) {
             if (!b.contains(p)) continue;
             const BuildingInfo& info = buildingInfo(b.type);
             if (b.status == BuildingStatus::Planned) {
-                fb.color(Color::BrightBlack);
+                fb.color(b.type == BuildingType::House ? Color::Cyan : Color::BrightBlack);
                 fb.putCell(info.glyphPlanned);
                 return;
             }
             if (b.status == BuildingStatus::UnderConstruction) {
                 fb.color(Color::BrightYellow);
                 fb.putCell(info.glyphConstruction);
+                return;
+            }
+            if (b.type == BuildingType::House) {
+                fb.color(Color::BrightGreen);
+                fb.putCell(info.glyphEmpty);
                 return;
             }
             const int idx = b.tileIndex(p);
@@ -684,18 +690,28 @@ std::vector<PanelLine> buildCompactContent(const RenderState& state) {
     // ---- 固定底部 10 行（右栏第 41..50 行）----
     sep();                                                                                                  // 41
     if (state.autonomousEconomy) {
-        // Round 3：开启自主经济时，用底部 5 行展示 R_kingdom、边界可达 R_tank/R_map 与最新决策；
+        // v5 Step 2：开启自主经济时，底部 5 行展示 R=(N-N_dying)/400、住房容量与最新决策；
         // 右侧面板仍严格 50 行 x 54 列内宽（全部宽度由 terminal::displayWidth 统一裁剪）。
         char rewardBuf[32];
         std::snprintf(rewardBuf, sizeof(rewardBuf), "%.3f", state.kingdomReward);
-        addLine(lines, std::string("[自主经济] R_kingdom=") + rewardBuf + " | 增口" +
-                           toText(state.populationGrowthCountdown) + "t | 冷却" +
-                           toText(state.economyCooldown),
-                Color::BrightMagenta);                                                                  // 42
-        addLine(lines, "边界可达 R_tank/R_map=" + toText(state.boundaryTankRadius) + "/" +
-                           toText(state.boundaryMapRadius) + " | 边界饱食" +
-                           toText(state.boundarySatietyRequired),
-                Color::BrightYellow);                                                                   // 43
+        const int houseDone =
+            state.buildings != nullptr ? state.buildings->completedCount(BuildingType::House) : 0;
+        const int houseBuild = state.buildings != nullptr
+                                   ? state.buildings->underConstructionCount(BuildingType::House)
+                                   : 0;
+        const int housePlan =
+            state.buildings != nullptr ? state.buildings->plannedCount(BuildingType::House) : 0;
+        addLine(lines, std::string("[自主经济] R=") + rewardBuf + " (" +
+                           toText(static_cast<int>(state.residentCount)) + "/" +
+                           toText(state.maxPopulationCap) + ") | 增口" +
+                           toText(state.populationGrowthCountdown) + "t" +
+                           (state.victory ? " [胜]" : ""),
+                state.victory ? Color::BrightGreen : Color::BrightMagenta);                               // 42
+        addLine(lines, "住房 " + toText(static_cast<int>(state.residentCount)) + "/" +
+                           toText(state.housingCapacity) + " (完" + toText(houseDone) + " 施" +
+                           toText(houseBuild) + " 规" + toText(housePlan) + ") | 无房" +
+                           toText(state.homelessCount) + " | 冷却" + toText(state.economyCooldown),
+                state.homelessCount > 0 ? Color::BrightRed : Color::BrightYellow);                        // 43
         if (state.hasEconomyDecision) {
             addLine(lines, std::string("最新决策: ") + kingdomActionName(state.economyAction),
                     Color::BrightCyan);                                                                 // 44

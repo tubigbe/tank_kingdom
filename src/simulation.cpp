@@ -51,24 +51,82 @@ void syncGroupOrders(Game& game, const tk::GameConfig& cfg) {
     game.soldierOrder = game.group.buildOrder(dir, cfg.group, tk::GroupTask::Defend);
 }
 
-// 1) 据点内确定性扫描首个可通行且未被任何居民占用的出生格。
-std::optional<tk::Vec2> findFreeSpawnTile(const Game& game) {
+// 1) 据点内容量感知出生格选择：
+//    普通格容量 1，完工住房格容量 houseTileCapacity（默认 4）。
+//    优先选剩余余量 (cap - occ) 最大的格（新人口优先入住空/未满住房，避免把普通空地堵死），
+//    平局按到据点中心曼哈顿距离升序（中心先满，外圈通道保留到最后）-> y 升序 -> x 升序。
+std::optional<tk::Vec2> findFreeSpawnTile(const Game& game, const tk::GameConfig& cfg) {
     const tk::KingdomBase& base = game.kingdom.base();
-    for (int y = base.minY(); y <= base.maxY(); ++y) {
-        for (int x = base.minX(); x <= base.maxX(); ++x) {
-            const tk::Vec2 p{x, y};
-            if (!base.contains(p) || !game.map.inBounds(p) || !game.map.isWalkable(p)) continue;
-            bool occupied = false;
-            for (const tk::Resident& resident : game.residents) {
-                if (resident.position() == p) {
-                    occupied = true;
-                    break;
-                }
-            }
-            if (!occupied) return p;
+    const int x0 = std::max(0, base.minX());
+    const int x1 = std::min(game.map.width() - 1, base.maxX());
+    const int y0 = std::max(0, base.minY());
+    const int y1 = std::min(game.map.height() - 1, base.maxY());
+    if (x0 > x1 || y0 > y1) return std::nullopt;
+    const int bw = x1 - x0 + 1;
+    const int bh = y1 - y0 + 1;
+    std::vector<int> occ(static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh), 0);
+    for (const tk::Resident& r : game.residents) {
+        if (!r.isAlive()) continue;
+        const tk::Vec2& p = r.position();
+        if (p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1) {
+            ++occ[static_cast<std::size_t>(p.y - y0) * static_cast<std::size_t>(bw) +
+                  static_cast<std::size_t>(p.x - x0)];
         }
     }
-    return std::nullopt;
+
+    std::optional<tk::Vec2> best;
+    int bestTier = -1;
+    int bestRem = 0;
+    int bestDist = 0;
+    for (int y = y0; y <= y1; ++y) {
+        const bool residentialRow = ((y - base.minY()) % 2) == 0;
+        for (int x = x0; x <= x1; ++x) {
+            const tk::Vec2 p{x, y};
+            if (!base.contains(p) || !game.map.inBounds(p) || !game.map.isWalkable(p)) continue;
+            const int cap = game.buildings.tileCapacityAt(p, base, cfg.building);
+            const int cur =
+                occ[static_cast<std::size_t>(y - y0) * static_cast<std::size_t>(bw) +
+                    static_cast<std::size_t>(x - x0)];
+            const int rem = cap - cur;
+            if (rem <= 0) continue;
+            // 分层防堵死：
+            //   Tier 4：未满完工住房（rem >= 2，入住后仍 <= 3/4，保持 4 人/格大通道畅通）；
+            //   Tier 3：偶数行普通平地（留出奇数行横向走廊，pop<=50 时全员 100% 邻接畅通走廊）；
+            //   Tier 2：非波前完工住房（rem == 1，且据点内四邻均已完工住房，不挡工匠建下一环）；
+            //   Tier 1：波前完工住房（rem == 1，邻接未完工地块的住房，尽量晚填满至 4/4）；
+            //   Tier 0：奇数行普通平地（仅当无房且偶数行全满时的最后兜底）。
+            bool bordersUnbuiltInside = false;
+            if (cap > 1 && rem == 1) {
+                for (const tk::Vec2& d : tk::kCardinalDirs) {
+                    const tk::Vec2 n = p + d;
+                    if (base.contains(n) && game.map.inBounds(n) &&
+                        game.buildings.tileCapacityAt(n, base, cfg.building) <= 1) {
+                        bordersUnbuiltInside = true;
+                        break;
+                    }
+                }
+            }
+            const int tier = (cap > 1 && rem >= 2) ? 4
+                             : (cap == 1 && residentialRow) ? 3
+                             : (cap > 1 && !bordersUnbuiltInside) ? 2
+                             : (cap > 1) ? 1
+                                         : 0;
+            const int dist = tk::manhattan(p, base.center);
+            if (!best.has_value() || tier > bestTier ||
+                (tier == bestTier &&
+                 (rem > bestRem ||
+                  (rem == bestRem &&
+                   (dist < bestDist ||
+                    (dist == bestDist &&
+                     (p.y < best->y || (p.y == best->y && p.x < best->x)))))))) {
+                best = p;
+                bestTier = tier;
+                bestRem = rem;
+                bestDist = dist;
+            }
+        }
+    }
+    return best;
 }
 
 // 2) 将王国职业分配动作翻译为 ResidentRole（猎人永不可达）。
@@ -97,9 +155,11 @@ std::optional<std::size_t> findReassignDonor(const Game& game, tk::ResidentRole 
     const tk::KingdomDirective& dir = game.kingdom.directive();
     const bool hasUnfinishedBuilding =
         game.buildings.hasUnderConstruction() ||
-        game.buildings.plannedCount(tk::BuildingType::Farm) > 0;
+        game.buildings.plannedCount(tk::BuildingType::Farm) > 0 ||
+        game.buildings.plannedCount(tk::BuildingType::House) > 0;
 
     std::optional<std::size_t> tier0;
+    int tier0Dist = -1;
     std::optional<std::size_t> tier1;
     std::optional<std::size_t> tier2;
     for (std::size_t i = 0; i < game.residents.size(); ++i) {
@@ -114,7 +174,12 @@ std::optional<std::size_t> findReassignDonor(const Game& game, tk::ResidentRole 
             continue;
         }
         if (r.role() == tk::ResidentRole::Civilian) {
-            if (!tier0.has_value()) tier0 = i;
+            // 优先选离据点外沿最近的居民（manhattan 到中心降序，平局 id 升序），避免选中内圈居民。
+            const int dist = tk::manhattan(r.position(), base.center);
+            if (!tier0.has_value() || dist > tier0Dist) {
+                tier0 = i;
+                tier0Dist = dist;
+            }
             continue;
         }
         if (targetRole == tk::ResidentRole::Soldier) continue;  // 征兵优先从居民群招募
@@ -139,7 +204,8 @@ std::optional<std::size_t> findDismissCandidate(const Game& game) {
     const tk::KingdomDirective& dir = game.kingdom.directive();
     const bool hasUnfinishedBuilding =
         game.buildings.hasUnderConstruction() ||
-        game.buildings.plannedCount(tk::BuildingType::Farm) > 0;
+        game.buildings.plannedCount(tk::BuildingType::Farm) > 0 ||
+        game.buildings.plannedCount(tk::BuildingType::House) > 0;
 
     for (std::size_t i = 0; i < game.residents.size(); ++i) {
         const tk::Resident& r = game.residents[i];
@@ -175,6 +241,22 @@ void appendResidentTag(std::string& list, std::size_t idx) {
 
 }  // namespace
 
+// 确定性按 id 升序分配床位：前 housingCapacity 名存活居民有房，超出部分置 homeless=true。
+void refreshHomelessStatus(Game& game, const tk::GameConfig& cfg) {
+    const int cap = game.buildings.totalHousingCapacity(game.kingdom.base(), cfg.building);
+    std::vector<std::size_t> order;
+    order.reserve(game.residents.size());
+    for (std::size_t i = 0; i < game.residents.size(); ++i) {
+        if (game.residents[i].isAlive()) order.push_back(i);
+    }
+    std::sort(order.begin(), order.end(), [&game](std::size_t a, std::size_t b) {
+        return game.residents[a].id() < game.residents[b].id();
+    });
+    for (std::size_t rank = 0; rank < order.size(); ++rank) {
+        game.residents[order[rank]].setHomeless(static_cast<int>(rank) >= cap);
+    }
+}
+
 // ⑥-3（以及开局初始化）：据点内居民向所属群体层递交 MemberReport -> 群体层压缩为 O(1) 摘要 ->
 // 王国消费定长摘要刷新 6 路压力（粮/木/铁/建造/农耕/防御）。
 void reportBaseResidentsAndRefresh(Game& game, const tk::GameConfig& cfg) {
@@ -191,11 +273,11 @@ void reportBaseResidentsAndRefresh(Game& game, const tk::GameConfig& cfg) {
     }
     const tk::ThreeGroupSummaries summaries = game.group.summarize(cfg.kingdom, cfg.resident);
     game.kingdom.refreshFoodPressure(game.meat, game.wheat, summaries.civilians, summaries.workers,
-                                     summaries.soldiers, cfg.kingdom, cfg.resident,
-                                     game.map.width(), game.map.height());
+                                     summaries.soldiers, cfg.kingdom, cfg.resident);
     game.kingdom.refreshWoodPressure(game.wood, game.buildings.plannedWoodRequired(cfg.building),
                                      cfg.kingdom);
-    game.kingdom.refreshIronPressure(game.iron, /*plannedIronNeeded=*/0, cfg.kingdom);
+    game.kingdom.refreshIronPressure(game.iron, game.buildings.plannedIronRequired(cfg.building),
+                                     cfg.kingdom);
     game.kingdom.refreshBuildAndFarmPressure(game.buildings.hasUnderConstruction(),
                                              game.buildings.hasFarmWork(),
                                              game.kingdom.directive().foodPressure);
@@ -204,15 +286,13 @@ void reportBaseResidentsAndRefresh(Game& game, const tk::GameConfig& cfg) {
 // 组装内核 -> 王国的世界账本与三群体 O(1) 定长压缩摘要。
 tk::WorldEconomyFacts buildEconomyFacts(const Game& game, const tk::GameConfig& cfg) {
     tk::WorldEconomyFacts facts;
-    facts.mapWidth = game.map.width();
-    facts.mapHeight = game.map.height();
     facts.wood = game.wood;
     facts.meat = game.meat;
     facts.iron = game.iron;
     facts.wheat = game.wheat;
 
     const tk::KingdomBase& base = game.kingdom.base();
-    facts.housingCapacity = std::max(0, base.width) * std::max(0, base.height);
+    facts.housingCapacity = game.buildings.totalHousingCapacity(base, cfg.building);
     facts.maxPopulationCap = std::max(1, cfg.kingdom.lv1MaxPopulationCap);
     facts.ticksToNextBirth = game.kingdom.populationGrowthCountdown();
 
@@ -220,14 +300,14 @@ tk::WorldEconomyFacts buildEconomyFacts(const Game& game, const tk::GameConfig& 
     facts.plannedFarms = buildings.plannedCount(tk::BuildingType::Farm);
     facts.buildingFarms = buildings.underConstructionCount(tk::BuildingType::Farm);
     facts.completedFarms = buildings.completedCount(tk::BuildingType::Farm);
-    facts.plannedHouses = 0;
-    facts.buildingHouses = 0;
-    facts.completedHouses = 0;
+    facts.plannedHouses = buildings.plannedCount(tk::BuildingType::House);
+    facts.buildingHouses = buildings.underConstructionCount(tk::BuildingType::House);
+    facts.completedHouses = buildings.completedCount(tk::BuildingType::House);
     facts.hasAvailableFarmSite =
         buildings
             .findSiteNearBase(game.map, base, cfg.building.farmWidth, cfg.building.farmHeight)
             .has_value();
-    facts.hasAvailableHouseSite = false;
+    facts.hasAvailableHouseSite = buildings.findHouseSite(game.map, base).has_value();
 
     const tk::ThreeGroupSummaries summaries = game.group.summarize(cfg.kingdom, cfg.resident);
     facts.civilians = summaries.civilians;
@@ -238,8 +318,8 @@ tk::WorldEconomyFacts buildEconomyFacts(const Game& game, const tk::GameConfig& 
 
 // ⑥-3 末尾自主演化经济：
 //   5a) 外生固定周期人口增长：每 100 tick +1 名无职业 Civilian（绝不默认转伐木工，挨饿照涨），
-//       放开 48 人上限，上界为 lv1MaxPopulationCap（400）；
-//   5b) 王国决策：自主规划农场、一次性扣木/铁装备费调配职业、免费撤回过剩工人回 Civilian；
+//       上界为 lv1MaxPopulationCap（400）；超出 housingCapacity 者立即标记 homeless；
+//   5b) 王国决策：自主规划农场/住房、一次性扣木/铁装备费调配职业、免费撤回过剩工人回 Civilian；
 //       买不起装备的候选自动推高木/铁压力，等工人攒料。
 void runAutonomousEconomy(Game& game, const tk::GameConfig& cfg) {
     if (!cfg.kingdom.autonomousEconomy) return;
@@ -248,12 +328,13 @@ void runAutonomousEconomy(Game& game, const tk::GameConfig& cfg) {
     if (game.kingdom.tickPopulationGrowth(cfg.kingdom)) {
         const int maxCap = std::max(0, cfg.kingdom.lv1MaxPopulationCap);
         if (static_cast<int>(game.residents.size()) < maxCap) {
-            const std::optional<tk::Vec2> spawnTile = findFreeSpawnTile(game);
+            const std::optional<tk::Vec2> spawnTile = findFreeSpawnTile(game, cfg);
             if (spawnTile.has_value()) {
                 const std::uint64_t newId = game.nextResidentId++;
                 game.residents.emplace_back(*spawnTile, cfg.resident, tk::ResidentRole::Civilian,
                                             newId, /*roleLocked=*/false);
                 game.residents.back().syncHeldOrder(game.civilianOrder);
+                refreshHomelessStatus(game, cfg);
                 game.group.receiveMemberReport(game.residents.back().makeMemberReport(
                     cfg.resident, /*insideBase=*/true, /*boundToFarm=*/false));
                 ++game.totalPopulationGrown;
@@ -261,19 +342,27 @@ void runAutonomousEconomy(Game& game, const tk::GameConfig& cfg) {
                     game.group.summarize(cfg.kingdom, cfg.resident);
                 game.kingdom.refreshFoodPressure(game.meat, game.wheat, summaries.civilians,
                                                  summaries.workers, summaries.soldiers, cfg.kingdom,
-                                                 cfg.resident, game.map.width(), game.map.height());
+                                                 cfg.resident);
             }
         }
     }
 
-    // 5b) 王国经济决策：规划农场 / 一次性扣装备费转职 / 免费撤回居民
+    // 5b) 王国经济决策：规划农场 / 规划 1x1 住房 / 一次性扣装备费转职 / 免费撤回居民
     const tk::WorldEconomyFacts facts = buildEconomyFacts(game, cfg);
     const tk::KingdomActionKind action =
         game.kingdom.decideEconomy(game.tick, facts, cfg.kingdom, cfg.resident, cfg.building);
     switch (action) {
         case tk::KingdomActionKind::Hold:
-        case tk::KingdomActionKind::PlanHouse:
             break;
+        case tk::KingdomActionKind::PlanHouse: {
+            const std::optional<tk::Vec2> site =
+                game.buildings.findHouseSite(game.map, game.kingdom.base());
+            if (site.has_value()) {
+                game.buildings.planBuilding(tk::BuildingType::House, *site, cfg.building);
+                ++game.totalHousesAutoPlanned;
+            }
+            break;
+        }
         case tk::KingdomActionKind::PlanFarm: {
             const std::optional<tk::Vec2> site = game.buildings.findSiteNearBase(
                 game.map, game.kingdom.base(), cfg.building.farmWidth, cfg.building.farmHeight);
@@ -326,7 +415,8 @@ void runAutonomousEconomy(Game& game, const tk::GameConfig& cfg) {
     // 无论执行了规划、扣费转职还是因装备买不起触发受阻催料，都在同 tick 立即刷新木/铁自动压力。
     game.kingdom.refreshWoodPressure(game.wood, game.buildings.plannedWoodRequired(cfg.building),
                                      cfg.kingdom);
-    game.kingdom.refreshIronPressure(game.iron, /*plannedIronNeeded=*/0, cfg.kingdom);
+    game.kingdom.refreshIronPressure(game.iron, game.buildings.plannedIronRequired(cfg.building),
+                                     cfg.kingdom);
 }
 
 Game startNewGame(const tk::GameConfig& cfg, unsigned seed) {
@@ -398,13 +488,17 @@ Game startNewGame(const tk::GameConfig& cfg, unsigned seed) {
     game.meatEatenTotal = 0;
     game.woodDeliveredTotal = 0;
     game.woodSpentTotal = 0;
+    game.ironSpentTotal = 0;
     game.wheatDeliveredTotal = 0;
     game.wheatEatenTotal = 0;
     game.farmsStartedTotal = 0;
     game.farmsCompletedTotal = 0;
+    game.housesStartedTotal = 0;
+    game.housesCompletedTotal = 0;
     game.cropsSowedTotal = 0;
     game.cropsHarvestedTotal = 0;
     game.totalFarmsAutoPlanned = 0;
+    game.totalHousesAutoPlanned = 0;
     game.totalPopulationGrown = 0;
     game.totalRoleReassignments = 0;
     game.totalDismissals = 0;
@@ -412,6 +506,8 @@ Game startNewGame(const tk::GameConfig& cfg, unsigned seed) {
     game.equipIronSpentTotal = 0;
     game.totalStarveDeaths = 0;
     game.totalHomelessDeaths = 0;
+    game.victory = false;
+    game.victoryTick = 0;
     game.tick = 0;
     game.message.clear();
     game.messageTtlTicks = 0;
@@ -422,7 +518,8 @@ Game startNewGame(const tk::GameConfig& cfg, unsigned seed) {
                   game.map.width(), game.map.height());
     setMessage(game, buffer, 200);
 
-    // 6) 初始上行注册到三大群体层并刷新全压。
+    // 6) 确定性床位分配 + 初始上行注册到三大群体层并刷新全压。
+    refreshHomelessStatus(game, cfg);
     reportBaseResidentsAndRefresh(game, cfg);
     return game;
 }
@@ -467,17 +564,30 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
     // --- ② 群体层：6 路压力分别翻译为群体/职业命令（动态 beta；居民恒 Standby）---
     syncGroupOrders(game, cfg);
 
+    // --- 确定性床位同步（⑤ 执行与 ③④ 决策前均以最新住房容量为准）---
+    refreshHomelessStatus(game, cfg);
+
     // --- ③④ 个体感知 + 决策 + 规划目标：全部只读世界 ---
     const bool baseHasFood = game.meat > 0 || game.wheat > 0;
+    static const std::vector<tk::Vec2> kEmptyOccupied;
     std::vector<tk::Vec2> planningOccupied;
     planningOccupied.reserve(game.residents.size());
     for (const tk::Resident& r : game.residents) planningOccupied.push_back(r.position());
     for (std::size_t i = 0; i < game.residents.size(); ++i) {
         tk::Resident& resident = game.residents[i];
-        resident.decide(game.map, game.resources, game.claims, orderForRole(game, resident.role()),
-                        game.kingdom.base(), cfg.decision, cfg.resident,
-                        collectOtherPositions(planningOccupied, i), baseHasFood,
-                        &game.buildings, &cfg.building);
+        const bool passiveRole = resident.role() == tk::ResidentRole::Civilian ||
+                                 resident.role() == tk::ResidentRole::Soldier;
+        if (passiveRole) {
+            resident.decide(game.map, game.resources, game.claims,
+                            orderForRole(game, resident.role()), game.kingdom.base(), cfg.decision,
+                            cfg.resident, kEmptyOccupied, baseHasFood, &game.buildings,
+                            &cfg.building);
+        } else {
+            resident.decide(game.map, game.resources, game.claims,
+                            orderForRole(game, resident.role()), game.kingdom.base(), cfg.decision,
+                            cfg.resident, collectOtherPositions(planningOccupied, i), baseHasFood,
+                            &game.buildings, &cfg.building);
+        }
     }
 
     // --- ⑤ 执行：到这一段才允许改世界；按固定顺序维护实时 occupiedByKingdom ---
@@ -485,11 +595,20 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
     std::vector<tk::ActionResult> results;
     results.reserve(game.residents.size());
     for (std::size_t i = 0; i < game.residents.size(); ++i) {
-        results.push_back(game.residents[i].execute(game.map, game.resources, game.claims,
-                                                    cfg.resident, game.kingdom.base(),
-                                                    collectOtherPositions(occupiedByKingdom, i),
-                                                    &game.buildings, &cfg.building));
-        occupiedByKingdom[i] = game.residents[i].position();
+        tk::Resident& resident = game.residents[i];
+        const bool passiveRole = resident.role() == tk::ResidentRole::Civilian ||
+                                 resident.role() == tk::ResidentRole::Soldier;
+        if (passiveRole) {
+            results.push_back(resident.execute(game.map, game.resources, game.claims, cfg.resident,
+                                               game.kingdom.base(), kEmptyOccupied, &game.buildings,
+                                               &cfg.building));
+        } else {
+            results.push_back(resident.execute(game.map, game.resources, game.claims, cfg.resident,
+                                               game.kingdom.base(),
+                                               collectOtherPositions(occupiedByKingdom, i),
+                                               &game.buildings, &cfg.building));
+        }
+        occupiedByKingdom[i] = resident.position();
     }
 
     // --- ⑥ 结算：内核落账（只有交货申报才入库）---
@@ -505,6 +624,7 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
     int enteredStarving = 0;
     int tookStarveDamage = 0;
     int farmsCompleted = 0;
+    int housesCompleted = 0;
     int cropsSowed = 0;
     int cropsHarvested = 0;
     std::string weakenedIds;
@@ -529,6 +649,7 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
             appendResidentTag(hurtIds, i);
         }
         if (r.farmConstructed) ++farmsCompleted;
+        if (r.houseConstructed) ++housesCompleted;
         if (r.cropSowed) ++cropsSowed;
         if (r.cropHarvested) ++cropsHarvested;
         if (r.deliveredAmount <= 0) continue;
@@ -561,6 +682,7 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
         game.wheatDeliveredTotal += deliveredWheat;
     }
     game.farmsCompletedTotal += farmsCompleted;
+    game.housesCompletedTotal += housesCompleted;
     game.cropsSowedTotal += cropsSowed;
     game.cropsHarvestedTotal += cropsHarvested;
 
@@ -590,32 +712,67 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
         game.residents.resize(write);
         results.resize(write);
     }
+    // 若有住房完工或死亡腾出床位，立即同步 homeless 状态，使 ⑥-2 进食与 ⑥-3 上报看到最新状态。
+    refreshHomelessStatus(game, cfg);
 
-    // ⑥-1b 建筑开工核木：扫描 Planned 建筑按 id 升序，库存足够即原子扣木开工。
+    // ⑥-1b 建筑开工核料：按优先级扫描 Planned 建筑（无房危机时住房优先，否则农场优先），
+    //      高优先级建筑缺木/缺铁时为其预留材料，避免廉价 1 木住房截胡 6 木农场导致永久饿死。
     int farmsStarted = 0;
+    int housesStarted = 0;
     int woodSpent = 0;
+    int ironSpent = 0;
     std::string startedIds;
     {
+        bool anyHomeless = false;
+        for (const tk::Resident& r : game.residents) {
+            if (r.isAlive() && r.isHomeless()) {
+                anyHomeless = true;
+                break;
+            }
+        }
         std::vector<std::uint64_t> plannedIds;
         for (const tk::Building& b : game.buildings.all()) {
             if (b.status == tk::BuildingStatus::Planned) plannedIds.push_back(b.id);
         }
-        std::sort(plannedIds.begin(), plannedIds.end());
+        std::sort(plannedIds.begin(), plannedIds.end(), [&](std::uint64_t a, std::uint64_t b) {
+            const tk::Building* ba = game.buildings.findById(a);
+            const tk::Building* bb = game.buildings.findById(b);
+            const bool aHouse = ba != nullptr && ba->type == tk::BuildingType::House;
+            const bool bHouse = bb != nullptr && bb->type == tk::BuildingType::House;
+            if (aHouse != bHouse) return anyHomeless ? (aHouse > bHouse) : (aHouse < bHouse);
+            return a < b;
+        });
+        int reservedWood = 0;
+        int reservedIron = 0;
         for (const std::uint64_t id : plannedIds) {
             const tk::Building* b = game.buildings.findById(id);
             if (b == nullptr || b->status != tk::BuildingStatus::Planned) continue;
-            const int cost = b->woodCost(cfg.building);
-            if (game.wood < cost) continue;
+            const int wCost = b->woodCost(cfg.building);
+            const int iCost = b->ironCost(cfg.building);
+            if (game.wood - reservedWood < wCost || game.iron - reservedIron < iCost) {
+                reservedWood += wCost;
+                reservedIron += iCost;
+                continue;
+            }
+            const tk::BuildingType bType = b->type;
             if (game.buildings.startConstruction(id)) {
-                game.wood -= cost;
-                woodSpent += cost;
-                ++farmsStarted;
+                game.wood -= wCost;
+                game.iron -= iCost;
+                woodSpent += wCost;
+                ironSpent += iCost;
+                if (bType == tk::BuildingType::House) {
+                    ++housesStarted;
+                } else {
+                    ++farmsStarted;
+                }
                 if (!startedIds.empty()) startedIds += ",";
                 startedIds += "#" + std::to_string(id);
             }
         }
         game.farmsStartedTotal += farmsStarted;
+        game.housesStartedTotal += housesStarted;
         game.woodSpentTotal += woodSpent;
+        game.ironSpentTotal += ironSpent;
     }
 
     // ⑥-2 低饱食优先公平分粮（双重拦截无家可归者与已死个体）。
@@ -917,6 +1074,22 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
     game.resources.tickWander(game.map, game.rng);
     game.resources.tickRespawn(game.map, cfg.resource, game.rng);
     game.buildings.tickCrops(cfg.building);
+
+    // ⑥-6 王国 400 存活人口胜利判定（仅自主演化经济模式触发）。
+    if (cfg.kingdom.autonomousEconomy && !game.victory &&
+        static_cast<int>(game.residents.size()) >= std::max(1, cfg.kingdom.lv1MaxPopulationCap)) {
+        game.victory = true;
+        game.victoryTick = game.tick;
+        char vmsg[224];
+        std::snprintf(vmsg, sizeof(vmsg),
+                      "王国胜利! 存活人口 %zu/%d (tick=%llu 房%d 农%d 亡饿%d/房%d)",
+                      game.residents.size(), cfg.kingdom.lv1MaxPopulationCap,
+                      static_cast<unsigned long long>(game.tick),
+                      game.buildings.completedCount(tk::BuildingType::House),
+                      game.buildings.completedCount(tk::BuildingType::Farm),
+                      game.totalStarveDeaths, game.totalHomelessDeaths);
+        setMessage(game, vmsg, 9999);
+    }
 }
 
 std::uint64_t fingerprintOf(const Game& game) {

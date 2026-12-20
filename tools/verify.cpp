@@ -35,6 +35,7 @@
 #include "resident.h"
 #include "resource.h"
 #include "rng.h"
+#include "simulation.h"
 #include "terminal.h"
 
 // ---------------------------------------------------------------------------
@@ -80,14 +81,16 @@ struct ResidentFingerprintProbe {
                                          const ResidentConfig& rc, const std::vector<Vec2>& occupied,
                                          std::uint64_t entityId, const Vec2& targetPos,
                                          const Vec2& standPos) {
-        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, occupied);
+        const Resident::BlockedGrid bg = Resident::buildBlockedGrid(map, occupied, base, nullptr, nullptr);
+        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, bg);
         return r.quoteTrip(map, base, rc, tables, Resident::WorkOption::Kind::Tree, entityId,
                            targetPos, standPos);
     }
     static Resident::TripQuote quoteOre(const Resident& r, const GameMap& map, const KingdomBase& base,
                                         const ResidentConfig& rc, const std::vector<Vec2>& occupied,
                                         const Vec2& orePos, const Vec2& standPos) {
-        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, occupied);
+        const Resident::BlockedGrid bg = Resident::buildBlockedGrid(map, occupied, base, nullptr, nullptr);
+        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, bg);
         return r.quoteTrip(map, base, rc, tables, Resident::WorkOption::Kind::Ore, 0, orePos, standPos);
     }
     // ---- Round 2 只读探针：工匠/农民探测结果与新增工作类型的精确往返报价 ----
@@ -109,7 +112,8 @@ struct ResidentFingerprintProbe {
                                const TargetClaimTable& claims, const KingdomBase& base,
                                const ResidentConfig& rc, const std::vector<Vec2>& occupied,
                                const BuildingField* buildings, const BuildingConfig* bcfg) {
-        const Resident::WorkProbe p = r.probeWork(map, field, claims, base, rc, occupied, buildings, bcfg);
+        const Resident::BlockedGrid bg = Resident::buildBlockedGrid(map, occupied, base, buildings, bcfg);
+        const Resident::WorkProbe p = r.probeWork(map, field, claims, base, rc, bg, buildings, bcfg);
         ProbeView v;
         v.found = p.found;
         v.anyResource = p.anyResource;
@@ -129,7 +133,8 @@ struct ResidentFingerprintProbe {
                                                  const KingdomBase& base, const ResidentConfig& rc,
                                                  const std::vector<Vec2>& occupied, std::uint64_t id,
                                                  const Vec2& origin, const Vec2& standPos, int workTicks) {
-        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, occupied);
+        const Resident::BlockedGrid bg = Resident::buildBlockedGrid(map, occupied, base, nullptr, nullptr);
+        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, bg);
         return r.quoteTrip(map, base, rc, tables, Resident::WorkOption::Kind::Construction, id, origin,
                            standPos, workTicks);
     }
@@ -137,14 +142,16 @@ struct ResidentFingerprintProbe {
                                             const KingdomBase& base, const ResidentConfig& rc,
                                             const std::vector<Vec2>& occupied, std::uint64_t id,
                                             const Vec2& tilePos, int workTicks) {
-        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, occupied);
+        const Resident::BlockedGrid bg = Resident::buildBlockedGrid(map, occupied, base, nullptr, nullptr);
+        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, bg);
         return r.quoteTrip(map, base, rc, tables, Resident::WorkOption::Kind::Harvest, id, tilePos,
                            tilePos, workTicks);
     }
     static Resident::TripQuote quoteSow(const Resident& r, const GameMap& map, const KingdomBase& base,
                                         const ResidentConfig& rc, const std::vector<Vec2>& occupied,
                                         std::uint64_t id, const Vec2& tilePos, int workTicks) {
-        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, occupied);
+        const Resident::BlockedGrid bg = Resident::buildBlockedGrid(map, occupied, base, nullptr, nullptr);
+        const Resident::TravelTables tables = r.buildTravelTables(map, base, rc, bg);
         return r.quoteTrip(map, base, rc, tables, Resident::WorkOption::Kind::Sow, id, tilePos, tilePos,
                            workTicks);
     }
@@ -246,9 +253,9 @@ std::uint64_t mixGroup(const KingdomGroup& g) {
 }
 void refreshFoodFromGroup(Kingdom& k, const KingdomGroup& g, int meat, int wheat,
                           const KingdomConfig& kc, const ResidentConfig& rc,
-                          int mapW = 50, int mapH = 50) {
+                          int /*mapW*/ = 50, int /*mapH*/ = 50) {
     const ThreeGroupSummaries s = g.summarize(kc, rc);
-    k.refreshFoodPressure(meat, wheat, s.civilians, s.workers, s.soldiers, kc, rc, mapW, mapH);
+    k.refreshFoodPressure(meat, wheat, s.civilians, s.workers, s.soldiers, kc, rc);
 }
 int groupHungryCount(const KingdomGroup& g, const KingdomConfig& kc, const ResidentConfig& rc) {
     const ThreeGroupSummaries s = g.summarize(kc, rc);
@@ -5936,22 +5943,39 @@ struct AgriHarness {
         return std::nullopt;
     }
 
+    void refreshHomelessStatus() {
+        const int cap = buildings.totalHousingCapacity(kingdom.base(), cfg.building);
+        std::vector<std::size_t> order;
+        order.reserve(residents.size());
+        for (std::size_t i = 0; i < residents.size(); ++i) {
+            if (residents[i].isAlive()) order.push_back(i);
+        }
+        std::sort(order.begin(), order.end(), [this](std::size_t a, std::size_t b) {
+            return residents[a].id() < residents[b].id();
+        });
+        for (std::size_t rank = 0; rank < order.size(); ++rank) {
+            residents[order[rank]].setHomeless(static_cast<int>(rank) >= cap);
+        }
+    }
+
     WorldEconomyFacts buildEconomyFacts() const {
         WorldEconomyFacts facts;
-        facts.mapWidth = map.width();
-        facts.mapHeight = map.height();
         facts.wood = wood;
         facts.meat = meat;
         facts.iron = iron;
         facts.wheat = wheat;
-        facts.housingCapacity = std::max(0, kingdom.base().width) * std::max(0, kingdom.base().height);
+        facts.housingCapacity = buildings.totalHousingCapacity(kingdom.base(), cfg.building);
         facts.maxPopulationCap = std::max(1, cfg.kingdom.lv1MaxPopulationCap);
         facts.ticksToNextBirth = kingdom.populationGrowthCountdown();
         facts.plannedFarms = buildings.plannedCount(BuildingType::Farm);
         facts.buildingFarms = buildings.underConstructionCount(BuildingType::Farm);
         facts.completedFarms = buildings.completedCount(BuildingType::Farm);
+        facts.plannedHouses = buildings.plannedCount(BuildingType::House);
+        facts.buildingHouses = buildings.underConstructionCount(BuildingType::House);
+        facts.completedHouses = buildings.completedCount(BuildingType::House);
         facts.hasAvailableFarmSite = buildings.findSiteNearBase(map, kingdom.base(), cfg.building.farmWidth,
                                                                  cfg.building.farmHeight).has_value();
+        facts.hasAvailableHouseSite = buildings.findHouseSite(map, kingdom.base()).has_value();
         const ThreeGroupSummaries s = group.summarize(cfg.kingdom, cfg.resident);
         facts.civilians = s.civilians;
         facts.workers = s.workers;
@@ -5969,9 +5993,10 @@ struct AgriHarness {
                     const std::uint64_t newId = nextResidentId++;
                     residents.emplace_back(*spawnTile, cfg.resident, ResidentRole::Civilian, newId, /*roleLocked=*/false);
                     residents.back().syncHeldOrder(civilianOrder);
+                    refreshHomelessStatus();
                     group.receiveMemberReport(residents.back().makeMemberReport(cfg.resident, true, false));
                     ++totalPopulationGrown;
-                    refreshFoodFromGroup(kingdom, group, meat, wheat, cfg.kingdom, cfg.resident, map.width(), map.height());
+                    refreshFoodFromGroup(kingdom, group, meat, wheat, cfg.kingdom, cfg.resident);
                 }
             }
         }
@@ -5980,8 +6005,14 @@ struct AgriHarness {
             kingdom.decideEconomy(tick, facts, cfg.kingdom, cfg.resident, cfg.building);
         switch (action) {
             case KingdomActionKind::Hold:
-            case KingdomActionKind::PlanHouse:
                 break;
+            case KingdomActionKind::PlanHouse: {
+                const std::optional<Vec2> site = buildings.findHouseSite(map, kingdom.base());
+                if (site.has_value()) {
+                    buildings.planBuilding(BuildingType::House, *site, cfg.building);
+                }
+                break;
+            }
             case KingdomActionKind::PlanFarm: {
                 const std::optional<Vec2> site = buildings.findSiteNearBase(
                     map, kingdom.base(), cfg.building.farmWidth, cfg.building.farmHeight);
@@ -6025,7 +6056,7 @@ struct AgriHarness {
             }
         }
         kingdom.refreshWoodPressure(wood, buildings.plannedWoodRequired(cfg.building), cfg.kingdom);
-        kingdom.refreshIronPressure(iron, 0, cfg.kingdom);
+        kingdom.refreshIronPressure(iron, buildings.plannedIronRequired(cfg.building), cfg.kingdom);
     }
 
     void step(bool key4 = false, bool injectWood = false, bool injectMeat = false,
@@ -6107,7 +6138,7 @@ struct AgriHarness {
             lastResults.resize(write);
         }
 
-        // ⑥-1b 自动核木开工
+        // ⑥-1b 自动核料开工（木 + 铁原子扣费）
         lastStartedFarms = 0; lastWoodSpent = 0;
         std::vector<std::uint64_t> plannedIds;
         for (const Building& b : buildings.all()) if (b.status == BuildingStatus::Planned) plannedIds.push_back(b.id);
@@ -6115,9 +6146,10 @@ struct AgriHarness {
         for (const std::uint64_t id : plannedIds) {
             const Building* b = buildings.findById(id);
             if (b == nullptr || b->status != BuildingStatus::Planned) continue;
-            const int cost = b->woodCost(cfg.building);
-            if (wood < cost) continue;
-            if (buildings.startConstruction(id)) { wood -= cost; ++lastStartedFarms; lastWoodSpent += cost; }
+            const int wCost = b->woodCost(cfg.building);
+            const int iCost = b->ironCost(cfg.building);
+            if (wood < wCost || iron < iCost) continue;
+            if (buildings.startConstruction(id)) { wood -= wCost; iron -= iCost; ++lastStartedFarms; lastWoodSpent += wCost; }
         }
         woodSpentTotal += lastWoodSpent;
         farmsStartedTotal += lastStartedFarms;
@@ -7129,17 +7161,18 @@ const KingdomCandidate* findKingdomCandidate(const std::vector<KingdomCandidate>
     return nullptr;
 }
 
-// §27.1 尺度无关边界物理公式 + 纯奖励函数（Step 1 过渡：消费 O(1) 三群体摘要 WorldEconomyFacts）
+// §27.1 v5 Step 2 基因式宏观奖励函数 R in [0, 1] 与无边界往返配置契约
 void testR3BoundaryAndReward() {
-    section("27.1 Round 3 / v5 Step 1：边界物理 computeBoundaryMetrics（50/100/1000 地图）+ 三群体 O(1) 摘要奖励单调性");
+    section("27.1 v5 Step 2：基因式人口奖励 R=clamp01((N-N_dying)/400) + 九动作契约 + 配置默认值");
     const GameConfig gc;
     const KingdomConfig& kcfg = gc.kingdom;
     const ResidentConfig& rcfg = gc.resident;
-    check(!kcfg.autonomousEconomy && kcfg.boundaryDetourPercent == 130 &&
+    check(!kcfg.autonomousEconomy && kcfg.foodCycleSatietyPerPop > 0 &&
+              kcfg.foodBufferSatietyPerPop >= 0 && kcfg.houseLeadPop > 0 &&
               kcfg.kingdomDecisionIntervalTicks == 30 && kcfg.populationGrowthIntervalTicks == 100 &&
-              kcfg.lv1MaxPopulationCap == 400 && kcfg.maxFarmsCap == 10 &&
+              kcfg.lv1MaxPopulationCap == 400 && kcfg.maxFarmsCap >= 18 &&
               near(kcfg.kingdomSwitchMargin, 1.15),
-          "v5 Step 1 配置默认值：autonomousEconomy=false、decisionInterval=30、populationGrowthInterval=100、lv1MaxPopulationCap=400（已移除 48 人硬上限）、maxFarmsCap=10、switchMargin=1.15");
+          "v5 Step 2 配置默认值：autonomousEconomy=false、decisionInterval=30、populationGrowthInterval=100、lv1MaxPopulationCap=400、switchMargin=1.15、已移除边界往返参数");
     check(std::string(kingdomActionName(KingdomActionKind::Hold)) == "Hold [维持]" &&
               std::string(kingdomActionName(KingdomActionKind::PlanFarm)) == "PlanFarm [规划农场]" &&
               std::string(kingdomActionName(KingdomActionKind::PlanHouse)) == "PlanHouse [规划住房]" &&
@@ -7153,85 +7186,38 @@ void testR3BoundaryAndReward() {
 
     Kingdom k;
     k.reset(Vec2{25, 25}, kcfg);
-    const BoundaryReachMetrics b50 = k.computeBoundaryMetrics(50, 50, rcfg, kcfg);
-    checkInt(b50.mapBoundaryRadius, 38, "GATE:boundaryMetricsScalePass 50x50 默认：R_map_boundary=38");
-    checkInt(b50.tankRadius, 226, "GATE:boundaryMetricsScalePass 50x50 默认：R_tank=226");
-    checkInt(b50.targetRadius, 38, "GATE:boundaryMetricsScalePass 50x50 默认：R_target=38");
-    check(b50.tankCoversBoundary, "GATE:boundaryMetricsScalePass 50x50 默认：tankCoversBoundary=true");
-    checkInt(b50.boundarySatietyRequired, 18, "GATE:boundaryMetricsScalePass 50x50 默认：S_boundary=18");
-
-    k.reset(Vec2{50, 50}, kcfg);
-    const BoundaryReachMetrics b100 = k.computeBoundaryMetrics(100, 100, rcfg, kcfg);
-    checkInt(b100.mapBoundaryRadius, 88, "GATE:boundaryMetricsScalePass 100x100：R_map_boundary=88");
-    checkInt(b100.tankRadius, 226, "GATE:boundaryMetricsScalePass 100x100：R_tank=226");
-    checkInt(b100.targetRadius, 88, "GATE:boundaryMetricsScalePass 100x100：R_target=88");
-    check(b100.tankCoversBoundary, "GATE:boundaryMetricsScalePass 100x100：tankCoversBoundary=true");
-    checkInt(b100.boundarySatietyRequired, 40, "GATE:boundaryMetricsScalePass 100x100：S_boundary=40");
-
-    k.reset(Vec2{500, 500}, kcfg);
-    const BoundaryReachMetrics b1000 = k.computeBoundaryMetrics(1000, 1000, rcfg, kcfg);
-    checkInt(b1000.mapBoundaryRadius, 988, "GATE:boundaryMetricsScalePass 1000x1000：R_map_boundary=988");
-    checkInt(b1000.tankRadius, 226, "GATE:boundaryMetricsScalePass 1000x1000：R_tank=226");
-    checkInt(b1000.targetRadius, 226, "GATE:boundaryMetricsScalePass 1000x1000：R_target=226==R_tank");
-    check(!b1000.tankCoversBoundary, "GATE:boundaryMetricsScalePass 1000x1000：tankCoversBoundary=false");
-    checkInt(b1000.boundarySatietyRequired, 99, "GATE:boundaryMetricsScalePass 1000x1000：S_boundary=99");
-    check(b1000.targetRadius == b1000.tankRadius && b1000.targetRadius < b1000.mapBoundaryRadius, "GATE:boundaryMetricsScalePass 1000x1000：targetRadius==tankRadius < mapBoundaryRadius");
-
-    KingdomConfig heavy = kcfg;
-    heavy.boundaryDetourPercent = 1000;
-    k.reset(Vec2{25, 25}, kcfg);
-    const BoundaryReachMetrics bHeavy = k.computeBoundaryMetrics(50, 50, rcfg, heavy);
-    check(bHeavy.mapBoundaryRadius == 38 && bHeavy.tankRadius == 29 && bHeavy.targetRadius == 29 && !bHeavy.tankCoversBoundary && bHeavy.boundarySatietyRequired == 98,
-          "GATE:boundaryMetricsScalePass 绕行系数 1000 时 50x50：tank=29, target=29, S_boundary=98");
-
-    // ---- 纯奖励函数（经 GroupLayer O(1) 摘要 feeding WorldEconomyFacts） ----
-    k.reset(Vec2{25, 25}, kcfg);
-    KingdomGroup g;
-    MemberReport r1; r1.id = 1; r1.group = GroupKind::Worker; r1.specialty = WorkSpecialty::Woodcutter; r1.satiety = 50; r1.maxSatiety = 100;
-    MemberReport r2; r2.id = 2; r2.group = GroupKind::Worker; r2.specialty = WorkSpecialty::Miner; r2.satiety = 100; r2.maxSatiety = 100;
-    g.receiveMemberReport(r1); g.receiveMemberReport(r2);
-    auto makeFacts = [&](int meat, int wheat) {
+    // 基因式人口奖励 R = clamp01((N - N_dying) / N_max) 单调性与边界（零过建/闲置惩罚）
+    auto makePopFacts = [&](int civ, int wrk, int sld, int dyingCiv, int dyingWrk) {
         WorldEconomyFacts f;
-        f.mapWidth = 50; f.mapHeight = 50; f.meat = meat; f.wheat = wheat;
-        const ThreeGroupSummaries s = g.summarize(kcfg, rcfg);
-        f.civilians = s.civilians; f.workers = s.workers; f.soldiers = s.soldiers;
+        f.maxPopulationCap = 400;
+        f.civilians.base.headcount = civ;
+        f.civilians.base.dyingCount = dyingCiv;
+        f.workers.base.headcount = wrk;
+        f.workers.base.dyingCount = dyingWrk;
+        f.soldiers.base.headcount = sld;
         return f;
     };
-    const double baseReward = k.computeKingdomReward(makeFacts(0, 0), b50, rcfg);
-    checkNear(baseReward, 0.375, "纯奖励基线 0.375", 1e-12);
-    check(baseReward >= 0.0 && baseReward <= 1.0, "GATE:pureRewardMonotonicPass 纯奖励∈[0,1]：health=0.75、coverage=0 -> 0.375");
-    const double halfCoverage = k.computeKingdomReward(makeFacts(0, 6), b50, rcfg);
-    checkNear(halfCoverage, 0.625, "纯奖励覆盖 0.5 -> 0.625", 1e-12);
-    check(halfCoverage > baseReward, "GATE:pureRewardMonotonicPass 仓库小麦 0->6 奖励 0.375->0.625 严格上升");
-    const double fullCoverage = k.computeKingdomReward(makeFacts(0, 12), b50, rcfg);
-    checkNear(fullCoverage, 0.875, "纯奖励覆盖 1.0 -> 0.875", 1e-12);
-    check(fullCoverage > halfCoverage, "GATE:pureRewardMonotonicPass 小麦6->12 奖励 0.625->0.875 严格上升");
-    const double cappedCoverage = k.computeKingdomReward(makeFacts(0, 200), b50, rcfg);
-    checkNear(cappedCoverage, fullCoverage, "储备超量覆盖 clamp01 封顶", 1e-12);
-    const double meat30 = k.computeKingdomReward(makeFacts(6, 0), b50, rcfg);
-    const double wheat30 = k.computeKingdomReward(makeFacts(0, 10), b50, rcfg);
-    checkNear(meat30, wheat30, "肉6(30饱食)==小麦10(30饱食) 等效奖励", 1e-12);
-    check(meat30 > baseReward, "GATE:pureRewardMonotonicPass 肉6与小麦10等效且高于零储备");
+    const double rStart = k.computeKingdomReward(makePopFacts(0, 4, 0, 0, 0));
+    const double rMid = k.computeKingdomReward(makePopFacts(180, 20, 0, 0, 0));
+    const double rWin = k.computeKingdomReward(makePopFacts(370, 30, 0, 0, 0));
+    const double rOver = k.computeKingdomReward(makePopFacts(450, 10, 0, 0, 0));
+    const double rDying = k.computeKingdomReward(makePopFacts(180, 20, 0, 40, 10));
+    const double rAllDying = k.computeKingdomReward(makePopFacts(100, 0, 0, 100, 0));
+    checkNear(rStart, 4.0 / 400.0, "R(N=4, dying=0) == 0.01", 1e-12);
+    checkNear(rMid, 200.0 / 400.0, "R(N=200, dying=0) == 0.50", 1e-12);
+    checkNear(rWin, 1.0, "R(N=400, dying=0) == 1.0（胜利封顶）", 1e-12);
+    checkNear(rOver, 1.0, "R 超出 400 clamp01 封顶 1.0", 1e-12);
+    checkNear(rDying, 150.0 / 400.0, "R(N=200, dying=50) == 0.375", 1e-12);
+    checkNear(rAllDying, 0.0, "R(全员濒死) == 0.0", 1e-12);
+    check(rStart < rMid && rMid < rWin && rDying < rMid && rAllDying == 0.0,
+          "GATE:pureRewardMonotonicPass 基因式人口奖励 R∈[0,1] 随存活健康人口严格递增、随濒死人数严格下降");
 
-    r1.satiety = 90; g.receiveMemberReport(r1);
-    const double healthyHigh = k.computeKingdomReward(makeFacts(0, 28), b50, rcfg);
-    checkNear(healthyHigh, 0.975, "上报饱食提高后奖励 0.975", 1e-12);
-    check(healthyHigh > fullCoverage, "GATE:pureRewardMonotonicPass 上报饱食 50->90 奖励严格上升");
-    r1.condition = ResidentCondition::Weakened; g.receiveMemberReport(r1);
-    checkNear(k.computeKingdomReward(makeFacts(0, 28), b50, rcfg), healthyHigh, "Weakened 不触发 starveFactor 折减", 1e-12);
-    r1.condition = ResidentCondition::Starving; g.receiveMemberReport(r1);
-    const double starvingReward = k.computeKingdomReward(makeFacts(0, 28), b50, rcfg);
-    checkNear(starvingReward, 0.4875, "Starving 折半奖励 0.4875", 1e-12);
-    check(starvingReward < healthyHigh * 0.6 && starvingReward < healthyHigh, "GATE:pureRewardMonotonicPass 任一上报 Starving -> 奖励折半");
-
-    WorldEconomyFacts built = makeFacts(0, 28); built.plannedFarms = 3; built.buildingFarms = 2; built.completedFarms = 4;
-    WorldEconomyFacts empty = makeFacts(0, 28);
-    check(k.computeKingdomReward(built, b50, rcfg) == k.computeKingdomReward(empty, b50, rcfg),
-          "GATE:pureRewardMonotonicPass 纯奖励零过建/闲置惩罚");
-    Kingdom fresh; fresh.reset(Vec2{25, 25}, kcfg);
-    WorldEconomyFacts snapNoReports; snapNoReports.meat = 6; snapNoReports.workers.base.headcount = 3; snapNoReports.workers.base.avgSatietyPct = 100;
-    const double noReportReward = fresh.computeKingdomReward(snapNoReports, b50, rcfg);
-    checkNear(noReportReward, 0.5 * (1.0 + 30.0 / (3.0 * b50.boundarySatietyRequired)), "满饱食 3 人 6 肉奖励", 1e-12);
+    WorldEconomyFacts built = makePopFacts(100, 10, 0, 0, 0);
+    built.plannedFarms = 3; built.buildingFarms = 2; built.completedFarms = 4;
+    WorldEconomyFacts empty = makePopFacts(100, 10, 0, 0, 0);
+    check(k.computeKingdomReward(built) == k.computeKingdomReward(empty),
+          "GATE:pureRewardMonotonicPass 宏观奖励零过建/闲置惩罚");
+    (void)rcfg;
 }
 
 // §27.2 外生人口增长、锁职与动态转职、一次性装备门控、Top-3 账本、冷却与各动作选择
@@ -7298,30 +7284,34 @@ void testR3DecisionAndAffordability() {
     Kingdom k;
     k.reset(Vec2{25, 25}, kcfg);
     WorldEconomyFacts facts;
-    facts.mapWidth = 50; facts.mapHeight = 50;
     facts.workers.base.headcount = 4;
     facts.workers.roleCounts = {1, 1, 1, 1, 0};
     facts.civilians.base.headcount = 1;
     facts.civilians.base.reassignableCount = 1;
     facts.hasAvailableFarmSite = true;
+    facts.hasAvailableHouseSite = true;
 
-    const std::vector<KingdomCandidate> cands = k.economyCandidates(facts, 0.5, kcfg, rcfg);
+    const std::vector<KingdomCandidate> cands = k.economyCandidates(facts, kcfg, rcfg, bcfg);
     check(cands.size() == 9 && cands[0].action == KingdomActionKind::Hold &&
-              cands[1].action == KingdomActionKind::PlanFarm &&
-              cands[2].action == KingdomActionKind::PlanHouse &&
+              cands[1].action == KingdomActionKind::PlanHouse &&
+              cands[2].action == KingdomActionKind::PlanFarm &&
               cands[3].action == KingdomActionKind::AssignFarmer &&
               cands[4].action == KingdomActionKind::AssignBuilder &&
               cands[5].action == KingdomActionKind::AssignWoodcutter &&
               cands[6].action == KingdomActionKind::AssignMiner &&
               cands[7].action == KingdomActionKind::AssignSoldier &&
               cands[8].action == KingdomActionKind::DismissToCivilian,
-          "v5 候选生成：9 个动作固定顺序（含 PlanHouse/AssignSoldier/DismissToCivilian，绝无猎人候选）");
+          "v5 Step 2 候选生成：9 个动作固定顺序（含 PlanHouse/AssignSoldier/DismissToCivilian，绝无猎人候选）");
 
-    const std::vector<KingdomCandidate> rich0 = k.economyCandidates(facts, 0.95, kcfg, rcfg);
+    WorldEconomyFacts richFacts = facts;
+    richFacts.completedFarms = 1;
+    richFacts.workers.roleCounts[4] = 1;
+    richFacts.wheat = 500;
+    const std::vector<KingdomCandidate> rich0 = k.economyCandidates(richFacts, kcfg, rcfg, bcfg);
     const KingdomCandidate* richHold = findKingdomCandidate(rich0, KingdomActionKind::Hold);
     const KingdomCandidate* richPlan = findKingdomCandidate(rich0, KingdomActionKind::PlanFarm);
     check(richHold != nullptr && richPlan != nullptr && richHold->total() > richPlan->total(),
-          "粮食充裕(R=0.95)时 Hold > PlanFarm");
+          "粮食充裕且无住房瓶颈时 Hold > PlanFarm");
 
     // 4) 完整决策 + Top-3 账本 + 冷却 + 装备费用门控
     k.reset(Vec2{25, 25}, kcfg);
@@ -7338,25 +7328,28 @@ void testR3DecisionAndAffordability() {
     check(cooldownHoldOk && k.decisionCooldown() == 0 && k.economyDecisionCount() == 1,
           "冷却机制：tick2..31 共 30 次全部返回 Hold 且不覆盖账本");
 
-    // 完工农场缺农民但木/铁=0 -> AssignFarmer feasible=false 且自动记录受阻需木=2、需铁=2！
+    // 完工农场缺农民但木/铁=0 -> AssignFarmer feasible=false 且自动记录受阻需木/铁！
     k.reset(Vec2{25, 25}, kcfg);
     WorldEconomyFacts needF = facts;
-    needF.completedFarms = 1; needF.wood = 0; needF.iron = 0; needF.wheat = 100;
+    needF.completedFarms = 1; needF.wood = 0; needF.iron = 0; needF.wheat = 500;
     const KingdomActionKind actNoMat = k.decideEconomy(1, needF, kcfg, rcfg, bcfg);
-    check(actNoMat == KingdomActionKind::Hold && k.blockedEquipWoodNeed() == 2 && k.blockedEquipIronNeed() == 2,
-          "GATE:kingdomAffordabilityGatePass 完工农场缺农民但缺木缺铁：AssignFarmer 买不起(feasible=false)，绝不强转伐木工，自动记下受阻需木2/需铁2");
+    check(actNoMat == KingdomActionKind::Hold &&
+              k.blockedEquipWoodNeed() == kcfg.professionCosts.farmerWoodCost &&
+              k.blockedEquipIronNeed() == kcfg.professionCosts.farmerIronCost,
+          "GATE:kingdomAffordabilityGatePass 完工农场缺农民但缺木缺铁：AssignFarmer 买不起(feasible=false)，绝不强转伐木工，自动记下受阻需木/铁");
     k.refreshWoodPressure(0, 0, kcfg);
     k.refreshIronPressure(0, 0, kcfg);
     check(k.autoWoodPressure() > 0 && k.autoIronPressure() > 0 && k.directive().woodPressure > 0 && k.directive().ironPressure > 0,
           "受阻配装缺料自动拉起 autoWoodPressure 与 autoIronPressure");
 
-    // 攒够木2铁2后再次决策 -> AssignFarmer 胜出！
+    // 攒够木+铁后再次决策 -> AssignFarmer 胜出！
     k.reset(Vec2{25, 25}, kcfg);
-    needF.wood = 2; needF.iron = 2;
+    needF.wood = kcfg.professionCosts.farmerWoodCost;
+    needF.iron = kcfg.professionCosts.farmerIronCost;
     const KingdomActionKind actF = k.decideEconomy(1, needF, kcfg, rcfg, bcfg);
     check(actF == KingdomActionKind::AssignFarmer && k.economyReassignCount() == 1 &&
               k.blockedEquipWoodNeed() == 0 && k.blockedEquipIronNeed() == 0,
-          "GATE:kingdomAffordabilityGatePass 攒够木2铁2后 AssignFarmer 胜出并清零受阻缺料");
+          "GATE:kingdomAffordabilityGatePass 攒够装备材料后 AssignFarmer 胜出并清零受阻缺料");
 
     // 默认关闭兼容
     GameConfig off;
@@ -7452,7 +7445,7 @@ void testR3FingerprintPerturbation() {
     GameConfig ac; ac.kingdom.autonomousEconomy = true;
     Kingdom kd; kd.reset(Vec2{25, 25}, ac.kingdom);
     WorldEconomyFacts facts;
-    facts.mapWidth = 50; facts.mapHeight = 50; facts.workers.base.headcount = 4;
+    facts.workers.base.headcount = 4;
     facts.hasAvailableFarmSite = true;
     const KingdomActionKind act = kd.decideEconomy(1, facts, ac.kingdom, ac.resident, ac.building);
     const std::uint64_t hd = mixK(kd);
@@ -7573,7 +7566,7 @@ void testV5Step1Architecture() {
         const std::optional<Vec2> sp = h.findFreeSpawnTile();
         h.residents.emplace_back(*sp, cfg.resident, ResidentRole::Civilian, h.nextResidentId++, false);
         h.group.receiveMemberReport(h.residents.back().makeMemberReport(cfg.resident, true, false));
-        h.wheat = 200;  // 粮足让 PlanFarm 不抢先
+        h.wheat = 500;  // 粮足让 PlanFarm 不抢先（500*3=1500 >= 5*c_cycle）
         h.wood = 0; h.iron = 0;
         h.runAutonomousEconomy();
         check(h.residents.back().role() == ResidentRole::Civilian &&
@@ -7582,26 +7575,28 @@ void testV5Step1Architecture() {
                   h.kingdom.autoWoodPressure() > 0 && h.kingdom.autoIronPressure() > 0,
               "GATE:v5EquipCostAndDismissPass 农民装备买不起时 Civilian 绝不强转伐木工，自动拉起木/铁压力攒料");
 
-        // 补齐木2铁2 -> 再次决策成功转农民并原子扣库
-        h.wood = 2; h.iron = 2;
+        // 补齐农民装备所需木/铁 -> 再次决策成功转农民并原子扣库
+        const int needW = cfg.kingdom.professionCosts.farmerWoodCost;
+        const int needI = cfg.kingdom.professionCosts.farmerIronCost;
+        h.wood = needW; h.iron = needI;
         h.runAutonomousEconomy();
         h.runAutonomousEconomy();  // 过 1 tick 冷却
         check(h.residents.back().role() == ResidentRole::Farmer &&
-                  h.wood == 0 && h.iron == 0 && h.equipWoodSpentTotal == 2 && h.equipIronSpentTotal == 2,
-              "GATE:v5EquipCostAndDismissPass 攒够木2铁2后成功配装转职农民并一次性扣库（木-2、铁-2）");
+                  h.wood == 0 && h.iron == 0 && h.equipWoodSpentTotal == needW && h.equipIronSpentTotal == needI,
+              "GATE:v5EquipCostAndDismissPass 攒够装备材料后成功配装转职农民并一次性扣库");
 
         // 免费撤回居民群体（不退还木/铁）
         const bool dismissed = h.residents.back().reassignRole(ResidentRole::Civilian, cfg.resident, h.claims, &h.buildings);
         check(dismissed && h.residents.back().role() == ResidentRole::Civilian && h.wood == 0 && h.iron == 0,
               "GATE:v5EquipCostAndDismissPass 撤回 Civilian 免费且不退还已消耗装备（木0铁0）");
 
-        // 零压过剩非元老工人 -> DismissToCivilian 可行且胜出（低 reward=0.1 时）
+        // 零压过剩非元老工人 -> DismissToCivilian 可行且得正分
         Kingdom kd; kd.reset(Vec2{25, 25}, cfg.kingdom);
         WorldEconomyFacts df;
         df.workers.base.headcount = 5;
         df.workers.roleCounts = {2, 1, 1, 1, 0};
         df.workers.reassignableByRole = {1, 0, 0, 0, 0};
-        const std::vector<KingdomCandidate> dcands = kd.economyCandidates(df, 0.1, cfg.kingdom, cfg.resident);
+        const std::vector<KingdomCandidate> dcands = kd.economyCandidates(df, cfg.kingdom, cfg.resident, cfg.building);
         const KingdomCandidate* dCand = findKingdomCandidate(dcands, KingdomActionKind::DismissToCivilian);
         check(dCand != nullptr && dCand->feasible && dCand->total() > 0.0,
               "GATE:v5EquipCostAndDismissPass 零木压下过剩非元老伐木工使 DismissToCivilian 可行且得正分");
@@ -7658,6 +7653,261 @@ void testV5Step1Architecture() {
     }
 }
 
+// ===========================================================================
+// §29 v5 Step 2 专项：1x1 住房（4 人/格叠站碰撞）+ 无家可归排序与扣血 + 新奖励与 B_house 边界 + 400 人胜利
+// ===========================================================================
+void testV5Step2HousingRewardVictory() {
+    section("29. v5 Step 2 专项：1x1 住房 4 人叠站、超容后生优先无家可归/禁食扣血/完工解除、B_house 边界与 400 人胜利");
+
+    // 1) 1x1 住房仅允许据点内 Floor、容量 +3（100 -> 103）、完工格允许 4 人叠站且第 5 人阻挡
+    {
+        GameConfig cfg = peacefulConfig();
+        GameMap map(20, 20);
+        MapConfig mcfg = cfg.map;
+        mcfg.width = 20; mcfg.height = 20; mcfg.wallDensityPercent = 0; mcfg.generateRiver = false;
+        mcfg.oreClusters = 0;
+        Rng rng(7);
+        map.generate(mcfg, rng);
+        KingdomBase base{Vec2{10, 10}, 1, 10, 10};
+        BuildingField bf;
+
+        checkInt(bf.totalHousingCapacity(base, cfg.building), 100, "初始 10x10 无住房总床位 = 100");
+        const std::optional<Vec2> hSite = bf.findHouseSite(map, base);
+        check(hSite.has_value() && base.contains(*hSite) && map.at(*hSite) == Tile::Floor,
+              "GATE:v5HouseBuildAndStackPass findHouseSite 严格在 KingdomBase 内部 Floor 选址");
+        const std::uint64_t hid = bf.planBuilding(BuildingType::House, *hSite, cfg.building);
+        check(bf.plannedHouseWoodNeeded(cfg.building) == cfg.building.houseWoodCost &&
+                  bf.plannedHouseIronNeeded(cfg.building) == cfg.building.houseIronCost &&
+                  bf.tileCapacityAt(*hSite, base, cfg.building) == 1,
+              "Planned 住房记入木/铁需求，未完工前单格容量仍为 1");
+
+        // 工匠施工直至完工，验证 houseConstructed 标记与容量跳变 100 -> 103
+        check(bf.startConstruction(hid), "住房 startConstruction 成功");
+        TargetClaimTable claims;
+        ResourceField rf;
+        Resident builder(*hSite, cfg.resident, ResidentRole::Builder, 10, false);
+        GroupOrder buildOrder{GroupTask::Build, 1.0};
+        bool sawHouseConstructed = false;
+        for (int t = 0; t < cfg.building.houseBuildTicks + 2; ++t) {
+            builder.decide(map, rf, claims, buildOrder, base, cfg.decision, cfg.resident, {}, true, &bf, &cfg.building);
+            const ActionResult ar = builder.execute(map, rf, claims, cfg.resident, base, {}, &bf, &cfg.building);
+            if (ar.houseConstructed) {
+                sawHouseConstructed = true;
+                break;
+            }
+        }
+        check(sawHouseConstructed && bf.completedCount(BuildingType::House) == 1 &&
+                  bf.totalHousingCapacity(base, cfg.building) == 103 &&
+                  bf.tileCapacityAt(*hSite, base, cfg.building) == 4,
+              "GATE:v5HouseBuildAndStackPass 工匠完工 1x1 住房置 houseConstructed=true，容量 100->103，该格容量=4");
+
+        // 叠站碰撞：3 名队友在完工住房格上，第 4 名可踏入（stepToward 成功）；4 名队友占满时，第 5 名被阻挡！
+        const Vec2 adj{hSite->x + 1 <= base.maxX() ? hSite->x + 1 : hSite->x - 1, hSite->y};
+        Resident r4(adj, cfg.resident, ResidentRole::Woodcutter, 11, false);
+        ResourceField rfTree;
+        rfTree.add(ResourceType::Tree, *hSite);
+        GroupOrder woodOrder{GroupTask::Harvest, 1.0};
+        const std::vector<Vec2> threeOthers{*hSite, *hSite, *hSite};
+        TargetClaimTable claims3;
+        r4.decide(map, rfTree, claims3, woodOrder, base, cfg.decision, cfg.resident, threeOthers, true, &bf, &cfg.building);
+        r4.execute(map, rfTree, claims3, cfg.resident, base, threeOthers, &bf, &cfg.building);
+        check(r4.position() == *hSite,
+              "GATE:v5HouseBuildAndStackPass 完工住房格已有 3 名队友时，第 4 人可正常踏入叠站");
+
+        Resident r5(adj, cfg.resident, ResidentRole::Woodcutter, 12, false);
+        const std::vector<Vec2> fourOthers{*hSite, *hSite, *hSite, *hSite};
+        TargetClaimTable claims4;
+        r5.decide(map, rfTree, claims4, woodOrder, base, cfg.decision, cfg.resident, fourOthers, true, &bf, &cfg.building);
+        r5.execute(map, rfTree, claims4, cfg.resident, base, fourOthers, &bf, &cfg.building);
+        check(r5.position() == adj,
+              "GATE:v5HouseBuildAndStackPass 完工住房格已有 4 名队友（满员）时，第 5 人被容量感知碰撞阻挡");
+
+        // 对照：普通空地格（非住房）已有 1 名队友即阻挡第 2 人
+        const Vec2 plainTarget{adj.x, adj.y + 1 <= base.maxY() ? adj.y + 1 : adj.y - 1};
+        ResourceField rfPlain;
+        rfPlain.add(ResourceType::Tree, plainTarget);
+        Resident rPlain(adj, cfg.resident, ResidentRole::Woodcutter, 13, false);
+        TargetClaimTable claimsPlain;
+        rPlain.decide(map, rfPlain, claimsPlain, woodOrder, base, cfg.decision, cfg.resident, {plainTarget}, true, &bf, &cfg.building);
+        rPlain.execute(map, rfPlain, claimsPlain, cfg.resident, base, {plainTarget}, &bf, &cfg.building);
+        check(rPlain.position() == adj,
+              "GATE:v5HouseBuildAndStackPass 普通空地格容量仍严格为 1：已有 1 名队友即阻挡第 2 人");
+    }
+
+    // 2) 超容无家可归确定性分配（id 升序，后生优先无家可归）+ 禁食禁回血每 tick 扣 1 血 + 住房完工立即解除
+    {
+        GameConfig cfg = peacefulConfig();
+        cfg.kingdom.baseWidth = 2;
+        cfg.kingdom.baseHeight = 2;  // 初始 2x2 = 4 床位，刚好容下 4 元老
+        cfg.map.baseWidth = 2;
+        cfg.map.baseHeight = 2;
+        AgriHarness h(7, cfg);
+        h.wheat = 50;
+        // 塞入第 5 人（id=5，Civilian），超出 4 床位！
+        const Vec2 basePos = h.kingdom.base().center;
+        const std::uint64_t id5 = h.nextResidentId++;
+        h.residents.emplace_back(basePos, cfg.resident, ResidentRole::Civilian, id5, false);
+        ResidentFingerprintProbe::satiety(h.residents.back()) = 50;
+        h.refreshHomelessStatus();
+        check(!h.residents[0].isHomeless() && !h.residents[1].isHomeless() &&
+                  !h.residents[2].isHomeless() && !h.residents[3].isHomeless() &&
+                  h.residents[4].isHomeless(),
+              "GATE:v5HomelessOrderAndCurePass 4 床位下按 id 升序分配：#1..#4 有房，第 5 人（后生）无家可归");
+
+        // 执行 1 tick：第 5 人禁食（小麦不减、饱食不涨）、不回血、精确扣 1 血（100 -> 99）
+        const int wheatBefore = h.wheat;
+        h.step();
+        check(h.residents[4].isHomeless() && h.residents[4].hp() == 99 &&
+                  h.residents[4].satiety() <= 50 && h.wheat == wheatBefore &&
+                  h.lastResults[4].tookHomelessDamage && !h.lastResults[4].requestEatFood,
+              "GATE:v5HomelessOrderAndCurePass 无家可归者禁食禁回血且每 tick 精确扣 1 血（100->99）");
+
+        // 建成 1 座 1x1 住房（容量 4 -> 7）-> 第 5 人立即解除无家可归并可正常进食！
+        const std::optional<Vec2> hs = h.buildings.findHouseSite(h.map, h.kingdom.base());
+        check(hs.has_value(), "2x2 据点内可找到 1x1 住房空地");
+        const std::uint64_t hid = h.buildings.planBuilding(BuildingType::House, *hs, cfg.building);
+        h.buildings.startConstruction(hid);
+        h.buildings.advanceConstruction(hid, cfg.building.houseBuildTicks);
+        h.refreshHomelessStatus();
+        check(!h.residents[4].isHomeless() &&
+                  h.buildings.totalHousingCapacity(h.kingdom.base(), cfg.building) == 7,
+              "GATE:v5HomelessOrderAndCurePass 住房完工后容量 4->7，第 5 人立即解除 Homeless");
+        const int hpBefore = h.residents[4].hp();
+        h.step();
+        check(h.residents[4].hp() >= hpBefore && h.wheat < wheatBefore,
+              "GATE:v5HomelessOrderAndCurePass 解除 Homeless 后停止扣血并恢复正常据点进食");
+    }
+
+    // 3) B_house 边界行为与 PlanHouse 动作胜出
+    {
+        GameConfig cfg;
+        cfg.kingdom.autonomousEconomy = true;
+        Kingdom k;
+        k.reset(Vec2{25, 25}, cfg.kingdom);
+
+        // 3a) C_proj >= 400 且 homeless == 0 -> B_house == 0，PlanHouse 不可行且得分 0
+        WorldEconomyFacts fullCap;
+        fullCap.housingCapacity = 400;
+        fullCap.maxPopulationCap = 400;
+        fullCap.civilians.base.headcount = 380;
+        fullCap.workers.base.headcount = 20;
+        fullCap.workers.roleCounts = {2, 1, 1, 1, 15};
+        fullCap.completedFarms = 15;
+        fullCap.wheat = 50000;
+        fullCap.hasAvailableHouseSite = false;
+        const auto cFull = k.economyCandidates(fullCap, cfg.kingdom, cfg.resident, cfg.building);
+        const KingdomCandidate* phFull = findKingdomCandidate(cFull, KingdomActionKind::PlanHouse);
+        check(phFull != nullptr && !phFull->feasible && near(phFull->total(), 0.0),
+              "GATE:v5NewRewardAndBottlenecksPass 满容 400 且无无房者时 B_house=0、PlanHouse 不可行");
+
+        // 3b) 出现无家可归（N > C_proj）且粮食充裕 -> B_house == 1.0，PlanHouse 胜出！
+        WorldEconomyFacts crowded = fullCap;
+        crowded.housingCapacity = 100;
+        crowded.civilians.base.headcount = 85;
+        crowded.civilians.base.homelessCount = 5;
+        crowded.civilians.base.dyingCount = 5;
+        crowded.hasAvailableHouseSite = true;
+        const KingdomActionKind actHouse = k.decideEconomy(1, crowded, cfg.kingdom, cfg.resident, cfg.building);
+        check(actHouse == KingdomActionKind::PlanHouse,
+              "GATE:v5NewRewardAndBottlenecksPass 超容无家可归且粮足时 B_house=1.0，王国自主选择 PlanHouse");
+    }
+
+    // 4) 400 人胜利判定与 R == 1.0000
+    {
+        GameConfig cfg;
+        cfg.kingdom.autonomousEconomy = true;
+        Kingdom k;
+        k.reset(Vec2{25, 25}, cfg.kingdom);
+        WorldEconomyFacts winFacts;
+        winFacts.maxPopulationCap = cfg.kingdom.lv1MaxPopulationCap;
+        winFacts.housingCapacity = 400;
+        winFacts.civilians.base.headcount = 370;
+        winFacts.workers.base.headcount = 30;
+        checkNear(k.computeKingdomReward(winFacts), 1.0,
+                  "GATE:v5VictoryAndDeterminismPass 400 存活且 0 濒死时宏观奖励 R 严格等于 1.0000", 1e-12);
+    }
+
+    // 4b) 真实编排层 tickWorld：第 400 名外生新增人口出生同 tick 置 victory=true 并记录 victoryTick；
+    //     奖励 R==1.0、零死亡；同种子两次从零运行逐位指纹一致（确定性回放）。
+    {
+        GameConfig cfg;
+        cfg.kingdom.autonomousEconomy = true;
+        cfg.kingdom.baseWidth = 20;
+        cfg.kingdom.baseHeight = 20;  // 20x20=400 普通格床位，先排除无家可归变量，专测胜利触发
+        cfg.kingdom.lv1MaxPopulationCap = 400;
+        auto runToVictory = [&cfg](unsigned seed) -> tk::sim::Game {
+            tk::sim::Game game = tk::sim::startNewGame(cfg, seed);
+            game.wheat = 200000;  // 粮食充裕，避免饥饿干扰胜利判定
+            const Vec2 spawn = game.kingdom.base().center;
+            // 预置 395 名未锁职 Civilian（id 5..399），与 4 元老合计 399 人；
+            // 下一次 100 tick 周期的外生增口将恰好把存活人口推过 400 门槛。
+            for (int k = 0; k < 395; ++k) {
+                const std::uint64_t id = game.nextResidentId++;
+                game.residents.emplace_back(spawn, cfg.resident, ResidentRole::Civilian, id, false);
+                game.residents.back().syncHeldOrder(game.civilianOrder);
+            }
+            for (int t = 1; t <= 99; ++t) tk::sim::tickWorld(game, InputState{}, cfg);
+            return game;
+        };
+        tk::sim::Game first = runToVictory(7);
+        const bool preOk = first.residents.size() == 399 && first.tick == 99 && !first.victory &&
+                           first.totalPopulationGrown == 0;
+        check(preOk, "GATE:v5VictoryAndDeterminismPass 真实 tickWorld：399 人、tick99 时尚未触发胜利（等待第 100 tick 外生增口）");
+        tk::sim::tickWorld(first, InputState{}, cfg);
+        const WorldEconomyFacts facts = tk::sim::buildEconomyFacts(first, cfg);
+        const double reward = first.kingdom.computeKingdomReward(facts);
+        const bool victoryOk = first.residents.size() == 400 && first.totalPopulationGrown == 1 &&
+                               first.victory && first.victoryTick == 100 && facts.housingCapacity == 400 &&
+                               first.totalStarveDeaths == 0 && first.totalHomelessDeaths == 0 &&
+                               near(reward, 1.0, 1e-12);
+        check(victoryOk, "GATE:v5VictoryAndDeterminismPass 真实 tickWorld：tick100 第 400 人出生即 victory=true / victoryTick=100 / N=400 / 0 死亡 / R=1.0000",
+              "pop=" + std::to_string(first.residents.size()) + " victory=" + (first.victory ? "1" : "0") +
+                  " tick=" + std::to_string(first.victoryTick) + " deaths=" + std::to_string(first.totalStarveDeaths) +
+                  "/" + std::to_string(first.totalHomelessDeaths) + " R=" + std::to_string(reward));
+        tk::sim::tickWorld(first, InputState{}, cfg);  // 胜利后再推一 tick 不应重复改写胜利时刻/再出生
+        check(first.victory && first.victoryTick == 100 && first.residents.size() == 400,
+              "GATE:v5VictoryAndDeterminismPass 胜利后已封顶 400：继续 tickWorld 不再出生/不覆盖 victoryTick");
+        const std::string fpA = tk::sim::fingerprintHex(first);
+        tk::sim::Game replay = runToVictory(7);
+        tk::sim::tickWorld(replay, InputState{}, cfg);
+        tk::sim::tickWorld(replay, InputState{}, cfg);
+        const std::string fpB = tk::sim::fingerprintHex(replay);
+        check(fpA == fpB && !fpA.empty() && replay.victory && replay.victoryTick == 100,
+              ("GATE:v5VictoryAndDeterminismPass 400 人胜利确定性回放：同种子两次从零运行指纹逐位一致 " + fpA).c_str(), fpA + " vs " + fpB);
+    }
+
+    // 5) 渲染器字形：同一 1x1 据点空地依次 Planned=+ / UnderConstruction=h / Completed=H（无居民遮挡时）。
+    {
+        const GameConfig cfg;
+        Harness ha(7);
+        RenderState st = makeState(ha, cfg);
+        Renderer rr(ViewConfig{50, 50}, false, true);
+        rr.resize(200, 100);
+        BuildingField hf;
+        const std::optional<Vec2> hs = hf.findHouseSite(ha.map, ha.kingdom.base());
+        check(hs.has_value(), "GATE:v5HouseRenderGlyphsPass 渲染测试：findHouseSite 在 50x50 默认据点找到合法空地");
+        if (hs.has_value()) {
+            const std::uint64_t hid = hf.planBuilding(BuildingType::House, *hs, cfg.building);
+            GroupOrder buildOrder{GroupTask::Build, 1.0};
+            GroupOrder farmOrder{GroupTask::Farm, 1.0};
+            st.buildings = &hf; st.buildingConfig = &cfg.building;
+            st.buildOrder = &buildOrder; st.farmOrder = &farmOrder;
+            auto glyphAt = [&]() -> char {
+                const std::vector<std::string> rows = splitLines(rr.compose(st));
+                const int row = 1 + hs->y;
+                const std::size_t col = static_cast<std::size_t>(1 + 2 * hs->x);
+                if (row < 0 || row >= static_cast<int>(rows.size()) || col >= rows[static_cast<std::size_t>(row)].size()) return '?';
+                return rows[static_cast<std::size_t>(row)][col];
+            };
+            check(glyphAt() == '+', "GATE:v5HouseRenderGlyphsPass PlanHouse 空地在左栏渲染为 +");
+            hf.startConstruction(hid);
+            check(glyphAt() == 'h', "GATE:v5HouseRenderGlyphsPass 在建住房在左栏渲染为 h");
+            hf.advanceConstruction(hid, cfg.building.houseBuildTicks);
+            check(glyphAt() == 'H', "GATE:v5HouseRenderGlyphsPass 完工且无居民遮挡的空住房在左栏渲染为 H");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -7698,6 +7948,7 @@ int main() {
     testR3AutonomousLoopAndDeterminism();
     testR3FingerprintPerturbation();
     testV5Step1Architecture();
+    testV5Step2HousingRewardVictory();
     std::printf("\n=== 结果 ===\n检查项 %d 个，失败 %d 个\n", g_checks, g_failed);
     if (g_failed == 0) {
         std::printf("全部通过\n");

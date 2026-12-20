@@ -40,10 +40,11 @@ struct KingdomBase;
 // 建筑类型与静态属性表
 // ---------------------------------------------------------------------------
 enum class BuildingType {
-    Farm,  // 农场：3x3，消耗木材由工匠修建，完工后由 1 名农民专属种收小麦
+    Farm,   // 农场：3x3（据点外），消耗木材由工匠修建，完工后由 1 名农民专属种收小麦
+    House,  // 住房：1x1（据点内普通 Floor），消耗木材+铁矿，完工后该格容量 1 -> 4（净增 +3）
 };
 
-constexpr int kBuildingTypeCount = 1;
+constexpr int kBuildingTypeCount = 2;
 constexpr int kFarmTileCount = 9;  // 3x3 硬约束：crops 固定 9 格
 
 struct BuildingInfo {
@@ -109,8 +110,9 @@ struct Building {
     [[nodiscard]] Vec2 tilePos(int idx) const;
     // 统计本建筑 crops 中某一阶段的格数（只统计占地 width*height 内、最多 9 格）。
     [[nodiscard]] int countStage(CropStage stage) const;
-    // 建这座建筑所需木材（Farm -> bcfg.farmWoodCost；负数按 0）。
+    // 建这座建筑所需木材 / 铁矿（负数配置按 0）。
     [[nodiscard]] int woodCost(const BuildingConfig& bcfg) const;
+    [[nodiscard]] int ironCost(const BuildingConfig& bcfg) const;
     // 距完工还差的施工 tick 数（>=0）。
     [[nodiscard]] int remainingBuildTicks() const;
 };
@@ -126,6 +128,19 @@ public:
     // 无合法位置返回 std::nullopt。w/h <=0 无解。
     [[nodiscard]] std::optional<Vec2> findSiteNearBase(const GameMap& map, const KingdomBase& base,
                                                        int w, int h) const;
+
+    // 确定性在据点内部搜索首个合法 1x1 住房地（仅 KingdomBase 内部 Tile::Floor 且不与已有建筑重叠）：
+    //   排序 = 到据点中心曼哈顿距离降序（由外圈向内圈建，保障工匠始终有路可进，且完工住房先拓宽据点入口）
+    //          -> y 升序 -> x 升序。无合法位置返回 std::nullopt。
+    [[nodiscard]] std::optional<Vec2> findHouseSite(const GameMap& map,
+                                                    const KingdomBase& base) const;
+
+    // 当前总住房容量 = base.width * base.height + completedHouseCount * (houseTileCapacity - 1)。
+    [[nodiscard]] int totalHousingCapacity(const KingdomBase& base,
+                                           const BuildingConfig& bcfg) const;
+    // 指定坐标的单格最大容纳人数：据点内已完工 House 格为 houseTileCapacity（默认 4），其余格为 1。
+    [[nodiscard]] int tileCapacityAt(const Vec2& p, const KingdomBase& base,
+                                     const BuildingConfig& bcfg) const;
 
     // 分配递增 id（首座为 1），在 origin 创建 Planned 建筑；占地宽高/施工总量取静态表与 bcfg。
     // 不做地形校验（调用方负责选合法 origin）；永远成功并返回新 id。
@@ -157,8 +172,11 @@ public:
     // 已绑定农民的完工农场数量。
     [[nodiscard]] int assignedFarmerCount() const;
 
-    // 所有 Planned 建筑所需木材之和（负数成本按 0）。
+    // 所有 Planned 建筑所需木材 / 铁矿之和（以及仅 Planned House 的木/铁细分需求；负数成本按 0）。
     [[nodiscard]] int plannedWoodRequired(const BuildingConfig& bcfg) const;
+    [[nodiscard]] int plannedIronRequired(const BuildingConfig& bcfg) const;
+    [[nodiscard]] int plannedHouseWoodNeeded(const BuildingConfig& bcfg) const;
+    [[nodiscard]] int plannedHouseIronNeeded(const BuildingConfig& bcfg) const;
     [[nodiscard]] bool hasUnderConstruction() const;
     [[nodiscard]] int completedCount(BuildingType type) const;
     [[nodiscard]] int plannedCount(BuildingType type) const;

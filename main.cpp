@@ -61,26 +61,30 @@ struct Options {
 
 void printHelp(const char* program) {
     std::cout
-        << "TANK KINGDOM —— 终端鱼缸（C++17 / v4 Stage 2）\n"
+        << "TANK KINGDOM —— 终端鱼缸（C++17 / v5 Step 2：三层压缩 + 1x1 住房 + 400 人胜利）\n"
            "\n"
            "默认严格全图：左栏完整 50x50 地图，右栏三层观测面板，不跟随任何实体。\n"
            "终端至少需要 158 列 x 52 行；不够时只显示降级提示，不裁切。\n"
-           "v4 Stage 2（R7：alpha=3.20, alphaGroupSuppression=0.20, beta=1.0）：无承诺期，\n"
+           "v4 Stage 2 个体决策沿用（R7：alpha=3.20, alphaGroupSuppression=0.20, beta=1.0）：无承诺期，\n"
            "动态注意力 B2 按群体催单权重压低有效 alpha（待命/半压/满压=3.20/2.88/2.56），自身饥饿/血量线性归一化；\n"
            "非免疫职业量力而行：精确加权往返饱食门控（零缓冲）买不起不出门，猎人豁免。\n"
-            "居民会饿（据点内 Idle 1x / 其余 3x），饱食归 0 后三态生理：猎人进入虚弱 Weakened\n"
-            "（不回血、不扣血、仍可打猎归巢）；伐木工/矿工进入饥饿 Starving（不回血、\n"
-            "持续扣血至最低 1、不可工作、野外原地待命）。吃肉恢复 Healthy；猎人吃生肉\n"
-           "恢复 2x(+10)，其余职业 +5；据点内上报触发自主肉压并与手动叠加，仅 Healthy\n"
-           "可在 Rest 回血，饥饿/受伤时可自主回据点进食休养。\n"
+           "居民会饿（据点内 Idle 1x / 其余 3x），饱食归 0 后三态生理：猎人进入虚弱 Weakened\n"
+           "（不回血、不扣血、仍可打猎归巢）；非免疫职业进入饥饿 Starving（不回血、不可工作、\n"
+           "野外原地待命）；v5 取消不死保底：任何饥饿/无家可归者 hp<=0 即真正死亡并原子清理\n"
+           "（释放认领、农田绑定与群体缓存）。吃肉恢复 Healthy；猎人吃生肉 2x(+10)，其余职业 +5；\n"
+           "据点内上报触发自主肉压并与手动叠加，仅 Healthy 可在 Rest 回血。\n"
            "Round 2 农业：按 4 在据点外围规划一座 3x3 农场 -> 王国按计划缺木自动产生木材压力 ->\n"
            "伐木工砍木入库 -> ⑥-1b 扣木开工 -> 工匠(工匠职业)赴工地逐 tick 施工完工 ->\n"
            "农民(1 对 1 绑定一座完工农场)播种 9 格 -> 55 tick 成熟 -> 收获并背回小麦入库 ->\n"
            "居民吃粮（紧粮时低饱食优先）：猎人优先肉(+10)无肉吃小麦(+3)，非猎人优先小麦(+3)无小麦再吃肉(+5)。\n"
            "初始 4 元老（终身锁职，不可转职）：1 伐木工 + 1 工匠（开局待命）+ 1 猎人（开局限定，\n"
            "永不新增）+ 1 矿工。--builders N / --farmers N 可自定义开局工匠/农民数量。\n"
-           "自主演化经济（--auto-economy，默认关）：每 100 tick 固定新增 1 人口（挨饿照涨），\n"
-           "纯饱食+地图边界储备奖励驱动自主立项农场，新增人口按王国需求在据点内随时转职（绝不转猎人）。\n"
+           "自主演化经济（--auto-economy，默认关）：每 100 tick 固定新增 1 名 Civilian（挨饿照涨），\n"
+           "以 R=(N-N_dying)/400 为宏观奖励、4 类瓶颈打分驱动自主建 3x3 农场与据点内 1x1 住房\n"
+           "（每座完工净增 +3 床位、单格容量 4 人可叠站，满 100 座 = 400 人）；一次性扣木/铁装备配装，\n"
+           "买不起即不可行并自动催料；新增人口绝不默认转伐木工、绝不新增猎人；\n"
+           "超出当前住房容量的后生人口 Homeless（禁食禁回血、每 tick 扣 1 血、住房完工即解除）；\n"
+           "存活人口达到 400 时触发王国胜利，优雅结束主循环并输出战报与最终指纹。\n"
            "\n"
            "用法: "
         << program
@@ -94,7 +98,7 @@ void printHelp(const char* program) {
             "  --trees N         初始/自然上限的树数量（默认 12）\n"
            "  --builders N      开局工匠数量（默认 1；新职业，修一切建筑）\n"
            "  --farmers N       开局农民数量（默认 0；新职业，1 对 1 种收农场）\n"
-           "  --auto-economy    开启自主演化经济（默认关）：每 100 tick 增口 + 自主建农场 + 动态转职\n"
+           "  --auto-economy    开启自主演化经济（默认关）：每 100 tick 增口 + 自主建房/农场 + 动态转职/撤回 + 400 人胜利\n"
            "  --view WxH        显式固定视口，例如 --view 40x15（调试/自动化）\n"
            "                    不传则使用严格全图模式；传了也不跟随 NPC\n"
            "\n"
@@ -292,16 +296,17 @@ tk::RenderState makeRenderState(const Game& game, const UiState& ui, const tk::G
     state.groupSummaries = game.group.summarize(cfg.kingdom, cfg.resident);
     state.totalStarveDeaths = game.totalStarveDeaths;
     state.totalHomelessDeaths = game.totalHomelessDeaths;
-    // 开启自主经济时附带纯奖励/边界可达/最新王国决策只读快照（默认关不改变旧面板）。
+    // 开启自主经济时附带基因式人口奖励 R、住房容量与最新王国决策只读快照（默认关不改变旧面板）。
     state.autonomousEconomy = cfg.kingdom.autonomousEconomy;
     if (cfg.kingdom.autonomousEconomy) {
-        const tk::BoundaryReachMetrics boundary = game.kingdom.computeBoundaryMetrics(
-            game.map.width(), game.map.height(), cfg.resident, cfg.kingdom);
         const tk::WorldEconomyFacts facts = buildEconomyFacts(game, cfg);
-        state.kingdomReward = game.kingdom.computeKingdomReward(facts, boundary, cfg.resident);
-        state.boundaryMapRadius = boundary.mapBoundaryRadius;
-        state.boundaryTankRadius = boundary.tankRadius;
-        state.boundarySatietyRequired = boundary.boundarySatietyRequired;
+        state.kingdomReward = game.kingdom.computeKingdomReward(facts);
+        state.housingCapacity = facts.housingCapacity;
+        state.maxPopulationCap = facts.maxPopulationCap;
+        state.homelessCount = facts.civilians.base.homelessCount +
+                              facts.workers.base.homelessCount +
+                              facts.soldiers.base.homelessCount;
+        state.victory = game.victory;
         state.economyCooldown = game.kingdom.decisionCooldown();
         state.populationGrowthCountdown = game.kingdom.populationGrowthCountdown();
         const std::optional<tk::KingdomDecisionRecord>& record =
@@ -381,17 +386,16 @@ void printSummary(const Game& game, const tk::GameConfig& cfg) {
               << " | 饿死" << game.totalStarveDeaths << " 无房死" << game.totalHomelessDeaths
               << "\n";
     if (cfg.kingdom.autonomousEconomy) {
-        const tk::BoundaryReachMetrics boundary = game.kingdom.computeBoundaryMetrics(
-            game.map.width(), game.map.height(), cfg.resident, cfg.kingdom);
         const tk::WorldEconomyFacts facts = buildEconomyFacts(game, cfg);
-        const double reward = game.kingdom.computeKingdomReward(facts, boundary, cfg.resident);
+        const double reward = game.kingdom.computeKingdomReward(facts);
         char rewardText[32];
         std::snprintf(rewardText, sizeof(rewardText), "%.4f", reward);
-        std::cout << "奖励分   : " << rewardText << "\n";
-        std::cout << "边界半径 : " << boundary.mapBoundaryRadius << "\n";
-        std::cout << "油箱半径 : " << boundary.tankRadius << "\n";
-        std::cout << "目标半径 : " << boundary.targetRadius << "\n";
-        std::cout << "边界饱食需求 : " << boundary.boundarySatietyRequired << "\n";
+        std::cout << "奖励分   : " << rewardText << " (" << game.residents.size() << "/"
+                  << facts.maxPopulationCap << ")\n";
+        std::cout << "住房容量 : " << game.residents.size() << "/" << facts.housingCapacity << "\n";
+        std::cout << "住房状态 : 规划" << facts.plannedHouses << " 施工" << facts.buildingHouses
+                  << " 完工" << facts.completedHouses << " (自动规划" << game.totalHousesAutoPlanned
+                  << " 累计完工" << game.housesCompletedTotal << ")\n";
         std::cout << "自动建农场数 : " << game.totalFarmsAutoPlanned << "\n";
         std::cout << "自然增口 : " << game.totalPopulationGrown << "\n";
         std::cout << "动态转职 : " << game.totalRoleReassignments << "\n";
@@ -399,6 +403,11 @@ void printSummary(const Game& game, const tk::GameConfig& cfg) {
         std::cout << "装备耗木 : " << game.equipWoodSpentTotal << "\n";
         std::cout << "装备耗铁 : " << game.equipIronSpentTotal << "\n";
         std::cout << "增长周期 : " << cfg.kingdom.populationGrowthIntervalTicks << "\n";
+        if (game.victory) {
+            std::cout << "王国胜利 : 是 (耗时 " << game.victoryTick << " tick | 完工住房"
+                      << facts.completedHouses << " 完工农场" << facts.completedFarms << " | 饿死"
+                      << game.totalStarveDeaths << " 无房死" << game.totalHomelessDeaths << ")\n";
+        }
     }
     std::cout << "累计交肉 : " << game.meatDeliveredTotal << "\n";
     std::cout << "累计吃肉 : " << game.meatEatenTotal << "\n";
@@ -533,7 +542,13 @@ int runGame(const Options& opt) {
             for (int i = 0; i < steps && running; ++i) {
                 const tk::InputState tickInput = input.poll();
                 if (!applyMeta(tickInput)) break;
-                if (!ui.paused) tickWorld(game, tickInput, opt.config);
+                if (!ui.paused) {
+                    tickWorld(game, tickInput, opt.config);
+                    if (game.victory) {
+                        running = false;
+                        break;
+                    }
+                }
             }
         } else {
             // 真实键盘：帧级输入；一次按键只作用于本帧第一个 tick。
@@ -542,6 +557,10 @@ int runGame(const Options& opt) {
                 const int steps = ui.ticksPerFrame();
                 for (int i = 0; i < steps; ++i) {
                     tickWorld(game, i == 0 ? in : tk::InputState{}, opt.config);
+                    if (game.victory) {
+                        running = false;
+                        break;
+                    }
                 }
             }
         }

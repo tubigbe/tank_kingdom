@@ -188,8 +188,7 @@ void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat,
                                   const CivilianGroupSummary& civilians,
                                   const WorkerGroupSummary& workers,
                                   const SoldierGroupSummary& soldiers,
-                                  const KingdomConfig& kcfg, const ResidentConfig& rcfg,
-                                  int mapWidth, int mapHeight) {
+                                  const KingdomConfig& kcfg, const ResidentConfig& rcfg) {
     refreshBatchSizes(kcfg);
 
     const long long meatRestore = std::max(1, rcfg.meatSatietyRestore);
@@ -217,11 +216,10 @@ void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat,
             static_cast<long long>(std::max(0, workers.base.foodNeedSatiety)) +
             static_cast<long long>(std::max(0, soldiers.base.foodNeedSatiety));
         if (kcfg.autonomousEconomy) {
-            const BoundaryReachMetrics boundary =
-                computeBoundaryMetrics(mapWidth, mapHeight, rcfg, kcfg);
+            // v5 Step 2：彻底移除地图边界往返储粮，仅叠加极小稳态口粮周转余量 N * S_buffer。
             const int residentCount = std::max(1, totalHeadcount);
             needSatiety += static_cast<long long>(residentCount) *
-                           static_cast<long long>(std::max(1, boundary.boundarySatietyRequired));
+                           static_cast<long long>(std::max(0, kcfg.foodBufferSatietyPerPop));
         }
         const long long wheatRestore =
             static_cast<long long>(std::max(0, rcfg.wheatSatietyRestore));
@@ -240,79 +238,16 @@ void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat,
     recalcPressure(CarryResource::Meat, currentMeat, kcfg);
 }
 
-BoundaryReachMetrics Kingdom::computeBoundaryMetrics(int mapW, int mapH,
-                                                     const ResidentConfig& rcfg,
-                                                     const KingdomConfig& kcfg) const {
-    BoundaryReachMetrics metrics;
-    const int w = std::max(1, mapW);
-    const int h = std::max(1, mapH);
-    const int right = std::max(1, w - 2);
-    const int bottom = std::max(1, h - 2);
-    const Vec2 corners[4] = {Vec2{1, 1}, Vec2{right, 1}, Vec2{1, bottom}, Vec2{right, bottom}};
-    int maxBoundary = 0;
-    for (const Vec2& corner : corners) {
-        const int dx = std::max(0, std::max(base_.minX() - corner.x, corner.x - base_.maxX()));
-        const int dy = std::max(0, std::max(base_.minY() - corner.y, corner.y - base_.maxY()));
-        maxBoundary = std::max(maxBoundary, dx + dy);
-    }
-    metrics.mapBoundaryRadius = maxBoundary;
-
-    const long long maxWorkTicks =
-        (static_cast<long long>(std::max(0, rcfg.maxSatiety - 1)) *
-         static_cast<long long>(std::max(1, rcfg.satietyCostPerPoint))) /
-        static_cast<long long>(std::max(1, rcfg.satietyDrainWork));
-    const long long workRef = std::max(1, rcfg.minerMineTicks);
-    const long long roundTripTicksPerTile = 2LL * std::max(1, rcfg.moveIntervalTicks);
-    const long long detour = std::max(100, kcfg.boundaryDetourPercent);
-    const long long tankRadiusValue =
-        std::max(0LL, ((maxWorkTicks - workRef) * 100LL) / (roundTripTicksPerTile * detour));
-    metrics.tankRadius = static_cast<int>(std::min<long long>(tankRadiusValue, 2147483647LL));
-    metrics.targetRadius = std::min(metrics.mapBoundaryRadius, metrics.tankRadius);
-    metrics.tankCoversBoundary = metrics.tankRadius >= metrics.mapBoundaryRadius;
-
-    const long long tripTicks =
-        (static_cast<long long>(metrics.targetRadius) * roundTripTicksPerTile * detour + 99) / 100 +
-        workRef;
-    const long long satietyRequired =
-        (tripTicks * static_cast<long long>(std::max(0, rcfg.satietyDrainWork))) /
-            static_cast<long long>(std::max(1, rcfg.satietyCostPerPoint)) +
-        1;
-    metrics.boundarySatietyRequired = static_cast<int>(
-        std::min<long long>(static_cast<long long>(std::max(0, rcfg.maxSatiety)), satietyRequired));
-    return metrics;
-}
-
-double Kingdom::computeKingdomReward(const WorldEconomyFacts& facts,
-                                     const BoundaryReachMetrics& boundary,
-                                     const ResidentConfig& rcfg) const {
+double Kingdom::computeKingdomReward(const WorldEconomyFacts& facts) const {
     const int nCiv = std::max(0, facts.civilians.base.headcount);
     const int nWrk = std::max(0, facts.workers.base.headcount);
     const int nSld = std::max(0, facts.soldiers.base.headcount);
     const int totalN = nCiv + nWrk + nSld;
-
-    double satietyHealth = 1.0;
-    if (totalN > 0) {
-        const long long weightedPct =
-            static_cast<long long>(nCiv) * std::clamp(facts.civilians.base.avgSatietyPct, 0, 100) +
-            static_cast<long long>(nWrk) * std::clamp(facts.workers.base.avgSatietyPct, 0, 100) +
-            static_cast<long long>(nSld) * std::clamp(facts.soldiers.base.avgSatietyPct, 0, 100);
-        satietyHealth =
-            clamp01(static_cast<double>(weightedPct) / (100.0 * static_cast<double>(totalN)));
-    }
-    const bool anyStarving =
-        (facts.civilians.base.starvingCount + facts.workers.base.starvingCount +
-         facts.soldiers.base.starvingCount) > 0;
-
-    const long long stockSatiety =
-        static_cast<long long>(std::max(0, facts.meat)) * std::max(1, rcfg.meatSatietyRestore) +
-        static_cast<long long>(std::max(0, facts.wheat)) * std::max(1, rcfg.wheatSatietyRestore);
-    const long long expeditionTarget =
-        static_cast<long long>(std::max(1, totalN)) *
-        static_cast<long long>(std::max(1, boundary.boundarySatietyRequired));
-    const double reserveCoverage =
-        clamp01(static_cast<double>(stockSatiety) / static_cast<double>(expeditionTarget));
-    const double starveFactor = anyStarving ? 0.0 : 1.0;
-    return (0.5 * satietyHealth + 0.5 * reserveCoverage) * (0.5 + 0.5 * starveFactor);
+    const int dyingN = std::max(0, facts.civilians.base.dyingCount) +
+                       std::max(0, facts.workers.base.dyingCount) +
+                       std::max(0, facts.soldiers.base.dyingCount);
+    const int maxCap = std::max(1, facts.maxPopulationCap);
+    return clamp01(static_cast<double>(totalN - dyingN) / static_cast<double>(maxCap));
 }
 
 bool Kingdom::tickPopulationGrowth(const KingdomConfig& kcfg) {
@@ -329,12 +264,26 @@ bool Kingdom::tickPopulationGrowth(const KingdomConfig& kcfg) {
 }
 
 std::vector<KingdomCandidate> Kingdom::economyCandidates(
-    const WorldEconomyFacts& facts, double rewardScore, const KingdomConfig& kcfg,
-    const ResidentConfig& /*rcfg*/, int* outBlockedWood, int* outBlockedIron) const {
+    const WorldEconomyFacts& facts, const KingdomConfig& kcfg,
+    const ResidentConfig& rcfg, const BuildingConfig& bcfg,
+    int* outBlockedWood, int* outBlockedIron) const {
     const Weights weights{1.0, 1.0, 1.0, 1.0};
-    const double reward = clamp01(rewardScore);
-    const double deficit = 1.0 - reward;
-    const double shortfall = urgency(reward, 0.0, 1.0);
+    const KingdomWeights& kw = kcfg.weights;
+    auto cube = [](double x) {
+        const double c = clamp01(x);
+        return c * c * c;
+    };
+
+    const int nCiv = std::max(0, facts.civilians.base.headcount);
+    const int nWrk = std::max(0, facts.workers.base.headcount);
+    const int nSld = std::max(0, facts.soldiers.base.headcount);
+    const int totalN = nCiv + nWrk + nSld;
+    const int nStarve = std::max(0, facts.civilians.base.starvingCount) +
+                        std::max(0, facts.workers.base.starvingCount) +
+                        std::max(0, facts.soldiers.base.starvingCount);
+    const int nHomeless = std::max(0, facts.civilians.base.homelessCount) +
+                          std::max(0, facts.workers.base.homelessCount) +
+                          std::max(0, facts.soldiers.base.homelessCount);
 
     const int plannedFarms = std::max(0, facts.plannedFarms);
     const int buildingFarms = std::max(0, facts.buildingFarms);
@@ -343,17 +292,68 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     const int unfinishedFarms = plannedFarms + buildingFarms;
     const int maxFarmsCap = std::max(0, kcfg.maxFarmsCap);
 
+    const int plannedHouses = std::max(0, facts.plannedHouses);
+    const int buildingHouses = std::max(0, facts.buildingHouses);
+    const int unfinishedHouses = plannedHouses + buildingHouses;
+    const int maxConcurrentHouses = std::max(1, bcfg.maxConcurrentHouses);
+    const int extraPerHouse = std::max(1, std::max(1, bcfg.houseTileCapacity) - 1);
+    const int maxPopCap = std::max(1, facts.maxPopulationCap);
+    const int housingCap = std::max(0, facts.housingCapacity);
+    const int cProj = std::min(maxPopCap, housingCap + extraPerHouse * unfinishedHouses);
+
     const int woodcutterCount = std::max(0, facts.workers.roleCounts[0]);
     const int minerCount = std::max(0, facts.workers.roleCounts[2]);
     const int builderCount = std::max(0, facts.workers.roleCounts[3]);
     const int farmerCount = std::max(0, facts.workers.roleCounts[4]);
 
-    const double woodUrgency =
-        clamp01(static_cast<double>(std::max(0, directive_.woodPressure)) / 100.0);
-    const double ironUrgency =
-        clamp01(static_cast<double>(std::max(0, directive_.ironPressure)) / 100.0);
-    const double defUrgency =
+    // ---- 4 类尺度无关物理瓶颈（全部归一化到 [0, 1]）----
+    // 1) 粮食瓶颈 B_food（无边界往返项）
+    double avgSatiety = 1.0;
+    if (totalN > 0) {
+        const long long weightedPct =
+            static_cast<long long>(nCiv) * std::clamp(facts.civilians.base.avgSatietyPct, 0, 100) +
+            static_cast<long long>(nWrk) * std::clamp(facts.workers.base.avgSatietyPct, 0, 100) +
+            static_cast<long long>(nSld) * std::clamp(facts.soldiers.base.avgSatietyPct, 0, 100);
+        avgSatiety =
+            clamp01(static_cast<double>(weightedPct) / (100.0 * static_cast<double>(totalN)));
+    }
+    const long long fStock =
+        static_cast<long long>(std::max(0, facts.meat)) * std::max(1, rcfg.meatSatietyRestore) +
+        static_cast<long long>(std::max(0, facts.wheat)) * std::max(1, rcfg.wheatSatietyRestore);
+    const long long fCycle = static_cast<long long>(std::max(1, totalN)) *
+                             static_cast<long long>(std::max(1, kcfg.foodCycleSatietyPerPop));
+    const double stockCov = clamp01(static_cast<double>(fStock) / static_cast<double>(fCycle));
+    const double bFood = clamp01(0.4 * (1.0 - avgSatiety) + 0.6 * (1.0 - stockCov) +
+                                 (nStarve > 0 ? 0.5 : 0.0));
+
+    // 2) 住房瓶颈 B_house（单格 4 人，理论上限 400）
+    const int headroom = cProj - totalN;
+    const int leadPop = std::max(1, kcfg.houseLeadPop);
+    double bHouse = 0.0;
+    if (cProj >= maxPopCap && nHomeless == 0) {
+        bHouse = 0.0;
+    } else if (nHomeless > 0 || headroom <= 0) {
+        bHouse = 1.0;
+    } else {
+        bHouse = clamp01(1.0 - static_cast<double>(headroom) / static_cast<double>(leadPop));
+    }
+
+    // 3) 施工瓶颈 B_build
+    const int activeSites = buildingFarms + buildingHouses;
+    const double bBuild =
+        (activeSites <= builderCount || activeSites <= 0)
+            ? 0.0
+            : clamp01(static_cast<double>(activeSites - builderCount) /
+                      static_cast<double>(activeSites));
+
+    // 4) 木 / 铁 / 防御瓶颈 + 空置已完工农场瓶颈（建成农场未配农民时必须立即配人，不让基建闲置）
+    const double bWood = clamp01(static_cast<double>(std::max(0, directive_.woodPressure)) / 100.0);
+    const double bIron = clamp01(static_cast<double>(std::max(0, directive_.ironPressure)) / 100.0);
+    const double bDef =
         clamp01(static_cast<double>(std::max(0, directive_.defensePressure)) / 100.0);
+    const double fVacantFarm = (completedFarms > farmerCount) ? 1.0 : 0.0;
+
+    const double bMax = std::max({bFood, bHouse, bBuild, bWood, bIron, bDef, fVacantFarm});
 
     int blockedWood = 0;
     int blockedIron = 0;
@@ -380,39 +380,55 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     std::vector<KingdomCandidate> candidates;
     candidates.reserve(9);
 
-    // 1) Hold
+    // 1) Hold（尺度无关基准：1 - B_max）
     {
         KingdomCandidate c;
         c.action = KingdomActionKind::Hold;
         c.feasible = true;
         c.note = "维持现状：仅靠压力调度";
-        c.terms = weigh(reward, 0.0, 0.0, 0.0, weights);
+        c.terms = weigh(1.0 - bMax, 0.0, 0.0, 0.0, weights);
         candidates.push_back(c);
     }
-    // 2) PlanFarm
+    // 2) PlanHouse（1x1 据点内住房）
+    {
+        KingdomCandidate c;
+        c.action = KingdomActionKind::PlanHouse;
+        c.feasible = facts.hasAvailableHouseSite && cProj < maxPopCap &&
+                     unfinishedHouses < maxConcurrentHouses;
+        c.terms = weigh(0.0, kw.wHouse * bHouse, kw.wCrisis * cube(bHouse), 0.0, weights);
+        if (cProj >= maxPopCap) {
+            c.note = "规划住房容量已达 400 上限";
+        } else if (!facts.hasAvailableHouseSite) {
+            c.note = "据点内已无空余 1x1 住房地块";
+        } else if (unfinishedHouses >= maxConcurrentHouses) {
+            c.note = "在途未完工住房已达并发上限";
+        } else {
+            c.note = "住房余量偏低：自主规划 1x1 住房";
+        }
+        candidates.push_back(c);
+    }
+    // 3) PlanFarm（3x3 据点外农场）
     {
         KingdomCandidate c;
         c.action = KingdomActionKind::PlanFarm;
-        c.feasible = facts.hasAvailableFarmSite && totalFarms < maxFarmsCap && unfinishedFarms < 2;
-        c.terms = weigh(0.0, deficit, 0.65, 0.5 * shortfall, weights);
+        // 仅在存在真实粮食缺口/周转不足/低饱食/饥饿或尚未建成首座农场时允许规划，
+        // 避免木压/房压压低 Hold 后在粮食严重过剩时继续空耗木材狂建农场。
+        const bool needsMoreFood =
+            (totalFarms == 0) || (fStock < fCycle) || (avgSatiety < 0.85) || (nStarve > 0);
+        c.feasible = facts.hasAvailableFarmSite && totalFarms < maxFarmsCap &&
+                     unfinishedFarms < 2 && needsMoreFood;
+        c.terms = weigh(0.0, kw.wFood * bFood, kw.wCrisis * cube(bFood), 0.0, weights);
         if (!facts.hasAvailableFarmSite) {
             c.note = "据点外围无合法 3x3 农场地";
         } else if (totalFarms >= maxFarmsCap) {
             c.note = "农场数已达上限";
         } else if (unfinishedFarms >= 2) {
             c.note = "同时在途未完工农场已达 2 座";
+        } else if (!needsMoreFood) {
+            c.note = "粮食库存与饱食充足，暂无需新建农场";
         } else {
-            c.note = "粮食储备/饱食偏低：自主规划 3x3 农场";
+            c.note = "粮食瓶颈上升：自主规划 3x3 农场";
         }
-        candidates.push_back(c);
-    }
-    // 3) PlanHouse（Step 1 暂未开启，保持 feasible=false；Step 2 上线 1x1 住房后激活）
-    {
-        KingdomCandidate c;
-        c.action = KingdomActionKind::PlanHouse;
-        c.feasible = false;
-        c.note = "住房建筑尚未启用（Step 2 开启）";
-        c.terms = weigh(0.0, 0.0, 0.0, 0.0, weights);
         candidates.push_back(c);
     }
     // 4) AssignFarmer（一次性耗木+铁；买不起 feasible=false 且自动推高木/铁压力）
@@ -426,8 +442,8 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         const bool canAfford = facts.wood >= cost.wood && facts.iron >= cost.iron;
         if (needsFarmer && hasDonor && !canAfford) recordBlocked(cost);
         c.feasible = needsFarmer && hasDonor && canAfford;
-        c.terms = weigh(1.0, 0.5 + 0.5 * deficit, 0.5,
-                        shortfall - kcfg.weights.wEquipCost * equipBurden(cost), weights);
+        c.terms = weigh(0.0, kw.wRole * std::max(bFood, fVacantFarm), kw.wCrisis * cube(bFood),
+                        -kw.wEquipCost * equipBurden(cost), weights);
         c.note = !needsFarmer ? "已完工农场农民已配齐（1 农民对 1 农场）"
                  : !hasDonor  ? "据点内暂无可调配的非元老空手人口"
                  : !canAfford ? "装备材料不足（需木+铁），等待工人攒料"
@@ -438,7 +454,6 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     {
         KingdomCandidate c;
         c.action = KingdomActionKind::AssignBuilder;
-        const int activeSites = buildingFarms + std::max(0, facts.buildingHouses);
         const bool needsBuilder = activeSites > builderCount;
         const bool hasDonor = hasDonorForWorkerSlot(facts, directive_, 3);
         const EquipmentCost cost =
@@ -446,8 +461,8 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         const bool canAfford = facts.wood >= cost.wood && facts.iron >= cost.iron;
         if (needsBuilder && hasDonor && !canAfford) recordBlocked(cost);
         c.feasible = needsBuilder && hasDonor && canAfford;
-        c.terms = weigh(1.0, 0.4, 0.3, shortfall - kcfg.weights.wEquipCost * equipBurden(cost),
-                        weights);
+        c.terms = weigh(0.0, kw.wRole * bBuild, kw.wCrisis * cube(std::max(bFood, bHouse)),
+                        -kw.wEquipCost * equipBurden(cost), weights);
         c.note = !needsBuilder ? "现有工匠足以覆盖在建工地"
                  : !hasDonor   ? "据点内暂无可调配的非元老空手人口"
                  : !canAfford  ? "装备铁矿不足，等待矿工攒料"
@@ -458,7 +473,8 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     {
         KingdomCandidate c;
         c.action = KingdomActionKind::AssignWoodcutter;
-        const int targetWoodcutters = std::max(2, plannedFarms * 2 + 1);
+        const int targetWoodcutters =
+            std::min(3, std::max(2, plannedFarms + (plannedHouses > 0 ? 1 : 0)));
         const bool needsWoodcutter =
             directive_.woodPressure > 0 && woodcutterCount < targetWoodcutters;
         const bool hasDonor = hasDonorForWorkerSlot(facts, directive_, 0);
@@ -467,8 +483,7 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         const bool canAfford = facts.wood >= cost.wood && facts.iron >= cost.iron;
         if (needsWoodcutter && hasDonor && !canAfford) recordBlocked(cost);
         c.feasible = needsWoodcutter && hasDonor && canAfford;
-        c.terms = weigh(0.8, 0.5 * woodUrgency, 0.3,
-                        0.2 * deficit - kcfg.weights.wEquipCost * equipBurden(cost), weights);
+        c.terms = weigh(0.0, kw.wRole * bWood, 0.0, -kw.wEquipCost * equipBurden(cost), weights);
         c.note = directive_.woodPressure <= 0 ? "当前无木材压力"
                  : !needsWoodcutter           ? "伐木人力已满足当前规划需求"
                  : !hasDonor                  ? "据点内暂无可调配的非元老空手人口"
@@ -487,8 +502,7 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         const bool canAfford = facts.wood >= cost.wood && facts.iron >= cost.iron;
         if (needsMiner && hasDonor && !canAfford) recordBlocked(cost);
         c.feasible = needsMiner && hasDonor && canAfford;
-        c.terms = weigh(0.7, 0.5 * ironUrgency, 0.2, -kcfg.weights.wEquipCost * equipBurden(cost),
-                        weights);
+        c.terms = weigh(0.0, kw.wRole * bIron, 0.0, -kw.wEquipCost * equipBurden(cost), weights);
         c.note = directive_.ironPressure <= 0 ? "当前无铁矿压力"
                  : !needsMiner                ? "矿工人数已足够"
                  : !hasDonor                  ? "据点内暂无可调配的非元老空手人口"
@@ -507,8 +521,8 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         const bool canAfford = facts.wood >= cost.wood && facts.iron >= cost.iron;
         if (needsSoldier && hasDonor && !canAfford) recordBlocked(cost);
         c.feasible = needsSoldier && hasDonor && canAfford;
-        c.terms = weigh(0.0, kcfg.weights.wRole * defUrgency, 0.0,
-                        -kcfg.weights.wEquipCost * equipBurden(cost), weights);
+        c.terms = weigh(0.0, kw.wRole * bDef, kw.wCrisis * cube(bDef),
+                        -kw.wEquipCost * equipBurden(cost), weights);
         c.note = !needsSoldier ? "当前无防御压力"
                  : !hasDonor   ? "居民群体暂无可征召人员"
                  : !canAfford  ? "士兵装备材料不足"
@@ -526,7 +540,7 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
             clamp01(static_cast<double>(excess) /
                     static_cast<double>(std::max(1, totalReassignableWorkers)));
         c.feasible = excess > 0;
-        c.terms = weigh(0.0, 0.0, kcfg.weights.wDismiss * rExcess, 0.0, weights);
+        c.terms = weigh(0.0, 0.0, kw.wDismiss * rExcess, 0.0, weights);
         c.note = excess > 0 ? "零压产线存在过剩非元老工人：免费撤回居民群体"
                             : "当前无可撤回的零压过剩工人";
         candidates.push_back(c);
@@ -539,7 +553,7 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
 
 KingdomActionKind Kingdom::decideEconomy(std::uint64_t tick, const WorldEconomyFacts& facts,
                                          const KingdomConfig& kcfg, const ResidentConfig& rcfg,
-                                         const BuildingConfig& /*bcfg*/) {
+                                         const BuildingConfig& bcfg) {
     if (!kcfg.autonomousEconomy) return KingdomActionKind::Hold;
     if (decisionCooldown_ > 0) {
         --decisionCooldown_;
@@ -548,13 +562,10 @@ KingdomActionKind Kingdom::decideEconomy(std::uint64_t tick, const WorldEconomyF
     decisionCooldown_ = std::max(1, kcfg.kingdomDecisionIntervalTicks);
     ++economyDecisionCount_;
 
-    const BoundaryReachMetrics boundary =
-        computeBoundaryMetrics(facts.mapWidth, facts.mapHeight, rcfg, kcfg);
-    const double reward = computeKingdomReward(facts, boundary, rcfg);
     int blockedWood = 0;
     int blockedIron = 0;
     const std::vector<KingdomCandidate> candidates =
-        economyCandidates(facts, reward, kcfg, rcfg, &blockedWood, &blockedIron);
+        economyCandidates(facts, kcfg, rcfg, bcfg, &blockedWood, &blockedIron);
     blockedEquipWoodNeed_ = blockedWood;
     blockedEquipIronNeed_ = blockedIron;
 

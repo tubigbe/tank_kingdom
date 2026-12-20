@@ -247,15 +247,34 @@ private:
         const char* unavailableReason = "";
     };
 
+    struct BlockedGrid {
+        int width = 0;
+        int height = 0;
+        std::vector<std::uint8_t> blocked;
+
+        [[nodiscard]] bool isBlocked(const Vec2& p) const {
+            if (p.x < 0 || p.y < 0 || p.x >= width || p.y >= height) return true;
+            return blocked[static_cast<std::size_t>(p.y) * static_cast<std::size_t>(width) +
+                           static_cast<std::size_t>(p.x)] != 0;
+        }
+    };
+
+    [[nodiscard]] static BlockedGrid buildBlockedGrid(const GameMap& map,
+                                                      const std::vector<Vec2>& occupiedByOthers,
+                                                      const KingdomBase& base,
+                                                      const BuildingField* buildings,
+                                                      const BuildingConfig* bcfg);
+
     WorkProbe probeWork(const GameMap& map, const ResourceField& field,
                         const TargetClaimTable& claims,
                         const KingdomBase& base, const ResidentConfig& rcfg,
-                        const std::vector<Vec2>& occupiedByOthers,
-                        const BuildingField* buildings, const BuildingConfig* bcfg) const;
+                        const BlockedGrid& blocked,
+                        const BuildingField* buildings, const BuildingConfig* bcfg,
+                        TravelTables* outTables = nullptr) const;
 
     [[nodiscard]] TravelTables buildTravelTables(const GameMap& map, const KingdomBase& base,
                                                  const ResidentConfig& rcfg,
-                                                 const std::vector<Vec2>& occupiedByOthers) const;
+                                                 const BlockedGrid& blocked) const;
     [[nodiscard]] TripQuote quoteTrip(const GameMap& map, const KingdomBase& base,
                                       const ResidentConfig& rcfg, const TravelTables& tables,
                                       WorkOption::Kind kind, std::uint64_t entityId,
@@ -270,28 +289,29 @@ private:
     void choose(const std::vector<Candidate>& candidates, const DecisionConfig& dcfg);
     void ensureWorkTarget(const GameMap& map, const ResourceField& field, TargetClaimTable& claims,
                           const KingdomBase& base, const WorkProbe& probe, const ResidentConfig& rcfg,
-                          const std::vector<Vec2>& occupiedByOthers,
-                          BuildingField* buildings, const BuildingConfig* bcfg);
+                          const BlockedGrid& blocked,
+                          BuildingField* buildings, const BuildingConfig* bcfg,
+                          const TravelTables* cachedTables = nullptr);
 
     ActionResult actWorkWoodcutter(GameMap& map, ResourceField& field, TargetClaimTable& claims,
-                                   const ResidentConfig& rcfg, const std::vector<Vec2>& occupied);
+                                   const ResidentConfig& rcfg, const BlockedGrid& blocked);
     ActionResult actWorkHunter(GameMap& map, ResourceField& field, TargetClaimTable& claims,
-                               const ResidentConfig& rcfg, const std::vector<Vec2>& occupied);
+                               const ResidentConfig& rcfg, const BlockedGrid& blocked);
     ActionResult actWorkMiner(GameMap& map, TargetClaimTable& claims, const ResidentConfig& rcfg,
-                              const std::vector<Vec2>& occupied);
-    // Round 2：工匠在工地站位每 tick 推进 1 点进度（完工置 farmConstructed 并释放认领转 Return）。
+                              const BlockedGrid& blocked);
+    // 工匠在工地站位每 tick 推进 1 点进度（完工置 farmConstructed/houseConstructed 并释放认领转 Return）。
     ActionResult actWorkBuilder(GameMap& map, TargetClaimTable& claims, const ResidentConfig& rcfg,
-                                const std::vector<Vec2>& occupied, BuildingField* buildings,
+                                const BlockedGrid& blocked, BuildingField* buildings,
                                 const BuildingConfig* bcfg);
-    // Round 2：农民在自有农场格上读条收获（满仓立即回据点交货）或播种（清目标继续下一格）。
+    // 农民在自有农场格上读条收获（满仓立即回据点交货）或播种（清目标继续下一格）。
     ActionResult actWorkFarmer(GameMap& map, TargetClaimTable& claims, const ResidentConfig& rcfg,
-                               const std::vector<Vec2>& occupied, BuildingField* buildings,
+                               const BlockedGrid& blocked, BuildingField* buildings,
                                const BuildingConfig* bcfg);
     ActionResult actReturn(GameMap& map, TargetClaimTable& claims, const ResidentConfig& rcfg,
-                           const KingdomBase& base, const std::vector<Vec2>& occupied);
+                           const KingdomBase& base, const BlockedGrid& blocked);
     ActionResult actRest(const ResidentConfig& rcfg, const KingdomBase& base);
 
-    // ⑤ 开头（冷却递减之后）的生理结算：累计消耗 / 扣饱食度 / 三态切换 / 仅 Starving 扣血。
+    // ⑤ 开头（冷却递减之后）的生理结算：累计消耗 / 扣饱食度 / 三态切换 / Starving 与 Homeless 扣血。
     void settlePhysiology(const ResidentConfig& rcfg, const KingdomBase& base,
                           TargetClaimTable& claims, ActionResult& result);
 
@@ -300,9 +320,9 @@ private:
     void abandonWork(TargetClaimTable& claims);
     void finishWorkAndReturn(TargetClaimTable& claims, CarryResource type, int amount);
 
-    // 重新计算加权最短路并走一格；回调把其他王国实体占位视为不可走(0)。
+    // 重新计算加权最短路并走一格；回调把达到容量上限的格视为不可走(0)。
     bool stepToward(const GameMap& map, const Vec2& goal, const ResidentConfig& rcfg,
-                    const std::vector<Vec2>& occupiedByOthers);
+                    const BlockedGrid& blocked);
 
     [[nodiscard]] double selfUrgency(const ResidentConfig& rcfg) const;
     [[nodiscard]] double selfFit(ResidentState state, bool outside,

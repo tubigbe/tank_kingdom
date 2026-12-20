@@ -44,8 +44,7 @@ public:
                              const WorkerGroupSummary& workers,
                              const SoldierGroupSummary& soldiers,
                              const KingdomConfig& kcfg,
-                             const ResidentConfig& rcfg,
-                             int mapWidth = 50, int mapHeight = 50);
+                             const ResidentConfig& rcfg);
 
     // 木压 = manualWood + autoWood（计划建筑需木 + 受阻配装需木）。
     void refreshWoodPressure(int currentWood, int plannedWoodNeeded, const KingdomConfig& kcfg);
@@ -70,24 +69,20 @@ public:
     int blockedEquipWoodNeed() const { return blockedEquipWoodNeed_; }
     int blockedEquipIronNeed() const { return blockedEquipIronNeed_; }
 
-    // ---- Step 1 过渡保留的边界指标与奖励（Step 2 将替换为基因式人口最大化奖励）----
-    [[nodiscard]] BoundaryReachMetrics computeBoundaryMetrics(int mapW, int mapH,
-                                                               const ResidentConfig& rcfg,
-                                                               const KingdomConfig& kcfg) const;
-    [[nodiscard]] double computeKingdomReward(const WorldEconomyFacts& facts,
-                                              const BoundaryReachMetrics& boundary,
-                                              const ResidentConfig& rcfg) const;
+    // ---- v5 Step 2 基因式宏观状态奖励函数 R in [0, 1]（彻底移除边界往返指标）----
+    // R = clamp01((N - N_dying) / N_max)，上限 1.0 对应 400 存活且无正在掉血者（王国胜利）。
+    [[nodiscard]] double computeKingdomReward(const WorldEconomyFacts& facts) const;
 
     // 固定周期外生人口增长时钟：!autonomousEconomy 返回 false 且不改状态；
     // 否则每 tick 递减倒计时，归零时重装 populationGrowthIntervalTicks 并返回 true（挨饿照涨）。
     bool tickPopulationGrowth(const KingdomConfig& kcfg);
 
-    // 生成 9 个王国候选动作，复用 tk::weigh 打分；买不起装备的候选 feasible=false 且 total()=0，
-    // 并把受阻装备所需的木/铁写入 outBlockedWood / outBlockedIron 供自动催料。
+    // 生成 9 个王国候选动作，按 4 类尺度无关瓶颈与 KingdomWeights 打分（Hold = 1 - B_max）；
+    // 买不起装备的候选 feasible=false 且 total()=0，并把受阻木/铁需求写入 outBlockedWood / outBlockedIron。
     [[nodiscard]] std::vector<KingdomCandidate> economyCandidates(
-        const WorldEconomyFacts& facts, double rewardScore, const KingdomConfig& kcfg,
-        const ResidentConfig& rcfg, int* outBlockedWood = nullptr,
-        int* outBlockedIron = nullptr) const;
+        const WorldEconomyFacts& facts, const KingdomConfig& kcfg,
+        const ResidentConfig& rcfg, const BuildingConfig& bcfg,
+        int* outBlockedWood = nullptr, int* outBlockedIron = nullptr) const;
 
     // 自主经济决策：!autonomousEconomy 直接 Hold 且不消耗冷却/不改状态；
     // 冷却>0 递减并 Hold；冷却=0 时完整打分 rankTop Top-3，同步刷新受阻装备木/铁需求，

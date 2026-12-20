@@ -94,12 +94,13 @@ struct RenderState {
     int totalStarveDeaths = 0;
     int totalHomelessDeaths = 0;
 
-    // ---- Round 3：王国自主经济观测（仅 autonomousEconomy=true 时由渲染器展示）----
+    // ---- v5 自主经济与住房观测（仅 autonomousEconomy=true 时由渲染器展示）----
     bool autonomousEconomy = false;
-    double kingdomReward = 1.0;         // 当前即时纯奖励 R_kingdom
-    int boundaryMapRadius = 0;          // R_map_boundary
-    int boundaryTankRadius = 0;         // R_tank
-    int boundarySatietyRequired = 0;    // 单次边界往返精确饱食预算
+    double kingdomReward = 0.0;         // 宏观状态奖励 R = clamp01((N - N_dying) / N_max)
+    int housingCapacity = 100;          // 当前总住房床位（100 + 3 * completedHouses）
+    int maxPopulationCap = 400;         // Lv1 理论满房上限（400）
+    int homelessCount = 0;              // 当前无家可归人数
+    bool victory = false;               // 是否已达成 400 存活人口胜利
     int economyCooldown = 0;            // 王国决策冷却剩余 tick
     int populationGrowthCountdown = 0;  // 距离下次固定周期自然增口的剩余 tick
     bool hasEconomyDecision = false;    // 是否已有完整王国决策账本

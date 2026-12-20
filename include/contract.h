@@ -139,6 +139,7 @@ struct ActionResult {
 
     // ---- 建造 / 农耕事件标记 ----
     bool farmConstructed = false;
+    bool houseConstructed = false;
     bool cropSowed = false;
     bool cropHarvested = false;
 };
@@ -205,7 +206,7 @@ struct ThreeGroupSummaries {
 enum class KingdomActionKind {
     Hold,              // 维持现状
     PlanFarm,          // 规划 3x3 农场（据点外）
-    PlanHouse,         // 规划 1x1 住房（据点内，单格容量 1 -> 4；Step 1 暂不可行）
+    PlanHouse,         // 规划 1x1 住房（据点内，单格容量 1 -> 4）
     AssignWoodcutter,  // 调配为伐木工（免费）
     AssignMiner,       // 调配为矿工（一次性耗木）
     AssignBuilder,     // 调配为工匠（一次性耗铁）
@@ -224,9 +225,6 @@ struct EquipmentCost {
 
 // 内核 -> 王国 的世界账本与三群体定长上行摘要（替代原 KingdomEconomySnapshot）。
 struct WorldEconomyFacts {
-    int mapWidth = 50;   // Step 1 过渡保留（边界指标）；Step 2 删除边界指标后仅作尺寸参考
-    int mapHeight = 50;
-
     // 权威库存
     int wood = 0;
     int meat = 0;
@@ -252,15 +250,6 @@ struct WorldEconomyFacts {
     CivilianGroupSummary civilians;
     WorkerGroupSummary workers;
     SoldierGroupSummary soldiers;
-};
-
-// Step 1 过渡保留的边界可达指标（Step 2 将彻底删除）。
-struct BoundaryReachMetrics {
-    int mapBoundaryRadius = 0;
-    int tankRadius = 0;
-    int targetRadius = 0;
-    bool tankCoversBoundary = false;
-    int boundarySatietyRequired = 0;
 };
 
 // 王国层决策候选（复用 ScoreTerms；买不起的候选 feasible=false 且 total()=0）。

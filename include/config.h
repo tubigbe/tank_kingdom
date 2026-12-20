@@ -116,6 +116,13 @@ struct BuildingConfig {
     int farmBuildTicks = 20;     // 工匠在工地读条施工总 tick（每 tick 推进 1 点进度）
     int wheatGrowTicks = 55;     // 小麦从播种到成熟的生长 tick（⑥-5 tickCrops）
     int wheatYieldPerTile = 3;   // 单格成熟小麦收获量（9 格满收 27 小麦；R7：4 -> 3 收敛过度囤麦）
+
+    // ---- v5 Step 2：1x1 住房（仅据点内普通 Floor，单格容量 1 -> 4，净增 +3）----
+    int houseWoodCost = 1;        // 开工一座 1x1 住房消耗木材（由 sim_bench 标定）
+    int houseIronCost = 1;        // 开工一座 1x1 住房消耗铁矿（由 sim_bench 标定）
+    int houseBuildTicks = 8;      // 工匠修建一座 1x1 住房的施工 tick（由 sim_bench 标定）
+    int houseTileCapacity = 4;    // 完工住房单格可容纳人数（Lv1 10x10 满房 = 400）
+    int maxConcurrentHouses = 4;  // 同时在途（Planned + UnderConstruction）住房上限
 };
 
 // ---------------------------------------------------------------------------
@@ -230,8 +237,8 @@ struct ProfessionCostConfig {
     int minerIronCost = 0;
     int builderWoodCost = 0;     // 工匠：一次性耗铁
     int builderIronCost = 2;
-    int farmerWoodCost = 2;      // 农民：一次性耗木 + 铁
-    int farmerIronCost = 2;
+    int farmerWoodCost = 2;      // 农民：一次性耗木 + 铁（sim_bench 标定铁 1，保障 400 人铁矿预算）
+    int farmerIronCost = 1;
     int soldierWoodCost = 0;     // 士兵：预留配置位
     int soldierIronCost = 3;
 };
@@ -279,12 +286,14 @@ struct KingdomConfig {
     // 固定周期外生人口增长（每 100 tick +1 名无职业 Civilian，挨饿照涨），放开 48 人硬上限，
     // 物理上界由 Lv1 理论满房容量 lv1MaxPopulationCap=400 决定。
     bool autonomousEconomy = false;
-    int boundaryDetourPercent = 130;     // Step 1 过渡保留，Step 2 删除边界指标
-    int kingdomDecisionIntervalTicks = 30;  // 自主经济两次完整决策间的冷却 tick
+    int foodCycleSatietyPerPop = 170;         // c_cycle：当前 N 人短期周转窗所需等效饱食/人（sim_bench 标定）
+    int foodBufferSatietyPerPop = 8;          // S_buffer：foodPressure 稳态口粮周转余量/人（sim_bench 标定）
+    int houseLeadPop = 90;                    // L_house：造完一批住房期间的建造提前量（人数，sim_bench 标定）
+    int kingdomDecisionIntervalTicks = 30;    // 自主经济两次完整决策间的冷却 tick
     int populationGrowthIntervalTicks = 100;  // 外生固定周期人口增长间隔（每 100 tick 必涨 1 人，挨饿照涨）
-    int lv1MaxPopulationCap = 400;       // Lv1 10x10 理论满房人口上限（100 格 * 4）
-    int maxFarmsCap = 10;                // 防 OOM 工程硬上限（非奖励惩罚项）
-    double kingdomSwitchMargin = 1.15;   // 复用 decision.h 迟滞余量（对 Hold 基准的切换门槛）
+    int lv1MaxPopulationCap = 400;            // Lv1 10x10 理论满房人口上限（100 格 * 4）
+    int maxFarmsCap = 18;                     // 防 OOM 工程硬上限（18 座农场足供 400 人口且不挤压造房木材）
+    double kingdomSwitchMargin = 1.15;        // 复用 decision.h 迟滞余量（对 Hold 基准的切换门槛）
     ProfessionCostConfig professionCosts;
     KingdomWeights weights;
 };

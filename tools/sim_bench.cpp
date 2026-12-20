@@ -348,6 +348,11 @@ Json makeConfigSnapshot(const tk::GameConfig& c) {
         b.set("farmBuildTicks", c.building.farmBuildTicks);
         b.set("wheatGrowTicks", c.building.wheatGrowTicks);
         b.set("wheatYieldPerTile", c.building.wheatYieldPerTile);
+        b.set("houseWoodCost", c.building.houseWoodCost);
+        b.set("houseIronCost", c.building.houseIronCost);
+        b.set("houseBuildTicks", c.building.houseBuildTicks);
+        b.set("houseTileCapacity", c.building.houseTileCapacity);
+        b.set("maxConcurrentHouses", c.building.maxConcurrentHouses);
         root.set("building", b);
     }
     {
@@ -415,12 +420,18 @@ Json makeConfigSnapshot(const tk::GameConfig& c) {
         k.set("hungerReportThreshold", c.kingdom.hungerReportThreshold);
         k.set("hungerTargetSatiety", c.kingdom.hungerTargetSatiety);
         k.set("autonomousEconomy", c.kingdom.autonomousEconomy);
-        k.set("boundaryDetourPercent", c.kingdom.boundaryDetourPercent);
+        k.set("foodCycleSatietyPerPop", c.kingdom.foodCycleSatietyPerPop);
+        k.set("foodBufferSatietyPerPop", c.kingdom.foodBufferSatietyPerPop);
+        k.set("houseLeadPop", c.kingdom.houseLeadPop);
         k.set("kingdomDecisionIntervalTicks", c.kingdom.kingdomDecisionIntervalTicks);
         k.set("populationGrowthIntervalTicks", c.kingdom.populationGrowthIntervalTicks);
         k.set("lv1MaxPopulationCap", c.kingdom.lv1MaxPopulationCap);
         k.set("maxFarmsCap", c.kingdom.maxFarmsCap);
         k.set("kingdomSwitchMargin", c.kingdom.kingdomSwitchMargin);
+        k.set("minerWoodCost", c.kingdom.professionCosts.minerWoodCost);
+        k.set("builderIronCost", c.kingdom.professionCosts.builderIronCost);
+        k.set("farmerWoodCost", c.kingdom.professionCosts.farmerWoodCost);
+        k.set("farmerIronCost", c.kingdom.professionCosts.farmerIronCost);
         root.set("kingdom", k);
     }
     {
@@ -925,13 +936,19 @@ ScenarioCResult runScenarioCSeed(unsigned seed, const tk::GameConfig& defaults) 
     r.seed = seed;
     r.mapWidth = game.map.width();
     r.mapHeight = game.map.height();
-    const tk::BoundaryReachMetrics metrics = game.kingdom.computeBoundaryMetrics(
-        r.mapWidth, r.mapHeight, cfg.resident, cfg.kingdom);
-    r.mapBoundaryRadius = metrics.mapBoundaryRadius;
-    r.tankRadius = metrics.tankRadius;
-    r.targetRadius = metrics.targetRadius;
-    r.tankCoversBoundary = metrics.tankCoversBoundary;
-    r.boundarySatietyRequired = metrics.boundarySatietyRequired;
+    // v5 Step 2 已从王国层删除 BoundaryReachMetrics；场景 C 仅做真实地形最远内边界物理往返验证。
+    {
+        const tk::KingdomBase& b = game.kingdom.base();
+        const int right = std::max(1, r.mapWidth - 2);
+        const int bottom = std::max(1, r.mapHeight - 2);
+        const tk::Vec2 corners[4] = {{1, 1}, {right, 1}, {1, bottom}, {right, bottom}};
+        for (const tk::Vec2& c : corners) {
+            const int dx = std::max(0, std::max(b.minX() - c.x, c.x - b.maxX()));
+            const int dy = std::max(0, std::max(b.minY() - c.y, c.y - b.maxY()));
+            r.mapBoundaryRadius = std::max(r.mapBoundaryRadius, dx + dy);
+        }
+        r.tankCoversBoundary = true;
+    }
 
     if (game.residents.empty()) return r;
     const tk::Vec2 spawnPos = game.residents[0].position();
@@ -1104,10 +1121,8 @@ struct ScenarioDResult {
 };
 
 double currentKingdomReward(const Game& game, const tk::GameConfig& cfg) {
-    const tk::BoundaryReachMetrics boundary = game.kingdom.computeBoundaryMetrics(
-        game.map.width(), game.map.height(), cfg.resident, cfg.kingdom);
     const tk::WorldEconomyFacts facts = tk::sim::buildEconomyFacts(game, cfg);
-    return game.kingdom.computeKingdomReward(facts, boundary, cfg.resident);
+    return game.kingdom.computeKingdomReward(facts);
 }
 
 int totalFarmsInField(const tk::BuildingField& buildings) {
@@ -1285,6 +1300,109 @@ Json scenarioDSeedJson(const ScenarioDResult& r, const std::string* repeatFinger
 }
 
 // ===========================================================================
+// 六·二、场景 E：v5 Step 2 400 人口自主胜利长程标定（零手动输入，最多 55000 tick）
+// ===========================================================================
+struct ScenarioEResult {
+    unsigned seed = 0;
+    bool victory = false;
+    long long ticksRun = 0;
+    long long victoryTick = 0;
+    int finalResidents = 0;
+    int maxResidents = 0;
+    int finalHousingCapacity = 100;
+    int housesPlanned = 0;
+    int housesCompleted = 0;
+    int farmsPlanned = 0;
+    int farmsCompleted = 0;
+    int totalPopulationGrown = 0;
+    int totalRoleReassignments = 0;
+    int totalDismissals = 0;
+    int starveDeaths = 0;
+    int homelessDeaths = 0;
+    int finalWood = 0;
+    int finalIron = 0;
+    int finalWheat = 0;
+    int finalMeat = 0;
+    int remainingOreReserve = 0;
+    double finalReward = 0.0;
+    std::string finalFingerprint;
+};
+
+ScenarioEResult runScenarioESeed(unsigned seed, const tk::GameConfig& defaults, int maxTicks = 55000) {
+    tk::GameConfig cfg = defaults;
+    cfg.kingdom.autonomousEconomy = true;
+    cfg.kingdom.builderCount = 1;
+    cfg.kingdom.farmerCount = 0;
+
+    Game game = tk::sim::startNewGame(cfg, seed);
+    ScenarioEResult r;
+    r.seed = seed;
+    r.maxResidents = static_cast<int>(game.residents.size());
+
+    for (int tick = 1; tick <= maxTicks; ++tick) {
+        tk::sim::tickWorld(game, tk::InputState{}, cfg);
+        r.ticksRun = tick;
+        const int n = static_cast<int>(game.residents.size());
+        if (n > r.maxResidents) r.maxResidents = n;
+        if (game.victory) break;
+    }
+
+    r.victory = game.victory;
+    r.victoryTick = static_cast<long long>(game.victoryTick);
+    r.finalResidents = static_cast<int>(game.residents.size());
+    r.finalHousingCapacity = game.buildings.totalHousingCapacity(game.kingdom.base(), cfg.building);
+    r.housesPlanned = game.totalHousesAutoPlanned;
+    r.housesCompleted = game.buildings.completedCount(tk::BuildingType::House);
+    r.farmsPlanned = game.totalFarmsAutoPlanned;
+    r.farmsCompleted = game.buildings.completedCount(tk::BuildingType::Farm);
+    r.totalPopulationGrown = game.totalPopulationGrown;
+    r.totalRoleReassignments = game.totalRoleReassignments;
+    r.totalDismissals = game.totalDismissals;
+    r.starveDeaths = game.totalStarveDeaths;
+    r.homelessDeaths = game.totalHomelessDeaths;
+    r.finalWood = game.wood;
+    r.finalIron = game.iron;
+    r.finalWheat = game.wheat;
+    r.finalMeat = game.meat;
+    r.remainingOreReserve = game.map.totalOreReserve();
+    r.finalReward = currentKingdomReward(game, cfg);
+    r.finalFingerprint = tk::sim::fingerprintHex(game);
+    return r;
+}
+
+Json scenarioESeedJson(const ScenarioEResult& r, const std::string* repeatFingerprint) {
+    Json o = Json::object();
+    o.set("seed", static_cast<long long>(r.seed));
+    o.set("victory", r.victory);
+    o.set("ticksRun", r.ticksRun);
+    o.set("victoryTick", r.victoryTick);
+    o.set("finalResidents", r.finalResidents);
+    o.set("maxResidents", r.maxResidents);
+    o.set("finalHousingCapacity", r.finalHousingCapacity);
+    o.set("housesPlanned", r.housesPlanned);
+    o.set("housesCompleted", r.housesCompleted);
+    o.set("farmsPlanned", r.farmsPlanned);
+    o.set("farmsCompleted", r.farmsCompleted);
+    o.set("totalPopulationGrown", r.totalPopulationGrown);
+    o.set("totalRoleReassignments", r.totalRoleReassignments);
+    o.set("totalDismissals", r.totalDismissals);
+    o.set("starveDeaths", r.starveDeaths);
+    o.set("homelessDeaths", r.homelessDeaths);
+    o.set("finalWood", r.finalWood);
+    o.set("finalIron", r.finalIron);
+    o.set("finalWheat", r.finalWheat);
+    o.set("finalMeat", r.finalMeat);
+    o.set("remainingOreReserve", r.remainingOreReserve);
+    o.set("finalReward", r.finalReward);
+    o.set("finalFingerprint", r.finalFingerprint);
+    if (repeatFingerprint != nullptr) {
+        o.set("repeatFinalFingerprint", *repeatFingerprint);
+        o.set("determinismPass", r.finalFingerprint == *repeatFingerprint);
+    }
+    return o;
+}
+
+// ===========================================================================
 // 七、CLI 与四赛道总编排
 // ===========================================================================
 void printUsage(const char* program) {
@@ -1321,6 +1439,8 @@ std::vector<Result> runInParallel(const std::vector<unsigned>& taskSeeds, Runner
 
 int runBench(int argc, char** argv) {
     std::string outPath;
+    bool v5Only = false;
+    unsigned traceSeed = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--out") {
@@ -1329,6 +1449,10 @@ int runBench(int argc, char** argv) {
                 return 2;
             }
             outPath = argv[++i];
+        } else if (arg == "--v5-only") {
+            v5Only = true;
+        } else if (arg == "--trace-e" && i + 1 < argc) {
+            traceSeed = static_cast<unsigned>(std::stoul(argv[++i]));
         } else if (arg == "-h" || arg == "--help") {
             printUsage(argv[0]);
             return 0;
@@ -1342,6 +1466,73 @@ int runBench(int argc, char** argv) {
     const tk::GameConfig defaults;  // include/config.h defaults; never modified
     const std::array<unsigned, 5> seeds = {7u, 13u, 42u, 101u, 2026u};
     const auto benchStart = std::chrono::steady_clock::now();
+
+    if (traceSeed != 0) {
+        tk::GameConfig cfg = defaults;
+        cfg.kingdom.autonomousEconomy = true;
+        cfg.kingdom.builderCount = 1;
+        cfg.kingdom.farmerCount = 0;
+        Game game = tk::sim::startNewGame(cfg, traceSeed);
+        std::printf("tick  pop/cap  civ/W/H/M/B/F  farm(P/U/C) house(P/U/C) wood/iron/wheat/meat oreLf  pW/pF/pI  starvD/homelD  act\n");
+        for (int t = 1; t <= 45000; ++t) {
+            tk::sim::tickWorld(game, tk::InputState{}, cfg);
+            if (t % 2000 == 0 || game.victory) {
+                const tk::ThreeGroupSummaries s = game.group.summarize(cfg.kingdom, cfg.resident);
+                const auto& rc = s.workers.roleCounts;
+                const char* act = game.kingdom.lastEconomyDecision().has_value()
+                                      ? tk::kingdomActionName(game.kingdom.lastEconomyDecision()->chosen)
+                                      : "-";
+                std::printf("%5d %3zu/%-3d  %3d/%d/%d/%d/%d/%-2d  %d/%d/%-2d      %d/%d/%-3d      %3d/%3d/%4d/%3d  %4d  %3d/%3d/%3d  %4d/%-4d      %s\n",
+                            t, game.residents.size(),
+                            game.buildings.totalHousingCapacity(game.kingdom.base(), cfg.building),
+                            s.civilians.base.headcount, rc[0], rc[1], rc[2], rc[3], rc[4],
+                            game.buildings.plannedCount(tk::BuildingType::Farm),
+                            game.buildings.underConstructionCount(tk::BuildingType::Farm),
+                            game.buildings.completedCount(tk::BuildingType::Farm),
+                            game.buildings.plannedCount(tk::BuildingType::House),
+                            game.buildings.underConstructionCount(tk::BuildingType::House),
+                            game.buildings.completedCount(tk::BuildingType::House),
+                            game.wood, game.iron, game.wheat, game.meat, game.map.totalOreReserve(),
+                            game.kingdom.directive().woodPressure,
+                            game.kingdom.directive().foodPressure,
+                            game.kingdom.directive().ironPressure,
+                            game.totalStarveDeaths, game.totalHomelessDeaths, act);
+                if (game.victory) break;
+            }
+        }
+        return 0;
+    }
+
+    if (v5Only) {
+        std::cerr << "[sim_bench] scenario E (v5-only): 400-pop autonomous victory, 5 seeds (+ seed 7 replay) (parallel)...\n";
+        const std::vector<unsigned> eTaskSeeds = {7u, 13u, 42u, 101u, 2026u, 7u};
+        std::vector<ScenarioEResult> eAll = runInParallel<ScenarioEResult>(
+            eTaskSeeds, [&defaults](unsigned seed) { return runScenarioESeed(seed, defaults); });
+        std::vector<ScenarioEResult> eResults(eAll.begin(), eAll.begin() + static_cast<std::ptrdiff_t>(seeds.size()));
+        const ScenarioEResult& eReplay = eAll[seeds.size()];
+        const bool eDetPass = eResults[0].finalFingerprint == eReplay.finalFingerprint;
+        int victories = 0;
+        std::cout << "[Scenario E] v5 Step 2 400-pop autonomous victory | max 55000 ticks | zero manual input\n";
+        std::printf("%-5s %-7s %7s %5s %5s %5s %6s %5s %5s %6s %6s %5s %5s %5s %5s %7s %s\n",
+                    "seed", "victory", "ticks", "pop", "maxP", "cap", "house", "farm", "reass",
+                    "starvD", "homelD", "wood", "iron", "wheat", "oreLf", "reward", "fp16");
+        for (const ScenarioEResult& r : eResults) {
+            if (r.victory) ++victories;
+            std::printf("%-5u %-7s %7lld %5d %5d %5d %3d/%-3d %2d/%-2d %5d %6d %6d %5d %5d %5d %5d %7.4f %s\n",
+                        r.seed, r.victory ? "YES" : "NO", r.ticksRun, r.finalResidents, r.maxResidents,
+                        r.finalHousingCapacity, r.housesCompleted, r.housesPlanned, r.farmsCompleted,
+                        r.farmsPlanned, r.totalRoleReassignments, r.starveDeaths, r.homelessDeaths,
+                        r.finalWood, r.finalIron, r.finalWheat, r.remainingOreReserve, r.finalReward,
+                        r.finalFingerprint.c_str());
+        }
+        const double totalMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - benchStart).count();
+        std::cout << "  victory: " << victories << "/5 | determinism seed 7: "
+                  << (eDetPass ? "PASS" : "FAIL") << " (" << eResults[0].finalFingerprint << " vs "
+                  << eReplay.finalFingerprint << ") | wall=" << std::fixed << std::setprecision(0)
+                  << totalMs << " ms\n";
+        return eDetPass ? 0 : 3;
+    }
 
     const std::vector<unsigned> seedList(seeds.begin(), seeds.end());
 
@@ -1376,6 +1567,22 @@ int runBench(int argc, char** argv) {
     const ScenarioDResult& dReplay = dAll[seeds.size()];
     const bool determinismPass = dResults[0].finalFingerprint == dReplay.finalFingerprint;
     const double dMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tD0).count();
+
+    // ---- Scenario E（v5 Step 2：400 人胜利 5 seeds + seed 7 复跑）----
+    std::cerr << "[sim_bench] scenario E: v5 400-pop autonomous victory, 5 seeds (+ seed 7 replay) (parallel seeds)...\n";
+    const auto tE0 = std::chrono::steady_clock::now();
+    const std::vector<unsigned> eTaskSeeds = {7u, 13u, 42u, 101u, 2026u, 7u};
+    std::vector<ScenarioEResult> eAll = runInParallel<ScenarioEResult>(
+        eTaskSeeds, [&defaults](unsigned seed) { return runScenarioESeed(seed, defaults); });
+    std::vector<ScenarioEResult> eResults(eAll.begin(), eAll.begin() + static_cast<std::ptrdiff_t>(seeds.size()));
+    const ScenarioEResult& eReplay = eAll[seeds.size()];
+    const bool eDeterminismPass = eResults[0].finalFingerprint == eReplay.finalFingerprint;
+    int eVictoryCount = 0;
+    for (const ScenarioEResult& r : eResults) {
+        if (r.victory) ++eVictoryCount;
+    }
+    const bool scenarioEPass = (eVictoryCount == static_cast<int>(eResults.size())) && eDeterminismPass;
+    const double eMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tE0).count();
     const double totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - benchStart).count();
     std::cerr << "[sim_bench] done in " << std::fixed << std::setprecision(0) << totalMs << " ms (wall; seeds run concurrently)\n";
 
@@ -1722,6 +1929,23 @@ int runBench(int argc, char** argv) {
         root.set("scenarioD", o);
     }
 
+    // Scenario E JSON (v5 Step 2 400-pop victory)
+    {
+        Json o = Json::object();
+        o.set("name", "E: v5 Step 2 400-pop autonomous victory (zero manual input, max 55000 ticks)");
+        o.set("maxTicks", 55000);
+        Json perSeed = Json::array();
+        for (std::size_t i = 0; i < eResults.size(); ++i) {
+            const std::string* repeat = i == 0 ? &eReplay.finalFingerprint : nullptr;
+            perSeed.push(scenarioESeedJson(eResults[i], repeat));
+        }
+        o.set("perSeed", perSeed);
+        o.set("victorySeeds", eVictoryCount);
+        o.set("determinismPass", eDeterminismPass);
+        o.set("pass", scenarioEPass);
+        root.set("scenarioE", o);
+    }
+
     // Summary JSON
     {
         Json s = Json::object();
@@ -1861,18 +2085,35 @@ int runBench(int argc, char** argv) {
         std::cout << "  determinism D seed 7: first=" << dResults[0].finalFingerprint << " second=" << dReplay.finalFingerprint << " -> " << (determinismPass ? "PASS (bitwise identical)" : "FAIL") << "\n";
         std::cout << "  fingerprints (full 16 hex) are in JSON perSeed[].finalFingerprint.\n\n";
 
+        std::cout << "[Scenario E] v5 Step 2 400-pop autonomous victory | max 55000 ticks | zero manual input\n";
+        std::printf("%-5s %-7s %7s %5s %5s %5s %7s %5s %5s %6s %6s %5s %5s %5s %5s %7s %s\n",
+                    "seed", "victory", "ticks", "pop", "maxP", "cap", "house", "farm", "reass",
+                    "starvD", "homelD", "wood", "iron", "wheat", "oreLf", "reward", "fp16");
+        for (const ScenarioEResult& r : eResults) {
+            std::printf("%-5u %-7s %7lld %5d %5d %5d %3d/%-3d %2d/%-2d %5d %6d %6d %5d %5d %5d %5d %7.4f %s\n",
+                        r.seed, r.victory ? "YES" : "NO", r.ticksRun, r.finalResidents, r.maxResidents,
+                        r.finalHousingCapacity, r.housesCompleted, r.housesPlanned, r.farmsCompleted,
+                        r.farmsPlanned, r.totalRoleReassignments, r.starveDeaths, r.homelessDeaths,
+                        r.finalWood, r.finalIron, r.finalWheat, r.remainingOreReserve, r.finalReward,
+                        r.finalFingerprint.c_str());
+        }
+        std::cout << "  gate E: " << eVictoryCount << "/5 victory | determinism seed 7: "
+                  << (eDeterminismPass ? "PASS" : "FAIL") << " -> "
+                  << (scenarioEPass ? "PASS" : "FAIL") << "\n\n";
+
         std::cout << "Summary: scenarioAPass=" << (scenarioAPass ? "true" : "false")
                   << " scenarioBPass=" << (scenarioBPass ? "true" : "false")
                   << " scenarioCPass=" << (scenarioCPass ? "true" : "false")
                   << " scenarioDDeterminismPass=" << (scenarioDDeterminismPass ? "true" : "false")
-                  << " allBalanceGatesPass=" << (allBalanceGatesPass ? "true" : "false") << "\n";
-        std::cout << "Elapsed ms: A=" << std::fixed << std::setprecision(0) << aMs << " B=" << bMs << " C=" << cMs << " D=" << dMs << " total=" << totalMs << "\n";
+                  << " scenarioEPass=" << (scenarioEPass ? "true" : "false")
+                  << " allBalanceGatesPass=" << (allBalanceGatesPass && scenarioEPass ? "true" : "false") << "\n";
+        std::cout << "Elapsed ms: A=" << std::fixed << std::setprecision(0) << aMs << " B=" << bMs << " C=" << cMs << " D=" << dMs << " E=" << eMs << " total=" << totalMs << "\n";
         std::cout << "Wrote JSON baseline: " << outPath << " (" << jsonText.size() << " bytes)\n";
     }
 
     // 本轮是纯基线测量：平衡门槛未过不影响进程退出码；确定性/IO 失败才返回非零。
-    if (!determinismPass) {
-        std::cerr << "sim_bench: FAIL scenario D determinism (seed 7 fingerprints differ)\n";
+    if (!determinismPass || !eDeterminismPass) {
+        std::cerr << "sim_bench: FAIL determinism (seed 7 fingerprints differ)\n";
         return 3;
     }
     return 0;
