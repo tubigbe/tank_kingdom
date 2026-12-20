@@ -92,7 +92,7 @@ public:
     int manualWoodPressure() const { return manualWoodPressure_; }
     int autoWoodPressure() const { return autoWoodPressure_; }
 
-    // ---- Round 3：选项 B 自主经济（纯饱食度 + 地图边界往返保障奖励）----
+    // ---- 自主演化经济（外生固定周期人口增长 + 纯饱食/边界储备奖励建农场 + 新增人口动态转职）----
     // 尺度无关边界物理：四内角到据点矩形的最短曼哈顿距离最大值 R_map；满饱食油箱扣除
     // 参照作业读条 minerMineTicks 后按往返间隔与绕行系数折算 R_tank；R_target=min。
     [[nodiscard]] BoundaryReachMetrics computeBoundaryMetrics(int mapW, int mapH,
@@ -103,12 +103,15 @@ public:
     [[nodiscard]] double computeKingdomReward(const KingdomEconomySnapshot& snap,
                                               const BoundaryReachMetrics& boundary,
                                               const ResidentConfig& rcfg) const;
-    // 招募粮食可得性（买不起=不可行，绝不扣负）：粮食等效饱食池 >= recruitFoodSatietyCost。
-    [[nodiscard]] static bool canAffordRecruit(int currentMeat, int currentWheat,
-                                               const KingdomConfig& kcfg,
-                                               const ResidentConfig& rcfg);
-    // 生成 5 个动作候选（Hold/PlanFarm/RecruitBuilder/RecruitFarmer/RecruitHunter），
-    // 复用 tk::weigh 打分；买不起的 Recruit* 标 feasible=false 且 total()=0。
+    // 固定周期外生人口增长时钟：!autonomousEconomy 返回 false 且不改状态；
+    // 否则每 tick 递减倒计时，归零时重装 populationGrowthIntervalTicks 并返回 true（挨饿照涨）。
+    bool tickPopulationGrowth(const KingdomConfig& kcfg);
+    // 为新出生人口决定初始职业（永远返回 AssignFarmer/AssignBuilder/AssignWoodcutter/AssignMiner 之一，绝不分配猎人）。
+    [[nodiscard]] KingdomActionKind chooseRoleForNewcomer(const KingdomEconomySnapshot& snap,
+                                                          const KingdomConfig& kcfg,
+                                                          const ResidentConfig& rcfg) const;
+    // 生成 6 个动作候选（Hold/PlanFarm/AssignFarmer/AssignBuilder/AssignWoodcutter/AssignMiner），
+    // 复用 tk::weigh 打分；不可行候选 feasible=false 且 total()=0。无任何猎人分配候选。
     [[nodiscard]] std::vector<KingdomCandidate> economyCandidates(
         const KingdomEconomySnapshot& snap, double rewardScore, const KingdomConfig& kcfg,
         const ResidentConfig& rcfg) const;
@@ -122,9 +125,11 @@ public:
         return lastEconomyDecision_;
     }
     [[nodiscard]] int decisionCooldown() const { return decisionCooldown_; }
+    [[nodiscard]] int populationGrowthCountdown() const { return populationGrowthCountdown_; }
+    [[nodiscard]] int populationGrowthCount() const { return populationGrowthCount_; }
     [[nodiscard]] int economyDecisionCount() const { return economyDecisionCount_; }
     [[nodiscard]] int economyPlanCount() const { return economyPlanCount_; }
-    [[nodiscard]] int economyRecruitCount() const { return economyRecruitCount_; }
+    [[nodiscard]] int economyReassignCount() const { return economyReassignCount_; }
 
     int reportedHungryCount(const KingdomConfig& kcfg) const;  // satiety <= hungerReportThreshold
     int reportedWeakenedCount() const;                          // 上报 condition == Weakened（仅虚弱）
@@ -174,11 +179,13 @@ private:
     int manualMeatPressure_ = 0;
     int hungerMeatPressure_ = 0;
 
-    // ---- Round 3：自主经济行为状态（全部进指纹）----
-    int decisionCooldown_ = 0;      // 两次完整经济决策间的冷却 tick
-    int economyDecisionCount_ = 0;  // 历史完整决策次数
-    int economyPlanCount_ = 0;      // 历史自主立项农场的决策次数
-    int economyRecruitCount_ = 0;   // 历史自主招募的决策次数
+    // ---- 自主演化经济行为状态（全部进指纹）----
+    int decisionCooldown_ = 0;            // 两次完整经济决策间的冷却 tick
+    int populationGrowthCountdown_ = 0;   // 距离下次固定周期自然增口的剩余 tick
+    int populationGrowthCount_ = 0;       // 历史固定周期增口触发次数
+    int economyDecisionCount_ = 0;        // 历史完整决策次数
+    int economyPlanCount_ = 0;            // 历史自主立项农场的决策次数
+    int economyReassignCount_ = 0;        // 历史自主动态转职的决策次数
     // 最近一次完整决策账本：仅渲染/观测/自检读取，不进指纹（同 Resident::lastDecision_）。
     std::optional<KingdomDecisionRecord> lastEconomyDecision_;
 

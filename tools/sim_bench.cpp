@@ -1,5 +1,5 @@
 // ============================================================================
-// tools/sim_bench.cpp —— 无头高速多场景平衡性仿真基准（Round 4 基线测量；Round 5 原样复测）
+// tools/sim_bench.cpp —— 无头高速多场景平衡性仿真基准（Round 4 基线；Round 6 物理标定；Round 7 权重与余量标定复测）
 // ----------------------------------------------------------------------------
 // 目标：在不改动 include/config.h 任何默认平衡参数的前提下，用同一套 C++17 内核
 //       对四大赛道各跑 5 颗固定随机种子（7, 13, 42, 101, 2026），产出结构化 JSON 基线。
@@ -157,11 +157,8 @@ struct Game {
     // nextResidentId 是行为状态（动态招募分配新 id），折进 fingerprintOf；其余仅观测不进指纹。
     std::uint64_t nextResidentId = 1;
     int totalFarmsAutoPlanned = 0;    // 王国自主规划农场数
-    int totalRecruitedHunters = 0;    // 自主招募猎人数
-    int totalRecruitedFarmers = 0;    // 自主招募农民数
-    int totalRecruitedBuilders = 0;   // 自主招募工匠数
-    int recruitedMeatSpentTotal = 0;  // 自主招募实际扣除的肉块数（观测）
-    int recruitedWheatSpentTotal = 0; // 自主招募实际扣除的小麦份数（观测）
+    int totalPopulationGrown = 0;     // 固定周期自然新增人口数
+    int totalRoleReassignments = 0;   // 新增人口动态转职总次数
 
     tk::Rng rng;
     unsigned seed = 0;
@@ -243,7 +240,50 @@ std::optional<tk::Vec2> findFreeSpawnTile(const Game& game) {
     return std::nullopt;
 }
 
-// 2) 组装王国自主经济只读快照：只含地图尺寸/库存/在编人数与职业计数/建筑计数/可用地块。
+tk::ResidentRole roleFromAssignAction(tk::KingdomActionKind action) {
+    switch (action) {
+        case tk::KingdomActionKind::AssignWoodcutter: return tk::ResidentRole::Woodcutter;
+        case tk::KingdomActionKind::AssignBuilder: return tk::ResidentRole::Builder;
+        case tk::KingdomActionKind::AssignMiner: return tk::ResidentRole::Miner;
+        case tk::KingdomActionKind::AssignFarmer:
+        case tk::KingdomActionKind::Hold:
+        case tk::KingdomActionKind::PlanFarm: break;
+    }
+    return tk::ResidentRole::Farmer;
+}
+
+std::optional<std::size_t> findReassignDonor(const Game& game, tk::ResidentRole targetRole) {
+    if (targetRole == tk::ResidentRole::Hunter) return std::nullopt;
+    const tk::KingdomBase& base = game.kingdom.base();
+    const tk::KingdomDemand& demand = game.kingdom.demand();
+    const bool hasConstruction = game.buildings.hasUnderConstruction();
+    std::optional<std::size_t> tier1;
+    std::optional<std::size_t> tier2;
+    for (std::size_t i = 0; i < game.residents.size(); ++i) {
+        const tk::Resident& r = game.residents[i];
+        if (r.isRoleLocked() || r.role() == targetRole || !base.contains(r.position()) ||
+            r.isCarrying()) {
+            continue;
+        }
+        if (r.role() == tk::ResidentRole::Farmer &&
+            game.buildings.findFarmByFarmer(r.id()) != 0) {
+            continue;
+        }
+        const bool isIdleRole =
+            (r.role() == tk::ResidentRole::Farmer) ||
+            (r.role() == tk::ResidentRole::Miner && demand.ironPressure <= 0) ||
+            (r.role() == tk::ResidentRole::Builder && !hasConstruction) ||
+            (r.role() == tk::ResidentRole::Woodcutter && demand.woodPressure <= 0);
+        if (isIdleRole) {
+            if (!tier1.has_value()) tier1 = i;
+        } else if (targetRole == tk::ResidentRole::Farmer) {
+            if (!tier2.has_value()) tier2 = i;
+        }
+    }
+    return tier1.has_value() ? tier1 : tier2;
+}
+
+// 2) 组装王国自主经济只读快照
 tk::KingdomEconomySnapshot buildEconomySnapshot(const Game& game, const tk::GameConfig& cfg) {
     tk::KingdomEconomySnapshot snap;
     snap.mapWidth = game.map.width();
@@ -254,17 +294,26 @@ tk::KingdomEconomySnapshot buildEconomySnapshot(const Game& game, const tk::Game
     snap.totalResidents = static_cast<int>(game.residents.size());
     for (const tk::Resident& resident : game.residents) {
         switch (resident.role()) {
+            case tk::ResidentRole::Woodcutter: ++snap.woodcutterCount; break;
             case tk::ResidentRole::Hunter: ++snap.hunterCount; break;
-            case tk::ResidentRole::Farmer: ++snap.farmerCount; break;
+            case tk::ResidentRole::Miner: ++snap.minerCount; break;
             case tk::ResidentRole::Builder: ++snap.builderCount; break;
-            case tk::ResidentRole::Woodcutter:
-            case tk::ResidentRole::Miner: break;
+            case tk::ResidentRole::Farmer: ++snap.farmerCount; break;
         }
     }
     const tk::BuildingField& buildings = game.buildings;
     snap.plannedFarms = buildings.plannedCount(tk::BuildingType::Farm);
     snap.buildingFarms = buildings.underConstructionCount(tk::BuildingType::Farm);
     snap.completedFarms = buildings.completedCount(tk::BuildingType::Farm);
+    snap.boundFarmers = buildings.assignedFarmerCount();
+    snap.woodPressure = game.kingdom.demand().woodPressure;
+    snap.ironPressure = game.kingdom.demand().ironPressure;
+    snap.buildPressure = game.kingdom.demand().buildPressure;
+    snap.canReassignToWoodcutter =
+        findReassignDonor(game, tk::ResidentRole::Woodcutter).has_value();
+    snap.canReassignToBuilder = findReassignDonor(game, tk::ResidentRole::Builder).has_value();
+    snap.canReassignToFarmer = findReassignDonor(game, tk::ResidentRole::Farmer).has_value();
+    snap.canReassignToMiner = findReassignDonor(game, tk::ResidentRole::Miner).has_value();
     snap.hasAvailableFarmSite =
         buildings
             .findSiteNearBase(game.map, game.kingdom.base(), cfg.building.farmWidth,
@@ -274,10 +323,30 @@ tk::KingdomEconomySnapshot buildEconomySnapshot(const Game& game, const tk::Game
     return snap;
 }
 
-// 3) ⑥-3 末尾自治经济：decideEconomy 只输出 KingdomActionKind 申报；
-//    本函数是唯一权威落盘点（规划 3x3 农场 / 原子扣粮招募新居民并即时上报）。
+// 3) ⑥-3 末尾自主演化经济（逐字镜像 main.cpp）
 void runAutonomousEconomy(Game& game, const tk::GameConfig& cfg) {
     if (!cfg.kingdom.autonomousEconomy) return;
+    if (game.kingdom.tickPopulationGrowth(cfg.kingdom)) {
+        const int maxCap = std::max(0, cfg.kingdom.maxResidentsCap);
+        if (static_cast<int>(game.residents.size()) < maxCap) {
+            const std::optional<tk::Vec2> spawnTile = findFreeSpawnTile(game);
+            if (spawnTile.has_value()) {
+                const tk::KingdomEconomySnapshot gsnap = buildEconomySnapshot(game, cfg);
+                const tk::KingdomActionKind assignAct =
+                    game.kingdom.chooseRoleForNewcomer(gsnap, cfg.kingdom, cfg.resident);
+                const tk::ResidentRole role = roleFromAssignAction(assignAct);
+                const std::uint64_t newId = game.nextResidentId++;
+                game.residents.emplace_back(*spawnTile, cfg.resident, role, newId,
+                                            /*roleLocked=*/false);
+                game.residents.back().syncHeldOrder(orderForRole(game, role));
+                game.kingdom.receiveReport(game.residents.back().makeStatusReport(cfg.resident));
+                ++game.totalPopulationGrown;
+                game.kingdom.refreshFoodPressure(game.meat, game.wheat, cfg.kingdom, cfg.resident,
+                                                 game.map.width(), game.map.height(),
+                                                 static_cast<int>(game.residents.size()));
+            }
+        }
+    }
     const tk::KingdomEconomySnapshot snap = buildEconomySnapshot(game, cfg);
     const tk::KingdomActionKind action =
         game.kingdom.decideEconomy(game.tick, snap, cfg.kingdom, cfg.resident, cfg.building);
@@ -285,7 +354,6 @@ void runAutonomousEconomy(Game& game, const tk::GameConfig& cfg) {
         case tk::KingdomActionKind::Hold:
             break;
         case tk::KingdomActionKind::PlanFarm: {
-            // 复核同一选址规则后规划；成功后立即重算木压，使下一 tick ② 即可自动催木。
             const std::optional<tk::Vec2> site = game.buildings.findSiteNearBase(
                 game.map, game.kingdom.base(), cfg.building.farmWidth, cfg.building.farmHeight);
             if (site.has_value()) {
@@ -296,51 +364,17 @@ void runAutonomousEconomy(Game& game, const tk::GameConfig& cfg) {
             }
             break;
         }
-        case tk::KingdomActionKind::RecruitBuilder:
-        case tk::KingdomActionKind::RecruitFarmer:
-        case tk::KingdomActionKind::RecruitHunter: {
-            // 再次校验：真实库存买得起、仍有可用出生格；先算清扣粮方案，再原子扣减，绝不扣负。
-            if (!tk::Kingdom::canAffordRecruit(game.meat, game.wheat, cfg.kingdom, cfg.resident)) {
-                break;
-            }
-            const std::optional<tk::Vec2> spawnTile = findFreeSpawnTile(game);
-            if (!spawnTile.has_value()) break;
-            const int cost = std::max(0, cfg.kingdom.recruitFoodSatietyCost);
-            const int wheatRestore = std::max(1, cfg.resident.wheatSatietyRestore);
-            const int meatRestore = std::max(1, cfg.resident.meatSatietyRestore);
-            int wheatToSpend = 0;
-            int meatToSpend = 0;
-            int gained = 0;
-            while (gained < cost && wheatToSpend < game.wheat) {
-                ++wheatToSpend;
-                gained += wheatRestore;
-            }
-            while (gained < cost && meatToSpend < game.meat) {
-                ++meatToSpend;
-                gained += meatRestore;
-            }
-            if (gained < cost) break;  // 复核已保证买得起；防御性保持原子性，不半扣不扣负。
-            game.wheat -= wheatToSpend;
-            game.meat -= meatToSpend;
-            game.recruitedWheatSpentTotal += wheatToSpend;
-            game.recruitedMeatSpentTotal += meatToSpend;
-
-            tk::ResidentRole role = tk::ResidentRole::Hunter;
-            if (action == tk::KingdomActionKind::RecruitBuilder) {
-                role = tk::ResidentRole::Builder;
-            } else if (action == tk::KingdomActionKind::RecruitFarmer) {
-                role = tk::ResidentRole::Farmer;
-            }
-            const std::uint64_t newId = game.nextResidentId++;
-            game.residents.emplace_back(*spawnTile, cfg.resident, role, newId);
-            game.residents.back().syncHeldOrder(orderForRole(game, role));
-            game.kingdom.receiveReport(game.residents.back().makeStatusReport(cfg.resident));
-            if (action == tk::KingdomActionKind::RecruitBuilder) {
-                ++game.totalRecruitedBuilders;
-            } else if (action == tk::KingdomActionKind::RecruitFarmer) {
-                ++game.totalRecruitedFarmers;
-            } else {
-                ++game.totalRecruitedHunters;
+        case tk::KingdomActionKind::AssignWoodcutter:
+        case tk::KingdomActionKind::AssignBuilder:
+        case tk::KingdomActionKind::AssignFarmer:
+        case tk::KingdomActionKind::AssignMiner: {
+            const tk::ResidentRole targetRole = roleFromAssignAction(action);
+            const std::optional<std::size_t> donorIdx = findReassignDonor(game, targetRole);
+            if (!donorIdx.has_value()) break;
+            if (game.residents[*donorIdx].reassignRole(targetRole, cfg.resident, game.claims,
+                                                       &game.buildings)) {
+                game.residents[*donorIdx].syncHeldOrder(orderForRole(game, targetRole));
+                ++game.totalRoleReassignments;
             }
             break;
         }
@@ -387,12 +421,12 @@ Game startNewGame(const Options& opt, unsigned seed) {
     std::vector<tk::ResidentRole> roles;
     for (int i = 0; i < std::max(0, cfg.kingdom.woodcutterCount); ++i)
         roles.push_back(tk::ResidentRole::Woodcutter);
+    for (int i = 0; i < std::max(0, cfg.kingdom.builderCount); ++i)
+        roles.push_back(tk::ResidentRole::Builder);
     for (int i = 0; i < std::max(0, cfg.kingdom.hunterCount); ++i)
         roles.push_back(tk::ResidentRole::Hunter);
     for (int i = 0; i < std::max(0, cfg.kingdom.minerCount); ++i)
         roles.push_back(tk::ResidentRole::Miner);
-    for (int i = 0; i < std::max(0, cfg.kingdom.builderCount); ++i)
-        roles.push_back(tk::ResidentRole::Builder);
     for (int i = 0; i < std::max(0, cfg.kingdom.farmerCount); ++i)
         roles.push_back(tk::ResidentRole::Farmer);
 
@@ -417,7 +451,7 @@ Game startNewGame(const Options& opt, unsigned seed) {
     game.residents.reserve(placed);
     for (std::size_t i = 0; i < placed; ++i) {
         game.residents.emplace_back(slots[i], cfg.resident, roles[i],
-                                    static_cast<std::uint64_t>(i + 1));
+                                    static_cast<std::uint64_t>(i + 1), /*roleLocked=*/true);
     }
     // Round 3：下一个动态招募 id = 已有居民数 + 1（行为状态，进指纹）。
     game.nextResidentId = static_cast<std::uint64_t>(game.residents.size()) + 1;
@@ -445,11 +479,8 @@ Game startNewGame(const Options& opt, unsigned seed) {
     game.cropsSowedTotal = 0;
     game.cropsHarvestedTotal = 0;
     game.totalFarmsAutoPlanned = 0;
-    game.totalRecruitedHunters = 0;
-    game.totalRecruitedFarmers = 0;
-    game.totalRecruitedBuilders = 0;
-    game.recruitedMeatSpentTotal = 0;
-    game.recruitedWheatSpentTotal = 0;
+    game.totalPopulationGrown = 0;
+    game.totalRoleReassignments = 0;
     game.tick = 0;
     game.message.clear();
     game.messageTtlTicks = 0;
@@ -635,18 +666,29 @@ void tickWorld(Game& game, const tk::InputState& in, const tk::GameConfig& cfg) 
         game.woodSpentTotal += woodSpent;
     }
 
-    // ⑥-2 按居民固定顺序审批 requestEatFood（双食物优先级）：
+    // ⑥-2 低饱食优先公平分粮：先收集本 tick 所有 requestEatFood 的居民下标，
+    // 按 (resident.satiety() 升序, resident.id() 升序) 确定性排序后逐个审批（双食物优先级不变）：
     //   猎人  ：有肉先扣 1 肉(+10)，无肉再扣 1 小麦(+3)；
     //   非猎人：有小麦先扣 1 小麦(+3)，无小麦再扣 1 肉(+5)；
     //   对应库存不足则跳过（不扣负、不加饱食、不置冷却）。同 tick ⑥-1 刚入库的粮可当 tick 被吃。
+    //   紧粮时最饿者先吃，避免数组靠后的居民被前面的人抢光口粮而饿进 Starving。
+    std::vector<std::size_t> eaters;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (results[i].requestEatFood) eaters.push_back(i);
+    }
+    std::sort(eaters.begin(), eaters.end(), [&game](std::size_t a, std::size_t b) {
+        const int satA = game.residents[a].satiety();
+        const int satB = game.residents[b].satiety();
+        if (satA != satB) return satA < satB;
+        return game.residents[a].id() < game.residents[b].id();
+    });
     int eatenMeat = 0;
     int eatenWheat = 0;
     int totalMeatRestore = 0;
     int totalWheatRestore = 0;
     std::string eaterIds;  // 吃肉居民（旧事件正文沿用此名，保持旧文案逐字不变）
     std::string wheatEaterIds;
-    for (std::size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].requestEatFood) continue;
+    for (const std::size_t i : eaters) {
         const bool isHunter = game.residents[i].role() == tk::ResidentRole::Hunter;
         tk::CarryResource food = tk::CarryResource::None;
         if (isHunter) {
@@ -1314,7 +1356,7 @@ Json makeConfigSnapshot(const tk::GameConfig& c) {
         k.set("autonomousEconomy", c.kingdom.autonomousEconomy);
         k.set("boundaryDetourPercent", c.kingdom.boundaryDetourPercent);
         k.set("kingdomDecisionIntervalTicks", c.kingdom.kingdomDecisionIntervalTicks);
-        k.set("recruitFoodSatietyCost", c.kingdom.recruitFoodSatietyCost);
+        k.set("populationGrowthIntervalTicks", c.kingdom.populationGrowthIntervalTicks);
         k.set("maxResidentsCap", c.kingdom.maxResidentsCap);
         k.set("maxFarmsCap", c.kingdom.maxFarmsCap);
         k.set("kingdomSwitchMargin", c.kingdom.kingdomSwitchMargin);
@@ -2088,9 +2130,9 @@ ScenarioDResult runScenarioDSeed(unsigned seed, const tk::GameConfig& defaults) 
     r.farmsCompleted = game.farmsCompletedTotal;
     r.hitMaxFarmsCap = maxFarms >= cfg.kingdom.maxFarmsCap;
     r.finalResidents = static_cast<int>(game.residents.size());
-    r.recruitedHunters = game.totalRecruitedHunters;
-    r.recruitedFarmers = game.totalRecruitedFarmers;
-    r.recruitedBuilders = game.totalRecruitedBuilders;
+    r.recruitedHunters = 0;
+    r.recruitedFarmers = game.totalPopulationGrown;
+    r.recruitedBuilders = game.totalRoleReassignments;
     r.hitMaxResidentsCap = maxResidents >= cfg.kingdom.maxResidentsCap;
     r.overallIdleRatio = totalSteady > 0
                              ? static_cast<double>(idleSteady) / static_cast<double>(totalSteady)
@@ -2127,10 +2169,10 @@ ScenarioDResult runScenarioDSeed(unsigned seed, const tk::GameConfig& defaults) 
         totalAll > 0 ? static_cast<double>(idleAll) / static_cast<double>(totalAll) : 0.0;
     r.economyDecisionCount = game.kingdom.economyDecisionCount();
     r.economyPlanCount = game.kingdom.economyPlanCount();
-    r.economyRecruitCount = game.kingdom.economyRecruitCount();
+    r.economyRecruitCount = game.kingdom.economyReassignCount();
     r.farmsStartedTotal = game.farmsStartedTotal;
-    r.recruitedMeatSpentTotal = game.recruitedMeatSpentTotal;
-    r.recruitedWheatSpentTotal = game.recruitedWheatSpentTotal;
+    r.recruitedMeatSpentTotal = 0;
+    r.recruitedWheatSpentTotal = 0;
     r.woodDeliveredTotal = game.woodDeliveredTotal;
     r.woodSpentTotal = game.woodSpentTotal;
     return r;
@@ -2397,7 +2439,7 @@ int runBench(int argc, char** argv) {
 
     // ---- Build JSON ----
     Json root = Json::object();
-    root.set("round", 5);
+    root.set("round", 7);
     root.set("experimentId", "tank-kingdom-food-autoloop");
     root.set("tool", "sim_bench");
     root.set("toolSource", "tools/sim_bench.cpp");
@@ -2733,7 +2775,7 @@ int runBench(int argc, char** argv) {
 
     // ---- Concise stdout summary table (only when --out is used; otherwise stdout is pure JSON) ----
     if (!outPath.empty()) {
-        std::cout << "sim_bench | tank-kingdom-food-autoloop | round 5 baseline | config.h defaults untouched\n";
+        std::cout << "sim_bench | tank-kingdom-food-autoloop | round 7 calibration | config.h compiled defaults\n";
         std::cout << "seeds: 7, 13, 42, 101, 2026\n\n";
 
         std::cout << "[Scenario A] 1 hunter feeds 3 woodcutters | 4000 ticks | steady [1000..4000]\n";

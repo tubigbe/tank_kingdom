@@ -18,7 +18,7 @@
 // Tree 是静止可砍对象：maxHp=0 不可被攻击，harvestTicks=6。
 //
 // 【受伤/击杀】damageById(id,damage,outYield)：命中扣血；hp<=0 立即移除动物，
-// outYield 返回该物种产肉量（Cow 3 / Sheep 2 / Chicken 1），否则 outYield=0。
+// outYield 返回该物种产肉量（Cow 6 / Sheep 4 / Chicken 2），否则 outYield=0。
 // ============================================================================
 #pragma once
 
@@ -39,9 +39,9 @@ class Fingerprint;
 
 enum class ResourceType {
     Tree,     // 树：可被伐木工砍倒，产木材；hp=0 不可攻击
-    Cow,      // 牛：30 hp，掉 3 肉，每 16 tick 游荡
-    Sheep,    // 羊：20 hp，掉 2 肉，每 12 tick 游荡
-    Chicken,  // 鸡：10 hp，掉 1 肉，每 8 tick 游荡
+    Cow,      // 牛：30 hp，掉 6 肉，每 16 tick 游荡
+    Sheep,    // 羊：20 hp，掉 4 肉，每 12 tick 游荡
+    Chicken,  // 鸡：10 hp，掉 2 肉，每 8 tick 游荡
 };
 
 enum class SpawnOrigin {
@@ -55,7 +55,7 @@ struct ResourceInfo {
     char glyph;
     Color color;
     int maxHp;             // 动物开局血量；Tree = 0 表示不可攻击
-    int yieldAmount;       // 砍倒/击杀后的产量：Wood 1；Meat 3/2/1
+    int yieldAmount;       // 砍倒/击杀后的产量：Wood 1；Meat 6/4/2
     int harvestTicks;      // Tree 砍倒耗时 6；动物 0
     int moveIntervalTicks; // 游荡间隔：Tree 0（静止）；16/12/8
 };
@@ -111,7 +111,7 @@ public:
     bool removeById(std::uint64_t id);
 
     // 对指定 id 的动物造成伤害；命中返回 true 并扣血。hp<=0 时移除该动物并把
-    // outYield 设为该物种产肉量（1/2/3）；未击杀 outYield=0；找不到/不是动物返回 false。
+    // outYield 设为该物种产肉量（Cow 6 / Sheep 4 / Chicken 2）；未击杀 outYield=0；找不到/不是动物返回 false。
     bool damageById(std::uint64_t id, int damage, int& outYield);
 
     // 全部状态进指纹：计时器、nextId_、实例数、每项 id/position/type/origin/hp/moveCooldown。

@@ -179,9 +179,10 @@ const char* carryResourceName(CarryResource resource) {
 }
 
 Resident::Resident(const Vec2& spawn, const ResidentConfig& cfg, ResidentRole role,
-                   std::uint64_t id)
+                   std::uint64_t id, bool roleLocked)
     : id_(id == 0 ? 1u : id),
       role_(role),
+      roleLocked_(roleLocked),
       position_(spawn),
       hp_(cfg.maxHp),
       satiety_(cfg.maxSatiety),
@@ -194,6 +195,31 @@ Resident::Resident(const Vec2& spawn, const ResidentConfig& cfg, ResidentRole ro
         condition_ = traits.immuneToHungerWeakening ? ResidentCondition::Weakened
                                                     : ResidentCondition::Starving;
     }
+}
+
+bool Resident::reassignRole(ResidentRole newRole, const ResidentConfig& rcfg,
+                            TargetClaimTable& claims, BuildingField* buildings) {
+    // 初始 4 元老终身锁职；猎人是开局限定特殊职业，永不分配给新增人口；背货中不转职（不丢货）。
+    if (roleLocked_) return false;
+    if (newRole == ResidentRole::Hunter) return false;
+    if (newRole == role_) return false;
+    if (isCarrying()) return false;
+
+    releaseClaim(claims);
+    if (role_ == ResidentRole::Farmer && buildings != nullptr) {
+        buildings->unassignFarmer(id_);
+    }
+
+    role_ = newRole;
+    const RoleTraits traits = roleTraits(role_, rcfg);
+    attack_ = traits.attack;
+    carryCapacity_ = traits.carryCapacity;
+    attackCooldown_ = 0;
+    clearTarget();
+    if (state_ != ResidentState::Rest) {
+        state_ = ResidentState::Idle;
+    }
+    return true;
 }
 
 int Resident::terrainMoveCost(Tile tile) {
@@ -1586,6 +1612,7 @@ bool Resident::stepToward(const GameMap& map, const Vec2& goal, const ResidentCo
 void Resident::mixInto(Fingerprint& fp) const {
     fp.mix(id_);
     fp.mix(static_cast<int>(role_));
+    fp.mix(roleLocked_ ? 1 : 0);
     fp.mix(attack_);
     fp.mix(attackCooldown_);
 

@@ -450,14 +450,15 @@ std::string compactFarmLine(const Building& b) {
     return buffer;
 }
 
-// Round 3：王国自主经济 Top-3 短码（右栏 54 列内宽紧凑展示用）。
+// 自主演化经济 Top-3 短码（右栏 54 列内宽紧凑展示用）。
 const char* economyActionShort(KingdomActionKind action) {
     switch (action) {
         case KingdomActionKind::Hold: return "H";
         case KingdomActionKind::PlanFarm: return "PF";
-        case KingdomActionKind::RecruitBuilder: return "RB";
-        case KingdomActionKind::RecruitFarmer: return "RF";
-        case KingdomActionKind::RecruitHunter: return "RH";
+        case KingdomActionKind::AssignWoodcutter: return "AW";
+        case KingdomActionKind::AssignBuilder: return "AB";
+        case KingdomActionKind::AssignFarmer: return "AF";
+        case KingdomActionKind::AssignMiner: return "AM";
     }
     return "?";
 }
@@ -618,8 +619,8 @@ std::vector<PanelLine> buildCompactContent(const RenderState& state) {
         // 右侧面板仍严格 50 行 x 54 列内宽（全部宽度由 terminal::displayWidth 统一裁剪）。
         char rewardBuf[32];
         std::snprintf(rewardBuf, sizeof(rewardBuf), "%.3f", state.kingdomReward);
-        addLine(lines, std::string("[自主经济] R_kingdom=") + rewardBuf + " | 目标半径" +
-                           toText(state.boundaryTargetRadius) + " | 冷却" +
+        addLine(lines, std::string("[自主经济] R_kingdom=") + rewardBuf + " | 增口" +
+                           toText(state.populationGrowthCountdown) + "t | 冷却" +
                            toText(state.economyCooldown),
                 Color::BrightMagenta);                                                                  // 42
         addLine(lines, "边界可达 R_tank/R_map=" + toText(state.boundaryTankRadius) + "/" +

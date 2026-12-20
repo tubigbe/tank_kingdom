@@ -52,9 +52,11 @@ void Kingdom::reset(const Vec2& baseCenter, const KingdomConfig& cfg) {
     base_.height = std::max(0, cfg.baseHeight);
     injections_ = 0;
     decisionCooldown_ = 0;
+    populationGrowthCountdown_ = std::max(1, cfg.populationGrowthIntervalTicks);
+    populationGrowthCount_ = 0;
     economyDecisionCount_ = 0;
     economyPlanCount_ = 0;
-    economyRecruitCount_ = 0;
+    economyReassignCount_ = 0;
     lastEconomyDecision_.reset();
 }
 
@@ -291,21 +293,38 @@ double Kingdom::computeKingdomReward(const KingdomEconomySnapshot& snap,
     return (0.5 * satietyHealth + 0.5 * reserveCoverage) * (0.5 + 0.5 * starveFactor);
 }
 
-bool Kingdom::canAffordRecruit(int currentMeat, int currentWheat, const KingdomConfig& kcfg,
-                               const ResidentConfig& rcfg) {
-    const long long foodSatiety =
-        static_cast<long long>(std::max(0, currentMeat)) *
-            std::max(1, rcfg.meatSatietyRestore) +
-        static_cast<long long>(std::max(0, currentWheat)) *
-            std::max(1, rcfg.wheatSatietyRestore);
-    return foodSatiety >= static_cast<long long>(std::max(0, kcfg.recruitFoodSatietyCost));
+bool Kingdom::tickPopulationGrowth(const KingdomConfig& kcfg) {
+    if (!kcfg.autonomousEconomy) return false;
+    const int interval = std::max(1, kcfg.populationGrowthIntervalTicks);
+    if (populationGrowthCountdown_ <= 0) populationGrowthCountdown_ = interval;
+    --populationGrowthCountdown_;
+    if (populationGrowthCountdown_ <= 0) {
+        populationGrowthCountdown_ = interval;
+        ++populationGrowthCount_;
+        return true;
+    }
+    return false;
+}
+
+KingdomActionKind Kingdom::chooseRoleForNewcomer(const KingdomEconomySnapshot& snap,
+                                                 const KingdomConfig& /*kcfg*/,
+                                                 const ResidentConfig& /*rcfg*/) const {
+    // 为新增人口分配初始职业：永不分配猎人（猎人仅开局存在）。
+    // 优先级：先补齐已完工但缺农民的农场 -> 再补多工地施工工匠 -> 再补缺木伐木工 -> 再补缺铁矿工 -> 默认农民。
+    if (snap.farmerCount < snap.completedFarms) return KingdomActionKind::AssignFarmer;
+    if (snap.buildingFarms > snap.builderCount) return KingdomActionKind::AssignBuilder;
+    if (snap.woodPressure > 0) return KingdomActionKind::AssignWoodcutter;
+    if (snap.ironPressure > 0) return KingdomActionKind::AssignMiner;
+    return KingdomActionKind::AssignFarmer;
 }
 
 std::vector<KingdomCandidate> Kingdom::economyCandidates(
     const KingdomEconomySnapshot& snap, double rewardScore, const KingdomConfig& kcfg,
-    const ResidentConfig& rcfg) const {
+    const ResidentConfig& /*rcfg*/) const {
     // 打分机制复用 decision.h：所有候选都经 tk::weigh 计算四项 ScoreTerms；
     // 特征均归一化到 0..1，deficit = 1 - rewardScore，shortfall = urgency(reward,0,1) = deficit^3。
+    // 严格去掉 totalFarms==0 硬编码起步分：是否规划农场完全由粮食/储备缺口（deficit）驱动。
+    // 严格去掉猎人招募/分配候选：猎人是开局限定特殊职业，永不新增。
     const Weights weights{1.0, 1.0, 1.0, 1.0};
     const double reward = clamp01(rewardScore);
     const double deficit = 1.0 - reward;
@@ -317,14 +336,11 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     const int totalFarms = plannedFarms + buildingFarms + completedFarms;
     const int unfinishedFarms = plannedFarms + buildingFarms;
     const int maxFarmsCap = std::max(0, kcfg.maxFarmsCap);
-    const int maxResidentsCap = std::max(0, kcfg.maxResidentsCap);
-    const bool affordable =
-        canAffordRecruit(snap.currentMeat, snap.currentWheat, kcfg, rcfg);
-    const bool hasSpawnCapacity = snap.hasAvailableSpawnTile && snap.totalResidents < maxResidentsCap;
-    const bool canRecruit = hasSpawnCapacity && affordable;
+    const double woodUrgency = clamp01(static_cast<double>(std::max(0, snap.woodPressure)) / 100.0);
+    const double ironUrgency = clamp01(static_cast<double>(std::max(0, snap.ironPressure)) / 100.0);
 
     std::vector<KingdomCandidate> candidates;
-    candidates.reserve(5);
+    candidates.reserve(6);
 
     // 1) Hold：恒可行，得分 = 纯奖励（奖励越接近 1，越倾向维持现状）。
     {
@@ -335,65 +351,73 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         c.terms = weigh(reward, 0.0, 0.0, 0.0, weights);
         candidates.push_back(c);
     }
-    // 2) PlanFarm：首个农场（常驻立项动机）或按缺口急迫度扩建；最多同时排队 2 座未完工。
+    // 2) PlanFarm：完全由粮食/边界储备缺口驱动（不再硬编码首座农场常驻高分）；最多同时 2 座未完工。
     {
         KingdomCandidate c;
         c.action = KingdomActionKind::PlanFarm;
         c.feasible = snap.hasAvailableFarmSite && totalFarms < maxFarmsCap && unfinishedFarms < 2;
-        if (totalFarms == 0) {
-            // 尚无任何农场：self=1.0 常驻基线 + 缺口 + 环境(有地)0.5 + 急迫度。
-            c.terms = weigh(1.0, deficit, 0.5, shortfall, weights);
-            c.note = "尚无农场：自主立项首座 3x3 农场";
-        } else {
-            // 已有农场：仅随缺粮缺口与急迫度上升（0.65 环境基线保证缺粮明显时胜过 Hold）。
-            c.terms = weigh(0.0, deficit, 0.65, 0.5 * shortfall, weights);
-            c.note = "粮食储备偏低：扩建 3x3 农场";
-        }
+        c.terms = weigh(0.0, deficit, 0.65, 0.5 * shortfall, weights);
         if (!snap.hasAvailableFarmSite) {
             c.note = "据点外围无合法 3x3 农场地";
         } else if (totalFarms >= maxFarmsCap) {
             c.note = "农场数已达工程防 OOM 上限";
         } else if (unfinishedFarms >= 2) {
             c.note = "同时在途未完工农场已达 2 座";
+        } else {
+            c.note = "粮食储备/饱食偏低：自主规划 3x3 农场";
         }
         candidates.push_back(c);
     }
-    // 3) RecruitBuilder：有未完工农场（Planned/施工）且没有工匠；可行时得分最高 4.0。
+    // 3) AssignFarmer：有已完工农场缺农民且据点内有可转职新增人口；优先补齐农田产粮。
     {
         KingdomCandidate c;
-        c.action = KingdomActionKind::RecruitBuilder;
-        c.feasible = canRecruit && snap.builderCount == 0 && unfinishedFarms > 0;
-        c.terms = weigh(1.0, 1.0, 1.0, 1.0, weights);
-        c.note = !hasSpawnCapacity ? "据点内无空闲出生格或已达人口工程上限"
-                  : !affordable   ? "粮食不足，买不起招募口粮"
-                  : snap.builderCount > 0 ? "已有工匠在编"
-                  : unfinishedFarms <= 0 ? "当前没有待建/施工中农场"
-                                          : "有农场待建却无工匠：优先招募工匠";
+        c.action = KingdomActionKind::AssignFarmer;
+        const bool needsFarmer = snap.farmerCount < completedFarms;
+        c.feasible = snap.canReassignToFarmer && needsFarmer;
+        c.terms = weigh(1.0, 0.5 + 0.5 * deficit, 0.5, shortfall, weights);
+        c.note = !needsFarmer                ? "已完工农场农民已配齐（1 农民对 1 农场）"
+                  : !snap.canReassignToFarmer ? "据点内暂无可转职的非元老空手人口"
+                                              : "有完工农场缺农民：将新增人口转职为农民";
         candidates.push_back(c);
     }
-    // 4) RecruitFarmer：严格 1 农民 : 1 农场（farmerCount < totalFarms）；有空缺时得分恒高于 Hold。
+    // 4) AssignBuilder：在建工地数 > 当前工匠数，且据点内有可转职新增人口。
     {
         KingdomCandidate c;
-        c.action = KingdomActionKind::RecruitFarmer;
-        c.feasible = canRecruit && snap.farmerCount < totalFarms;
-        // self=1.0 空缺基线 + 0.4*deficit + env=0.05 农场岗位 + 0.3*急迫度。
-        c.terms = weigh(1.0, 0.4 * deficit, 0.05, 0.3 * shortfall, weights);
-        c.note = !hasSpawnCapacity ? "据点内无空闲出生格或已达人口工程上限"
-                  : !affordable   ? "粮食不足，买不起招募口粮"
-                  : snap.farmerCount >= totalFarms ? "农场岗位已满（1 农民对 1 农场）"
-                                                   : "有农场缺农民：优先招募农民";
+        c.action = KingdomActionKind::AssignBuilder;
+        const bool needsBuilder = buildingFarms > snap.builderCount;
+        c.feasible = snap.canReassignToBuilder && needsBuilder;
+        c.terms = weigh(1.0, 0.4, 0.3, shortfall, weights);
+        c.note = !needsBuilder                ? "现有工匠足以覆盖在建工地"
+                  : !snap.canReassignToBuilder ? "据点内暂无可转职的非元老空手人口"
+                                               : "多工地并发施工：将新增人口转职为工匠";
         candidates.push_back(c);
     }
-    // 5) RecruitHunter：可行只受出生格/工程人口上限/买得起约束，无任何人为上限惩罚；
-    //    得分 = deficit + deficit^3 严格随即时粮食缺口上升。
+    // 5) AssignWoodcutter：有木材压力（建筑自动催木或手动催木）且尚可增派伐木工加速筹木。
     {
         KingdomCandidate c;
-        c.action = KingdomActionKind::RecruitHunter;
-        c.feasible = canRecruit;
-        c.terms = weigh(deficit, 0.0, 0.0, shortfall, weights);
-        c.note = !hasSpawnCapacity ? "据点内无空闲出生格或已达人口工程上限"
-                  : !affordable   ? "粮食不足，买不起招募口粮"
-                                  : "缺口紧迫/无农场空缺：招募猎人补肉";
+        c.action = KingdomActionKind::AssignWoodcutter;
+        const int targetWoodcutters = std::max(2, plannedFarms * 2 + 1);
+        const bool needsWoodcutter =
+            snap.woodPressure > 0 && snap.woodcutterCount < targetWoodcutters;
+        c.feasible = snap.canReassignToWoodcutter && needsWoodcutter;
+        c.terms = weigh(0.8, 0.5 * woodUrgency, 0.3, 0.2 * deficit, weights);
+        c.note = snap.woodPressure <= 0          ? "当前无木材压力"
+                  : !needsWoodcutter             ? "伐木人力已满足当前规划需求"
+                  : !snap.canReassignToWoodcutter ? "据点内暂无可转职的非元老空手人口"
+                                                  : "木材缺口催单：将新增人口转职为伐木工";
+        candidates.push_back(c);
+    }
+    // 6) AssignMiner：有铁矿压力（手动催铁）且据点内有可转职空闲新增人口。
+    {
+        KingdomCandidate c;
+        c.action = KingdomActionKind::AssignMiner;
+        const bool needsMiner = snap.ironPressure > 0 && snap.minerCount < 3;
+        c.feasible = snap.canReassignToMiner && needsMiner;
+        c.terms = weigh(0.7, 0.5 * ironUrgency, 0.2, 0.0, weights);
+        c.note = snap.ironPressure <= 0     ? "当前无铁矿压力"
+                  : !needsMiner             ? "矿工人数已足够"
+                  : !snap.canReassignToMiner ? "据点内暂无可转职的非元老空手人口"
+                                             : "铁矿缺口催单：将新增人口转职为矿工";
         candidates.push_back(c);
     }
     return candidates;
@@ -449,22 +473,25 @@ KingdomActionKind Kingdom::decideEconomy(std::uint64_t tick, const KingdomEconom
         if (shouldSwitch(holdScore, best->total(), kcfg.kingdomSwitchMargin)) {
             chosen = best->action;
             switch (chosen) {
-                case KingdomActionKind::PlanFarm: reason = "奖励不足：自主立项 3x3 农场"; break;
-                case KingdomActionKind::RecruitBuilder:
-                    reason = "有农场待建却无工匠：自主招募工匠";
+                case KingdomActionKind::PlanFarm: reason = "粮食压力上升：自主规划 3x3 农场"; break;
+                case KingdomActionKind::AssignFarmer:
+                    reason = "有完工农场缺农民：转职新增人口为农民";
                     break;
-                case KingdomActionKind::RecruitFarmer:
-                    reason = "有农场缺农民：自主招募农民";
+                case KingdomActionKind::AssignBuilder:
+                    reason = "多工地并发施工：转职新增人口为工匠";
                     break;
-                case KingdomActionKind::RecruitHunter:
-                    reason = "粮食缺口紧迫：自主招募猎人";
+                case KingdomActionKind::AssignWoodcutter:
+                    reason = "木材缺口催单：转职新增人口为伐木工";
+                    break;
+                case KingdomActionKind::AssignMiner:
+                    reason = "铁矿缺口催单：转职新增人口为矿工";
                     break;
                 case KingdomActionKind::Hold: break;
             }
             if (chosen == KingdomActionKind::PlanFarm) {
                 ++economyPlanCount_;
             } else {
-                ++economyRecruitCount_;
+                ++economyReassignCount_;
             }
         } else {
             reason = "挑战者优势不足切换余量：保持现状";
@@ -596,11 +623,13 @@ void Kingdom::mixInto(Fingerprint& fp) const {
     fp.mix(autoWoodPressure_);
     fp.mix(pressureMax_);
     fp.mix(farmPressureFloor_);
-    // Round 3：自主经济全部行为状态（决策冷却/历史计数）进指纹；决策账本仅观测不进指纹。
+    // 自主演化经济全部行为状态（决策冷却/增口时钟/历史计数）进指纹；决策账本仅观测不进指纹。
     fp.mix(decisionCooldown_);
+    fp.mix(populationGrowthCountdown_);
+    fp.mix(populationGrowthCount_);
     fp.mix(economyDecisionCount_);
     fp.mix(economyPlanCount_);
-    fp.mix(economyRecruitCount_);
+    fp.mix(economyReassignCount_);
 
     // v4：两路肉压与每一条上行上报的每个字段都进指纹（std::map 按 residentId 升序，确定性）。
     fp.mix(manualMeatPressure_);

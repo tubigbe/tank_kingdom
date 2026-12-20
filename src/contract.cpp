@@ -11,9 +11,10 @@ const char* kingdomActionName(KingdomActionKind action) {
     switch (action) {
         case KingdomActionKind::Hold: return "Hold [维持]";
         case KingdomActionKind::PlanFarm: return "PlanFarm [规划农场]";
-        case KingdomActionKind::RecruitBuilder: return "RecruitBuilder [招募工匠]";
-        case KingdomActionKind::RecruitFarmer: return "RecruitFarmer [招募农民]";
-        case KingdomActionKind::RecruitHunter: return "RecruitHunter [招募猎人]";
+        case KingdomActionKind::AssignWoodcutter: return "AssignWoodcutter [转职伐木工]";
+        case KingdomActionKind::AssignBuilder: return "AssignBuilder [转职工匠]";
+        case KingdomActionKind::AssignFarmer: return "AssignFarmer [转职农民]";
+        case KingdomActionKind::AssignMiner: return "AssignMiner [转职矿工]";
     }
     return "?";
 }

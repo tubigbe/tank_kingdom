@@ -16,7 +16,8 @@
 // v4 Stage 2 Round 1 的动态注意力 B2：
 //   * 自身需求与血量采用线性归一化 normalizeInverse（不再三次方压弯）；
 //   * 有效 α = alpha * (1 - alphaGroupSuppression * groupUrgency)，群体催单越急，
-//     个体分给自身的注意力越少（满压时 alpha=1.5 -> 有效 0.60）；
+//     个体分给自身的注意力越少（R7：alpha=3.20, lambda=0.20；待命/半压/满压
+//     有效 α = 3.20 / 2.88 / 2.56，保留单调压制梯度）；
 //   * 群体下发的 β 有效值 = DecisionConfig::beta * GroupOrder::weight。
 // 非免疫职业的 Work 另受“精确物理往返饱食门控”约束（见 resident.cpp）。
 // ============================================================================
@@ -90,9 +91,9 @@ struct ResourceConfig {
     // 开局稳定；树被砍掉、动物被击杀后才出现自然缺口，由定时刷新慢慢补回。
     std::array<ResourceSpeciesConfig, kResourceSpeciesSlots> species{{
         /* Tree    */ {12, 12, 120, 3},
-        /* Cow     */ {3, 3, 240, 4},
-        /* Sheep   */ {4, 4, 180, 3},
-        /* Chicken */ {5, 5, 150, 2},
+        /* Cow     */ {5, 5, 80, 3},     // R7：90 -> 80，前期建仓补肉余量
+        /* Sheep   */ {6, 6, 65, 3},     // R7：75 -> 65
+        /* Chicken */ {7, 7, 55, 2},     // R7：60 -> 55
     }};
 
     const ResourceSpeciesConfig& of(int typeIndex) const {
@@ -113,8 +114,8 @@ struct BuildingConfig {
     int farmHeight = 3;          // 农场地块高（硬约束 3）
     int farmWoodCost = 6;        // 开工一座农场消耗的木材数（⑥-1b 原子扣木）
     int farmBuildTicks = 20;     // 工匠在工地读条施工总 tick（每 tick 推进 1 点进度）
-    int wheatGrowTicks = 90;     // 小麦从播种到成熟的生长 tick（⑥-5 tickCrops）
-    int wheatYieldPerTile = 2;   // 单格成熟小麦收获量（9 格满收 18 小麦）
+    int wheatGrowTicks = 55;     // 小麦从播种到成熟的生长 tick（⑥-5 tickCrops）
+    int wheatYieldPerTile = 3;   // 单格成熟小麦收获量（9 格满收 27 小麦；R7：4 -> 3 收敛过度囤麦）
 };
 
 // ---------------------------------------------------------------------------
@@ -123,7 +124,7 @@ struct BuildingConfig {
 // hp / satiety / armor 是 α 项以后要用的状态量，现在挂常量、不参与决策。
 // 角色（ResidentRole）决定攻击力与背负上限：
 //   伐木工：attack=0, 背 1 木材；砍伐耗时来自 ResourceInfo(Tree)=6。
-//   猎人  ：attack=10（唯一有攻击力），攻速 4 tick/刀，背 3 块肉（一次一整只）。
+//   猎人  ：attack=15（唯一有攻击力），攻速 2 tick/刀，背 6 块肉（匹配牛掉 6 肉）。
 //   矿工  ：attack=0, 背 3 铁矿，读条 10 tick/趟。
 // 地形移动基础间隔 moveIntervalTicks=2：平地 2 tick/格，水里代价 2 -> 4 tick/格。
 // ---------------------------------------------------------------------------
@@ -135,9 +136,9 @@ struct ResidentConfig {
     int moveIntervalTicks = 2;  // 在普通地面走一格的基础间隔（tick）
     int carryCapacity = 1;      // 伐木工一次能背的木材数
 
-    int hunterAttack = 10;             // 猎人每刀伤害（牛30->3刀，羊20->2刀，鸡10->1刀）
-    int hunterAttackIntervalTicks = 4; // 猎人攻击间隔（tick）
-    int hunterCarryCapacity = 3;       // 猎人负重上限 >= 牛一次掉落的 3 块肉
+    int hunterAttack = 15;             // 猎人每刀伤害（牛30->2刀，羊20->2刀，鸡10->1刀）
+    int hunterAttackIntervalTicks = 2; // 猎人攻击间隔（tick）
+    int hunterCarryCapacity = 6;       // 猎人负重上限 >= 牛一次掉落的 6 块肉
 
     int minerMineTicks = 10;    // 矿工在矿脉相邻格读条多少 tick 挖一次
     int minerCarryCapacity = 3; // 矿工一趟背 3 铁矿
@@ -146,16 +147,16 @@ struct ResidentConfig {
     // 小麦每份恢复的饱食度（硬约束 +3；肉基础 +5、猎人 2x=+10）。
     // 吃粮优先级由 ⑥-2 按职业决定：猎人优先肉，非猎人优先小麦，无首选再吃另一种。
     int wheatSatietyRestore = 3;    // 每份小麦恢复 +3 饱食度（全员一致）
-    int farmerSowTicks = 2;         // 农民单格播种读条 tick
-    int farmerHarvestTicks = 2;     // 农民单格收获读条 tick
-    int farmerCarryCapacity = 6;    // 农民单趟最多背 6 小麦回据点交货
+    int farmerSowTicks = 1;         // 农民单格播种读条 tick
+    int farmerHarvestTicks = 1;     // 农民单格收获读条 tick
+    int farmerCarryCapacity = 12;   // 农民单趟最多背 12 小麦（3 格收成）回据点交货
 
     // ---- v4 生理三态（Healthy / Weakened / Starving）+ 饱食消耗 / 猎人特质 / 吃生肉 / Rest 回血 ----
     // 饱食度按“消耗点”累计：只有据点内 Idle 按 satietyDrainIdle(1) 累加（1×），
     // 其余所有状态与位置（Work/Return/Rest、任何据点外）一律 satietyDrainWork(3)（3×）。
-    // 每累计满 satietyCostPerPoint(15) 点扣 1 点 satiety_：故 Idle 15 tick 掉 1 点，
-    // 工作/野外 5 tick 掉 1 点。
-    int satietyCostPerPoint = 15;  // 满多少消耗点扣 1 点饱食度
+    // 每累计满 satietyCostPerPoint(36) 点扣 1 点 satiety_：故 Idle 36 tick 掉 1 点，
+    // 工作/野外 12 tick 掉 1 点（严格 3x 比例不变）。
+    int satietyCostPerPoint = 36;  // 满多少消耗点扣 1 点饱食度
     int satietyDrainIdle = 1;      // 据点内 Idle 每 tick 累加的消耗点（1×）
     int satietyDrainWork = 3;      // 其余状态/位置每 tick 累加的消耗点（3×）
 
@@ -196,12 +197,15 @@ struct ResidentConfig {
 // heldOrder_ 只在个体踏入 10×10 据点范围内时同步；野外沿用出门前的旧令。
 // ---------------------------------------------------------------------------
 struct DecisionConfig {
-    double alpha = 1.5;  // 自身需求的基础权重（动态注意力 B2）
+    double alpha = 3.20; // 自身需求的基础权重（动态注意力 B2；R7：1.5 -> 3.20）
     double beta = 1.0;   // 群体任务的基准权重
     double gamma = 0.0;  // 环境 —— 关闭
     double delta = 0.0;  // 代价（距离） —— 关闭
 
-    double alphaGroupSuppression = 0.60;  // λ：动态注意力压制系数（按群体催单紧迫度压低有效 α）
+    // R7 标定 λ=0.20（旧 0.60）：满压只压制 20% -> 有效 α=2.56，仍保留
+    // 待命 3.20 > 半压 2.88 > 满压 2.56 的单调梯度；满压据点内有粮时
+    // Rest 自身分足以压过 Work(0.85)，让工人主动吃饭而不是硬扛到门控拒绝。
+    double alphaGroupSuppression = 0.20;  // λ：动态注意力压制系数（按群体催单紧迫度压低有效 α）
 
     double switchMargin = 1.15;  // 迟滞：切换余量（无承诺期，当前不可行立即切换）
 };
@@ -230,13 +234,11 @@ struct KingdomConfig {
     int ironBatchSize = 9;   // 每批铁矿目标数 / 铁压力参考缺口
     int baseWidth = kDefaultBaseWidth;
     int baseHeight = kDefaultBaseHeight;
-    int woodcutterCount = 2;  // 开局伐木工数
-    int hunterCount = 1;      // 开局猎人数
+    // 初始 4 位创世元老（终身锁职，不可转职）：1 伐木工 + 1 工匠（开局待命）+ 1 猎人（开局限定，永不新增）+ 1 矿工。
+    int woodcutterCount = 1;  // 开局伐木工数
+    int hunterCount = 1;      // 开局猎人数（特殊职业：全游戏仅开局存在，永不分配给新增人口）
     int minerCount = 1;       // 开局矿工数
-
-    // ---- Round 2：新职业默认 0 人，保持既有 4 人默认场景零破坏 ----
-    // 通过 CLI --builders N / --farmers N 或测试配置启用；自主编组留待 R3/R4。
-    int builderCount = 0;     // 开局工匠数（默认 0）
+    int builderCount = 1;     // 开局工匠数（默认 1，开局无工地时待命，有农场即开工）
     int farmerCount = 0;      // 开局农民数（默认 0）
 
     // 已完工农场存在待播种/待收获格时，farmPressure 至少保持该基线（让农民主动耕作）；
@@ -250,13 +252,13 @@ struct KingdomConfig {
     int hungerReportThreshold = 80;  // 上报 satiety <= 80 视为饥饿
     int hungerTargetSatiety = 90;    // 每位饥饿居民的目标饱食度（估算补肉块数）
 
-    // ---- Round 3：选项 B 王国层自主经济（默认关闭，既有场景零行为变化）----
-    // 唯一奖励函数 = 纯饱食度健康 + 全员地图边界往返粮食储备覆盖度（零闲置/过建惩罚）。
-    // 默认 autonomousEconomy=false；CLI --auto-economy 或测试显式开启。
+    // ---- 自主演化经济（--auto-economy；默认关闭，保持手工/旧回归场景可控）----
+    // 取消王国花粮主动招募，改为固定周期外生人口增长（不管是否挨饿都照涨），
+    // 初始 4 元老锁职、猎人永不新增，所有新增人口按王国需求在据点内随时动态转职。
     bool autonomousEconomy = false;
     int boundaryDetourPercent = 130;     // 边界往返地形/河流绕行等效系数（130 = 1.30x）
     int kingdomDecisionIntervalTicks = 30;  // 自主经济两次完整决策间的冷却 tick
-    int recruitFoodSatietyCost = 30;     // 招募 1 名新居民的等效粮食饱食成本（10 麦=30 / 6 肉=30）
+    int populationGrowthIntervalTicks = 100;  // 外生固定周期人口增长间隔（每 100 tick 必涨 1 人，挨饿照涨）
     int maxResidentsCap = 48;            // 防 OOM 工程硬上限（非奖励惩罚项）
     int maxFarmsCap = 10;                // 防 OOM 工程硬上限（非奖励惩罚项）
     double kingdomSwitchMargin = 1.15;   // 复用 decision.h 迟滞余量（对 Hold 基准的切换门槛）

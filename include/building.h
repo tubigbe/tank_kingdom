@@ -148,10 +148,14 @@ public:
     // 农民 1 对 1 绑定：farmId 必须是存在的 Completed Farm；residentId!=0；
     // 农场未绑定他人且该农民未绑定其它农场（重复绑同一对幂等成功）。
     bool assignFarmer(std::uint64_t farmId, std::uint64_t residentId);
+    // 解除该农民与农场的 1 对 1 绑定（动态转职离开农民时调用）；未绑定返回 false。
+    bool unassignFarmer(std::uint64_t residentId);
     // 该农民绑定的农场 id；未绑定返回 0。
     [[nodiscard]] std::uint64_t findFarmByFarmer(std::uint64_t residentId) const;
     // 编号最小的未分配 Completed Farm；没有返回 0。
     [[nodiscard]] std::uint64_t findUnassignedCompletedFarm() const;
+    // 已绑定农民的完工农场数量。
+    [[nodiscard]] int assignedFarmerCount() const;
 
     // 所有 Planned 建筑所需木材之和（负数成本按 0）。
     [[nodiscard]] int plannedWoodRequired(const BuildingConfig& bcfg) const;

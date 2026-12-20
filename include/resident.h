@@ -105,7 +105,8 @@ class Resident {
 public:
     Resident() = default;
     Resident(const Vec2& spawn, const ResidentConfig& cfg,
-             ResidentRole role = ResidentRole::Woodcutter, std::uint64_t id = 1);
+             ResidentRole role = ResidentRole::Woodcutter, std::uint64_t id = 1,
+             bool roleLocked = false);
 
     // 统一地形移动代价：Floor=1, Water=2（半速）, Wall/Ore=0。
     [[nodiscard]] static int terrainMoveCost(Tile tile);
@@ -131,6 +132,7 @@ public:
     // --- 只读查询 ---
     std::uint64_t id() const { return id_; }
     ResidentRole role() const { return role_; }
+    bool isRoleLocked() const { return roleLocked_; }
     int attack() const { return attack_; }
     int attackCooldown() const { return attackCooldown_; }
     const Vec2& position() const { return position_; }
@@ -173,8 +175,16 @@ public:
     // 上行快照：仅在据点内由编排层交给 Kingdom::receiveReport。
     ResidentStatusReport makeStatusReport(const ResidentConfig& rcfg) const;
 
-    // Round 3：编排层在据点内新招募居民时可立即同步本职业当前群体令（与 decide 同步规则一致）。
+    // 编排层在据点内新人口落地或动态转职时立即同步本职业当前群体令（与 decide 同步规则一致）。
     void syncHeldOrder(const GroupOrder& order) { heldOrder_ = order; }
+
+    // 王国按需求为新增人口动态转职：
+    //   * roleLocked_（开局 4 元老）终身锁职，永远返回 false；
+    //   * newRole == Hunter（开局限定特殊职业）永远返回 false；
+    //   * 同职业或背负资源中（不丢货）返回 false；
+    //   * 成功时释放认领表与农民农场绑定、更新职业特质、清空旧目标（Rest 态保持休息，其余归 Idle）。
+    bool reassignRole(ResidentRole newRole, const ResidentConfig& rcfg, TargetClaimTable& claims,
+                      BuildingField* buildings = nullptr);
 
     CarryResource carryingType() const { return carryingType_; }
     int carryingAmount() const { return carryingAmount_; }
@@ -299,6 +309,7 @@ private:
     // ---------------- 状态（全部必须进指纹）----------------
     std::uint64_t id_ = 1;
     ResidentRole role_ = ResidentRole::Woodcutter;
+    bool roleLocked_ = false;  // 开局 4 位创世元老为 true（终身不可转职）；新增人口为 false
     int attack_ = 0;
     int attackCooldown_ = 0;
 

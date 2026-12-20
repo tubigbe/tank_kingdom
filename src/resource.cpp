@@ -14,13 +14,13 @@ namespace {
 
 // 资源总表：顺序必须与 ResourceType 一致。
 // Tree: hp=0 不可攻击，harvestTicks=6，产 1 Wood，静止。
-// Cow 30hp/3肉/16tick；Sheep 20hp/2肉/12tick；Chicken 10hp/1肉/8tick。
+// Cow 30hp/6肉/16tick；Sheep 20hp/4肉/12tick；Chicken 10hp/2肉/8tick。
 constexpr std::array<ResourceInfo, kResourceTypeCount> kResourceTable = {{
     // name       glyph  color               maxHp  yield  harvest  move
     {"Tree",      'T',   Color::Green,           0,     1,     6,      0},
-    {"Cow",       'C',   Color::Yellow,         30,     3,     0,     16},
-    {"Sheep",     'S',   Color::BrightWhite,    20,     2,     0,     12},
-    {"Chicken",   'k',   Color::BrightYellow,   10,     1,     0,      8},
+    {"Cow",       'C',   Color::Yellow,         30,     6,     0,     16},
+    {"Sheep",     'S',   Color::BrightWhite,    20,     4,     0,     12},
+    {"Chicken",   'k',   Color::BrightYellow,   10,     2,     0,      8},
 }};
 
 std::size_t indexOf(ResourceType type) { return static_cast<std::size_t>(type); }

@@ -255,6 +255,18 @@ bool BuildingField::assignFarmer(std::uint64_t farmId, std::uint64_t residentId)
     return true;
 }
 
+bool BuildingField::unassignFarmer(std::uint64_t residentId) {
+    if (residentId == 0) return false;
+    bool cleared = false;
+    for (Building& b : buildings_) {
+        if (b.assignedWorkerId == residentId) {
+            b.assignedWorkerId = 0;
+            cleared = true;
+        }
+    }
+    return cleared;
+}
+
 std::uint64_t BuildingField::findFarmByFarmer(std::uint64_t residentId) const {
     if (residentId == 0) return 0;
     for (const Building& b : buildings_) {
@@ -274,6 +286,17 @@ std::uint64_t BuildingField::findUnassignedCompletedFarm() const {
         }
     }
     return 0;
+}
+
+int BuildingField::assignedFarmerCount() const {
+    int count = 0;
+    for (const Building& b : buildings_) {
+        if (b.type == BuildingType::Farm && b.status == BuildingStatus::Completed &&
+            b.assignedWorkerId != 0) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 int BuildingField::plannedWoodRequired(const BuildingConfig& bcfg) const {

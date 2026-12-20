@@ -95,6 +95,7 @@ struct RenderState {
     int boundaryTargetRadius = 0;       // R_target = min(R_map_boundary, R_tank)
     int boundarySatietyRequired = 0;    // 单次边界往返精确饱食预算
     int economyCooldown = 0;            // 王国决策冷却剩余 tick
+    int populationGrowthCountdown = 0;  // 距离下次固定周期自然增口的剩余 tick
     bool hasEconomyDecision = false;    // 是否已有完整王国决策账本
     KingdomActionKind economyAction = KingdomActionKind::Hold;
     std::string economyReason;

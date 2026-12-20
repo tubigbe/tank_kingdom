@@ -150,23 +150,25 @@ struct ResidentStatusReport {
 };
 
 // ===========================================================================
-// 七、Round 3：王国层自主经济契约（选项 B：纯饱食度 + 地图边界往返保障）
+// 七、王国层自主演化经济契约（外生人口增长 + 压力驱动建农场 + 新增人口动态转职）
 // ---------------------------------------------------------------------------
 // 王国层只读快照由编排层在 ⑥-3 组装后传入；Kingdom 绝不 include resident.h /
 // building.h，也不读取野外个体或野生动物位置（双向禁止心灵感应）。
-// 王国层只输出 KingdomActionKind 申报；实际规划农场/扣粮招募由内核 ⑥ 权威落盘。
+// 王国层只输出 KingdomActionKind 申报；实际规划农场与据点内转职由内核 ⑥ 权威落盘。
+// 猎人是开局限定特殊职业：本枚举不包含任何分配/招募猎人的动作（非法状态不可表示）。
 // ===========================================================================
 enum class KingdomActionKind {
-    Hold,            // 维持现状（仅靠压力调度）
-    PlanFarm,        // 规划一座新 3x3 农场
-    RecruitBuilder,  // 招募 1 名工匠
-    RecruitFarmer,   // 招募 1 名农民
-    RecruitHunter,   // 招募 1 名猎人
+    Hold,              // 维持现状（仅靠压力调度）
+    PlanFarm,          // 规划一座新 3x3 农场
+    AssignWoodcutter,  // 调配/转职 1 名新增人口为伐木工
+    AssignBuilder,     // 调配/转职 1 名新增人口为工匠
+    AssignFarmer,      // 调配/转职 1 名新增人口为农民
+    AssignMiner,       // 调配/转职 1 名新增人口为矿工
 };
 
 const char* kingdomActionName(KingdomActionKind action);
 
-// 王国层自主经济只读快照：地图尺寸、库存、在编人数/职业计数、建筑计数与可用地块。
+// 王国层自主经济只读快照：地图尺寸、库存、在编人数/职业计数、建筑计数、压力与可转职性。
 struct KingdomEconomySnapshot {
     int mapWidth = 50;
     int mapHeight = 50;
@@ -174,12 +176,22 @@ struct KingdomEconomySnapshot {
     int currentMeat = 0;
     int currentWheat = 0;
     int totalResidents = 0;
+    int woodcutterCount = 0;
     int hunterCount = 0;
-    int farmerCount = 0;
+    int minerCount = 0;
     int builderCount = 0;
+    int farmerCount = 0;
     int plannedFarms = 0;
     int buildingFarms = 0;
     int completedFarms = 0;
+    int boundFarmers = 0;              // 已绑定完工农场的农民数
+    int woodPressure = 0;              // 当前木材压力（0..100）
+    int ironPressure = 0;              // 当前铁矿压力（0..100）
+    int buildPressure = 0;             // 当前建造压力（0..100）
+    bool canReassignToWoodcutter = false;
+    bool canReassignToBuilder = false;
+    bool canReassignToFarmer = false;
+    bool canReassignToMiner = false;
     bool hasAvailableFarmSite = false;
     bool hasAvailableSpawnTile = false;
 };
