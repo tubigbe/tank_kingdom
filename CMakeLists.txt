@@ -85,3 +85,38 @@ add_custom_command(TARGET verify POST_BUILD
             "$<TARGET_FILE:verify>" "${CMAKE_BINARY_DIR}/verify.exe"
     COMMENT "Copying verify.exe to ${CMAKE_BINARY_DIR}/verify.exe"
 )
+
+# ---------------------------------------------------------------------------
+# 无头高速多场景平衡性仿真基准（Round 4/5）
+#   cmake --build build --target sim_bench
+#   ./build/bin/sim_bench --out <jsonPath>   写 UTF-8 基线 JSON 并打印汇总表
+#   ./build/sim_bench                        构建根目录同步副本（同 verify 约定）
+# 纯基线测量工具：只读 include/config.h 的默认参数，不修改任何游戏默认平衡数值。
+# 与 verify 一样显式列出全部 src/*.cpp（不链接 main.cpp；七段同步钟在 sim_bench.cpp 内复刻）。
+# ---------------------------------------------------------------------------
+add_executable(sim_bench EXCLUDE_FROM_ALL
+    tools/sim_bench.cpp
+    src/building.cpp
+    src/contract.cpp
+    src/map.cpp
+    src/resource.cpp
+    src/claim.cpp
+    src/decision.cpp
+    src/kingdom.cpp
+    src/group.cpp
+    src/resident.cpp
+    src/fingerprint.cpp
+    src/input.cpp
+    src/renderer.cpp
+    src/terminal.cpp
+)
+target_include_directories(sim_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(sim_bench PRIVATE ${TK_WARNINGS})
+set_target_properties(sim_bench PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)
+add_custom_command(TARGET sim_bench POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:sim_bench>" "${CMAKE_BINARY_DIR}/sim_bench.exe"
+    COMMENT "Copying sim_bench.exe to ${CMAKE_BINARY_DIR}/sim_bench.exe"
+)
