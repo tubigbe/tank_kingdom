@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "building.h"
-#include "group.h"
 #include "kingdom_base.h"
 #include "map.h"
 #include "resident.h"
@@ -80,7 +79,6 @@ public:
         }
     }
 
-    int visible() const { return visible_; }
     std::string take() { return std::move(buf_); }
 
 private:
@@ -215,7 +213,7 @@ Color residentConditionColor(const Resident& r) {
 }
 
 // ---------------------------------------------------------------------------
-// 单格绘制：居民 > 资源 > 据点标记 > 地形。每格恰好 2 列。
+// 单格绘制优先级：居民 > 建筑/农场 > 资源 > 据点标记 > 地形。每格恰好 2 列。
 // ---------------------------------------------------------------------------
 void appendCell(FrameBuilder& fb, const RenderState& state, const Vec2& p) {
     const GameMap& map = *state.map;
@@ -463,10 +461,87 @@ const char* economyActionShort(KingdomActionKind action) {
     return "?";
 }
 
+// 以下展示片段在紧凑右栏与旧版右栏中逐字节一致，统一实现避免两套布局漂移。
+void addHeaderLines(std::vector<PanelLine>& lines, const RenderState& state) {
+    addLine(lines, "TANK KINGDOM | 王国观测台", Color::BrightCyan);
+    std::string line = "Tick " + std::to_string(static_cast<unsigned long long>(state.tick));
+    line += " | 倍速 " + formatSpeed(state.speedMultiplier) + "x";
+    line += state.paused ? " | 已暂停" : " | 运行中";
+    addLine(lines, line, state.paused ? Color::BrightMagenta : Color::BrightGreen);
+    addLine(lines, "种子 " + std::to_string(state.seed) + " | 指纹 " +
+                       (state.fingerprint.empty() ? std::string("-") : state.fingerprint),
+            Color::BrightWhite);
+    addLine(lines, separatorText(), Color::BrightBlack);
+}
+
+void addEcologyLines(std::vector<PanelLine>& lines, const RenderState& state) {
+    addLine(lines, "[世界生态] 自然数/自然上限 | 铁矿脉", Color::BrightGreen);
+    addLine(lines, padRight(speciesCell(state, 0), 25) + " | " + speciesCell(state, 1), Color::Green);
+    addLine(lines, padRight(speciesCell(state, 2), 25) + " | " + speciesCell(state, 3), Color::Green);
+    if (state.map != nullptr) {
+        addLine(lines, "铁矿脉 " + toText(state.map->oreTileCount()) + " 格 | 总储量 " +
+                           toText(state.map->totalOreReserve()) + " | 每次 " +
+                           toText(state.map->oreYieldPerMine()) + " 铁矿",
+                Color::BrightMagenta);
+    } else {
+        addLine(lines, "铁矿脉 - 格 | 总储量 -", Color::BrightBlack);
+    }
+    addLine(lines, separatorText(), Color::BrightBlack);
+}
+
+void addMessageAndHintLines(std::vector<PanelLine>& lines, const RenderState& state) {
+    addWrappedSection(lines, "[事件消息] ",
+                      state.message.empty() ? std::string("...") : state.message,
+                      Color::BrightWhite);
+    addWrappedSection(
+        lines, "[按键提示] ",
+        state.hint.empty()
+            ? std::string("1木材 2肉类 3铁矿 | 0/S停工 | [ ] 变速0.5x | SPACE 暂停 | R 重开 | Q 退出")
+            : state.hint,
+        Color::BrightBlack);
+}
+
+const Candidate* observedCandidate(const Resident& observed, const DecisionRecord& rec) {
+    for (const Candidate& c : observed.lastCandidates()) {
+        if (c.state == rec.to) return &c;
+    }
+    return rec.top.empty() ? nullptr : &rec.top.front();
+}
+
+void addScoreTermsLines(std::vector<PanelLine>& lines, const ScoreTerms& t) {
+    addLine(lines, "四项 自身 " + formatScore(t.self) + " | 群体 " + formatScore(t.group) +
+                       " | 环境 " + formatScore(t.env),
+            Color::BrightWhite);
+    addLine(lines, "     代价 " + formatScore(t.cost) + " | 总分 " + formatScore(t.total()),
+            Color::BrightWhite);
+}
+
+// 边框/标题栏只依赖 FrameBuilder 的显示宽度账本，左栏、右栏与小终端降级共用。
+void putHorizontalBorder(FrameBuilder& fb, int innerWidth) {
+    fb.color(Color::BrightBlack);
+    fb.put('+');
+    fb.put(repeat('-', innerWidth));
+    fb.put('+');
+    fb.newline();
+}
+
+void putPanelTitle(FrameBuilder& fb, std::string_view title, int totalWidth) {
+    const int titleW = terminal::displayWidth(title);
+    // "+- " (3) + title + " " (1) + '-'*n + "+" (1) = totalWidth
+    fb.color(Color::BrightCyan);
+    fb.put("+- ");
+    fb.put(title);
+    fb.put(' ');
+    fb.color(Color::BrightBlack);
+    fb.put(repeat('-', std::max(0, totalWidth - 5 - titleW)));
+    fb.color(Color::BrightCyan);
+    fb.put('+');
+    fb.newline();
+}
+
 std::vector<PanelLine> buildCompactContent(const RenderState& state) {
     std::vector<PanelLine> lines;
     lines.reserve(50);
-    const Color header = Color::BrightCyan;
     const Color section = Color::BrightBlue;
     const Color sepColor = Color::BrightBlack;
     const auto sep = [&]() { addLine(lines, separatorText(), sepColor); };
@@ -479,17 +554,7 @@ std::vector<PanelLine> buildCompactContent(const RenderState& state) {
     const int fp = state.demand != nullptr ? state.demand->farmPressure : 0;
 
     // ---- 固定头部 32 行 ----
-    addLine(lines, "TANK KINGDOM | 王国观测台", header);                                                    // 1
-    {
-        std::string line = "Tick " + std::to_string(static_cast<unsigned long long>(state.tick));
-        line += " | 倍速 " + formatSpeed(state.speedMultiplier) + "x";
-        line += state.paused ? " | 已暂停" : " | 运行中";
-        addLine(lines, line, state.paused ? Color::BrightMagenta : Color::BrightGreen);                     // 2
-    }
-    addLine(lines, "种子 " + std::to_string(state.seed) + " | 指纹 " +
-                       (state.fingerprint.empty() ? std::string("-") : state.fingerprint),
-            Color::BrightWhite);                                                                           // 3
-    sep();                                                                                                  // 4
+    addHeaderLines(lines, state);
     addLine(lines, "[王国库存] 木/肉/铁/麦/农场", section);                                                   // 5
     addLine(lines, "木材 库存 " + toText(state.wood) + " | 目标 " + toText(state.targetWood) + " | 缺口 " +
                        toText(state.woodDeficit),
@@ -525,18 +590,7 @@ std::vector<PanelLine> buildCompactContent(const RenderState& state) {
         addLine(lines, "据点 - | 农场 规0 施0 完0", Color::BrightBlack);                                       // 12
     }
     sep();                                                                                                  // 13
-    addLine(lines, "[世界生态] 自然数/自然上限 | 铁矿脉", Color::BrightGreen);                                // 14
-    addLine(lines, padRight(speciesCell(state, 0), 25) + " | " + speciesCell(state, 1), Color::Green);       // 15
-    addLine(lines, padRight(speciesCell(state, 2), 25) + " | " + speciesCell(state, 3), Color::Green);       // 16
-    if (state.map != nullptr) {
-        addLine(lines, "铁矿脉 " + toText(state.map->oreTileCount()) + " 格 | 总储量 " +
-                           toText(state.map->totalOreReserve()) + " | 每次 " +
-                           toText(state.map->oreYieldPerMine()) + " 铁矿",
-                Color::BrightMagenta);                                                                     // 17
-    } else {
-        addLine(lines, "铁矿脉 - 格 | 总储量 -", Color::BrightBlack);                                      // 17
-    }
-    sep();                                                                                                  // 18
+    addEcologyLines(lines, state);
     addLine(lines, "[第一层 王国 -> 群体]", section);                                                       // 19
     addLine(lines, "木材: 压力 " + toText(wp) + " (手" + toText(state.manualWoodPressure) + "+自" +
                        toText(state.autoWoodPressure) + ") | 缺口 " + toText(state.woodDeficit) + "/" +
@@ -650,11 +704,7 @@ std::vector<PanelLine> buildCompactContent(const RenderState& state) {
         state.residents[0].lastDecision().has_value()) {
         const Resident& observed = state.residents[0];
         const DecisionRecord& rec = *observed.lastDecision();
-        const Candidate* chosen = nullptr;
-        for (const Candidate& c : observed.lastCandidates()) {
-            if (c.state == rec.to) { chosen = &c; break; }
-        }
-        if (chosen == nullptr && !rec.top.empty()) chosen = &rec.top.front();
+        const Candidate* chosen = observedCandidate(observed, rec);
         const double total = chosen != nullptr ? chosen->total() : 0.0;
         addLine(lines, std::string("主观测 #1: ") + residentStateName(rec.to) + " " + formatScore(total) +
                            (rec.switched ? " [换]" : " [保持]"),
@@ -662,12 +712,7 @@ std::vector<PanelLine> buildCompactContent(const RenderState& state) {
         addLine(lines, std::string("理由: ") + (rec.reason != nullptr ? rec.reason : ""),
                 Color::BrightBlack);                                                                       // 43
         if (chosen != nullptr) {
-            const ScoreTerms& t = chosen->terms;
-            addLine(lines, "四项 自身 " + formatScore(t.self) + " | 群体 " + formatScore(t.group) +
-                               " | 环境 " + formatScore(t.env),
-                    Color::BrightWhite);                                                               // 44
-            addLine(lines, "     代价 " + formatScore(t.cost) + " | 总分 " + formatScore(t.total()),
-                    Color::BrightWhite);                                                               // 45
+            addScoreTermsLines(lines, chosen->terms);
         } else {
             addLine(lines, "四项 自身 - | 群体 - | 环境 - | 代价 -", Color::BrightBlack);                   // 44
             addLine(lines, "     代价 - | 总分 -", Color::BrightBlack);                                    // 45
@@ -689,20 +734,12 @@ std::vector<PanelLine> buildCompactContent(const RenderState& state) {
         addLine(lines, "     代价 - | 总分 - | Top3 [尚无候选]", Color::BrightBlack);                       // 45
         addLine(lines, "Top3 [尚无候选]", Color::BrightBlack);                                            // 46
     }
-    addWrappedSection(lines, "[事件消息] ",
-                      state.message.empty() ? std::string("...") : state.message,
-                      Color::BrightWhite);                                                                 // 47-48
-    addWrappedSection(
-        lines, "[按键提示] ",
-        state.hint.empty()
-            ? std::string("1木材 2肉类 3铁矿 | 0/S停工 | [ ] 变速0.5x | SPACE 暂停 | R 重开 | Q 退出")
-            : state.hint,
-        Color::BrightBlack);                                                                               // 49-50
+    addMessageAndHintLines(lines, state);
     return lines;
 }
 
 std::vector<PanelLine> buildRightContent(const RenderState& state) {
-    // Round 2：居民 >4 或存在建筑/小麦时切紧凑摘要右栏；旧四职业无农业场景保持下方旧版 50 行布局。
+    // Round 2：居民 >4、存在建筑/小麦事件或开启自主经济时切紧凑摘要右栏；无农业旧场景保持下方旧版 50 行布局。
     // （旧版仅在肉类库存行尾追加 “ | 小麦 0”、据点行尾追加 “ | 农场 0”，所有旧子串断言不变。）
     const bool hasAgriculture =
         state.buildings != nullptr &&
@@ -712,22 +749,11 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
     std::vector<PanelLine> lines;
     lines.reserve(50);
 
-    const Color header = Color::BrightCyan;
     const Color section = Color::BrightBlue;
     const Color sepColor = Color::BrightBlack;
 
     // 1-3 标题 / Tick / 倍速 / 暂停 / 种子 / 指纹
-    addLine(lines, "TANK KINGDOM | 王国观测台", header);
-    {
-        std::string line = "Tick " + std::to_string(static_cast<unsigned long long>(state.tick));
-        line += " | 倍速 " + formatSpeed(state.speedMultiplier) + "x";
-        line += state.paused ? " | 已暂停" : " | 运行中";
-        addLine(lines, line, state.paused ? Color::BrightMagenta : Color::BrightGreen);
-    }
-    addLine(lines, "种子 " + std::to_string(state.seed) + " | 指纹 " +
-                       (state.fingerprint.empty() ? std::string("-") : state.fingerprint),
-            Color::BrightWhite);
-    addLine(lines, separatorText(), sepColor);
+    addHeaderLines(lines, state);
 
     // 5-12 三资源库存/目标/缺口/压力条 + 10x10 据点
     addLine(lines, "[王国库存] 木/肉/铁", section);
@@ -750,18 +776,7 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
     addLine(lines, separatorText(), sepColor);
 
     // 14-17 世界生态 + 铁矿脉储量
-    addLine(lines, "[世界生态] 自然数/自然上限 | 铁矿脉", Color::BrightGreen);
-    addLine(lines, padRight(speciesCell(state, 0), 25) + " | " + speciesCell(state, 1), Color::Green);
-    addLine(lines, padRight(speciesCell(state, 2), 25) + " | " + speciesCell(state, 3), Color::Green);
-    if (state.map != nullptr) {
-        addLine(lines, "铁矿脉 " + toText(state.map->oreTileCount()) + " 格 | 总储量 " +
-                           toText(state.map->totalOreReserve()) + " | 每次 " +
-                           toText(state.map->oreYieldPerMine()) + " 铁矿",
-                Color::BrightMagenta);
-    } else {
-        addLine(lines, "铁矿脉 - 格 | 总储量 -", Color::BrightBlack);
-    }
-    addLine(lines, separatorText(), sepColor);
+    addEcologyLines(lines, state);
 
     // 19-23 第一层：王国 -> 群体
     addLine(lines, "[第一层 王国 -> 群体]", section);
@@ -838,14 +853,7 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
         state.residents[0].lastDecision().has_value()) {
         const Resident& observed = state.residents[0];
         const DecisionRecord& rec = *observed.lastDecision();
-        const Candidate* chosen = nullptr;
-        for (const Candidate& c : observed.lastCandidates()) {
-            if (c.state == rec.to) {
-                chosen = &c;
-                break;
-            }
-        }
-        if (chosen == nullptr && !rec.top.empty()) chosen = &rec.top.front();
+        const Candidate* chosen = observedCandidate(observed, rec);
 
         const double total = chosen != nullptr ? chosen->total() : 0.0;
         addLine(lines, std::string("主观测 #1: ") + residentStateName(rec.to) + " " +
@@ -854,12 +862,7 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
         addLine(lines, std::string("理由: ") + (rec.reason != nullptr ? rec.reason : ""),
                 Color::BrightBlack);
         if (chosen != nullptr) {
-            const ScoreTerms& t = chosen->terms;
-            addLine(lines, "四项 自身 " + formatScore(t.self) + " | 群体 " + formatScore(t.group) +
-                               " | 环境 " + formatScore(t.env),
-                    Color::BrightWhite);
-            addLine(lines, "     代价 " + formatScore(t.cost) + " | 总分 " + formatScore(t.total()),
-                    Color::BrightWhite);
+            addScoreTermsLines(lines, chosen->terms);
         } else {
             addLine(lines, "四项 自身 - | 群体 - | 环境 - | 代价 -", Color::BrightBlack);
         }
@@ -881,15 +884,7 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
     }
 
     // 47-50 事件消息（2 行） + 按键提示（2 行）：前缀与正文同一行，严格收在 50 行内。
-    addWrappedSection(lines, "[事件消息] ",
-                      state.message.empty() ? std::string("...") : state.message,
-                      Color::BrightWhite);
-    addWrappedSection(
-        lines, "[按键提示] ",
-        state.hint.empty()
-            ? std::string("1木材 2肉类 3铁矿 | 0/S停工 | [ ] 变速0.5x | SPACE 暂停 | R 重开 | Q 退出")
-            : state.hint,
-        Color::BrightBlack);
+    addMessageAndHintLines(lines, state);
     return lines;
 }
 
@@ -908,17 +903,16 @@ void Renderer::resize(int termColumns, int termRows) {
     termCols_ = termColumns;
     termRows_ = termRows;
 
+    // --view 固定视口与严格全图都把配置视口夹到合法范围；显式视口不受终端尺寸门控。
+    viewW_ = std::clamp(preferred_.width, kMinViewW, kMaxViewDim);
+    viewH_ = std::clamp(preferred_.height, kMinViewH, kMaxViewDim);
     if (explicitViewport_) {
         // --view WxH：按指定固定视口渲染，不受当前终端门控；仍不跟随 NPC。
         tooSmall_ = false;
-        viewW_ = std::clamp(preferred_.width, kMinViewW, kMaxViewDim);
-        viewH_ = std::clamp(preferred_.height, kMinViewH, kMaxViewDim);
         return;
     }
 
     // 严格全图：视口永远是完整地图尺寸，只判断终端装不装得下。
-    viewW_ = std::clamp(preferred_.width, kMinViewW, kMaxViewDim);
-    viewH_ = std::clamp(preferred_.height, kMinViewH, kMaxViewDim);
     tooSmall_ = termColumns < requiredWidth() || termRows < requiredHeight();
 }
 
@@ -946,13 +940,6 @@ Vec2 Renderer::computeOrigin(const RenderState& state) const {
 
 std::string Renderer::composeSmallTerminal() const {
     FrameBuilder fb(useColor_, 1024);
-    auto border = [&]() {
-        fb.color(Color::BrightBlack);
-        fb.put('+');
-        fb.put(repeat('-', kHintWidth - 2));
-        fb.put('+');
-        fb.newline();
-    };
     auto row = [&](const std::string& text, Color color) {
         fb.color(Color::BrightBlack);
         fb.put('|');
@@ -964,42 +951,27 @@ std::string Renderer::composeSmallTerminal() const {
         fb.newline();
     };
 
-    border();
+    putHorizontalBorder(fb, kHintWidth - 2);
     row(" 终端窗口太小: 无法显示严格全图", Color::BrightRed);
     row(" 当前终端: " + toText(termCols_) + " 列 x " + toText(termRows_) + " 行", Color::BrightWhite);
     row(" 所需最小: " + toText(requiredWidth()) + " 列 x " + toText(requiredHeight()) + " 行",
         Color::BrightYellow);
     row(" 请拉大窗口或调小终端字号", Color::BrightWhite);
     row(" 调试可显式传 --view WxH 指定视口", Color::BrightBlack);
-    border();
+    putHorizontalBorder(fb, kHintWidth - 2);
     return fb.take();
 }
 
 std::string Renderer::compose(const RenderState& state) const {
     if (tooSmall_) return composeSmallTerminal();
     if (state.map == nullptr) return std::string();
-
     // ======================= 左栏：完整地图 / 固定视口 =======================
     const int leftInner = viewW_ * kCellWidth;
     const int leftWidth = leftInner + 2;
     std::vector<std::string> leftLines;
     {
         FrameBuilder fb(useColor_, static_cast<std::size_t>(leftWidth * (viewH_ + 2) + 512));
-        const std::string title =
-            clipToWidth(state.title.empty() ? std::string_view("TANK KINGDOM") : std::string_view(state.title),
-                        std::max(0, leftInner - 4));
-        const int titleW = terminal::displayWidth(title);
-        // "+- " (3) + title + " " (1) + '-'*n + "+" (1) = leftWidth
-        const int dashes = std::max(0, leftWidth - 5 - titleW);
-        fb.color(Color::BrightCyan);
-        fb.put("+- ");
-        fb.put(title);
-        fb.put(' ');
-        fb.color(Color::BrightBlack);
-        fb.put(repeat('-', dashes));
-        fb.color(Color::BrightCyan);
-        fb.put('+');
-        fb.newline();
+        putPanelTitle(fb, state.title.empty() ? std::string_view("TANK KINGDOM") : std::string_view(state.title), leftWidth);
 
         const Vec2 origin = computeOrigin(state);
         for (int vy = 0; vy < viewH_; ++vy) {
@@ -1014,11 +986,7 @@ std::string Renderer::compose(const RenderState& state) const {
             fb.newline();
         }
 
-        fb.color(Color::BrightBlack);
-        fb.put('+');
-        fb.put(repeat('-', leftInner));
-        fb.put('+');
-        fb.newline();
+        putHorizontalBorder(fb, leftInner);
         leftLines = splitFrameLines(fb.take());
     }
 
@@ -1026,17 +994,7 @@ std::string Renderer::compose(const RenderState& state) const {
     std::vector<std::string> rightLines;
     {
         FrameBuilder rb(useColor_, 8192);
-        const std::string title = "王国观测台";
-        const int titleW = terminal::displayWidth(title);
-        rb.color(Color::BrightCyan);
-        rb.put("+- ");
-        rb.put(title);
-        rb.put(' ');
-        rb.color(Color::BrightBlack);
-        rb.put(repeat('-', std::max(0, kRightWidth - 5 - titleW)));
-        rb.color(Color::BrightCyan);
-        rb.put('+');
-        rb.newline();
+        putPanelTitle(rb, "王国观测台", kRightWidth);
 
         const std::vector<PanelLine> content = buildRightContent(state);
         for (int row = 0; row < viewH_; ++row) {
@@ -1053,11 +1011,7 @@ std::string Renderer::compose(const RenderState& state) const {
             rb.newline();
         }
 
-        rb.color(Color::BrightBlack);
-        rb.put('+');
-        rb.put(repeat('-', kRightWidth - 2));
-        rb.put('+');
-        rb.newline();
+        putHorizontalBorder(rb, kRightWidth - 2);
         rightLines = splitFrameLines(rb.take());
     }
 

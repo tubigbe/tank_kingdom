@@ -6,9 +6,9 @@
 //           动态注意力 B2（有效 α 按群体紧迫度压制、线性饱食/血量）打分，
 //           无承诺期即时选态 -> 独占认领/校验旧锁/释放。
 // execute() ⑤ 执行：生理结算(1x/3x 饱食、生理三态 Healthy/Weakened/Starving) ->
-//           走 / 砍 / 攻击 / 采矿 / 回据点交货 / 据点 Rest 回血 -> 申报吃生肉。
+//           走 / 砍 / 攻击 / 采矿 / 施工 / 种收 / 回据点交货 / 据点 Rest 回血 -> 申报吃粮（肉或小麦）。
 //
-// 【可扩展职业特质】RoleStaticInfo + RoleTraits 统一承载三职业的名称、中文标签、
+// 【可扩展职业特质】RoleStaticInfo + RoleTraits 统一承载五职业的名称、中文标签、
 // 主资源、职责任务、不可用提示、攻击/负重、饥饿扣血免疫（进入 Weakened 而非 Starving）与吃肉恢复量，
 // 避免在逻辑/渲染/主循环里散落重复 switch 与角色特判。
 //
@@ -20,8 +20,8 @@
 // 【双向禁止心灵感应】
 //   * 下行：heldOrder_ 只在 base.contains(position_) 时同步对应职业命令。
 //   * 上行：makeStatusReport() 只在 base.contains(position_) 时由 ⑥ 递交王国。
-// 【权威账本】砍/猎/挖只增加 carryingAmount_；吃肉只申报 requestEatFood，
-// 内核 ⑥ 扣库存后才回调 applyMeal。
+// 【权威账本】砍/猎/挖/收获只增加 carryingAmount_；吃粮只申报 requestEatFood，
+// 内核 ⑥-2 按职业优先级扣肉或小麦库存后才回调 applyMeal。
 // ============================================================================
 #pragma once
 
@@ -49,10 +49,10 @@ struct Resource;
 
 enum class ResidentRole {
     Woodcutter,  // 伐木工：attack=0，砍树 6 tick，背 1 木材
-    Hunter,      // 猎人：attack=10，免疫饥饿虚弱，吃生肉恢复 2x(+10)
+    Hunter,      // 猎人：attack=rcfg.hunterAttack（默认 15），免疫饥饿扣血（进 Weakened），吃肉恢复 2x(+10)
     Miner,       // 矿工：attack=0，站在矿脉相邻可通行格读条 10 tick，背 3 铁矿
     Builder,     // 工匠（Round 2）：attack=0，背 1，修一切建筑；独占认领 UnderConstruction 工地逐 tick 施工
-    Farmer,      // 农民（Round 2）：attack=0，背 farmerCarryCapacity(6) 小麦；1 对 1 绑定 1 座完工农场种收
+    Farmer,      // 农民（Round 2）：attack=0，背 farmerCarryCapacity（默认 12）小麦；1 对 1 绑定 1 座完工农场种收
 };
 
 constexpr int kResidentRoleCount = 5;
@@ -71,7 +71,6 @@ struct RoleStaticInfo {
 struct RoleTraits {
     const RoleStaticInfo* info = nullptr;
     int attack = 0;
-    int attackIntervalTicks = 0;
     int carryCapacity = 1;
     bool immuneToHungerWeakening = false;
     int meatSatietyRestore = 5;
@@ -134,7 +133,6 @@ public:
     ResidentRole role() const { return role_; }
     bool isRoleLocked() const { return roleLocked_; }
     int attack() const { return attack_; }
-    int attackCooldown() const { return attackCooldown_; }
     const Vec2& position() const { return position_; }
     ResidentState state() const { return state_; }
 
@@ -149,7 +147,6 @@ public:
 
     int hp() const { return hp_; }
     int satiety() const { return satiety_; }
-    int armor() const { return armor_; }
 
     // ---- v4 生理三态只读查询 ----
     // Healthy 正常 | Weakened 虚弱（免疫职业饿到 0：不回血、不扣血、仍可 Work/Return）|
@@ -169,8 +166,6 @@ public:
     // starveDamageCooldown_=0，置 eatCooldown_=eatCooldownTicks；返回本次实际增加的饱食度。
     // 其它 foodType 非法：不改任何状态并返回 0。
     int applyMeal(CarryResource foodType, const ResidentConfig& rcfg);
-    // 兼容旧调用（等价于吃 1 块肉），旧自检/旧闭环脚本无需改签名。
-    int applyMeal(const ResidentConfig& rcfg) { return applyMeal(CarryResource::Meat, rcfg); }
 
     // 上行快照：仅在据点内由编排层交给 Kingdom::receiveReport。
     ResidentStatusReport makeStatusReport(const ResidentConfig& rcfg) const;
@@ -237,7 +232,7 @@ private:
         bool found = false;
         bool anyResource = false;        // 忽略认领/占位，只看世界中是否还有该类资源
         bool sawClaimedByOther = false;  // 有候选但被别人锁定
-        bool sawUnaffordable = false;    // 有可达且未被他人锁定的候选，但全部买不起
+        bool sawUnaffordable = false;    // 至少有一个可达且未被他人锁定的候选买不起（用于未选中时的诊断）
         WorkOption best{};
         const char* unavailableReason = "";
     };
@@ -302,7 +297,6 @@ private:
     [[nodiscard]] double selfUrgency(const ResidentConfig& rcfg) const;
     [[nodiscard]] double selfFit(ResidentState state, bool outside,
                                  const ResidentConfig& rcfg) const;
-    static bool occupiedByOther(const Vec2& p, const std::vector<Vec2>& occupiedByOthers);
 
     void clearTarget();
 
@@ -328,7 +322,7 @@ private:
     // ---- v4 生理状态（全部进指纹）----
     int satietyDrainAccum_ = 0;       // 累计消耗点（满 satietyCostPerPoint 扣 1 点饱食度）
     int starveDamageCooldown_ = 0;    // 仅 Starving 的扣血倒计时（10 -> ... -> 0 扣血并重装）
-    int eatCooldown_ = 0;             // 吃生肉冷却（applyMeal 置 4，每 tick execute 开头递减）
+    int eatCooldown_ = 0;             // 吃粮冷却（applyMeal 置 eatCooldownTicks，默认 4；每 tick execute 开头递减）
     int restHealAccum_ = 0;           // Stage 2：据点 Rest 态回血累计器（满 10 回 +2 血）
     // 生理三态（替代旧 bool weakened_）：satiety_<=0 时免疫职业进 Weakened、非免疫职业进 Starving；
     // 仅 applyMeal 使 satiety_>0 时回到 Healthy。静态类型 int 折入 mixInto()。

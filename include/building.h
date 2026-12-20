@@ -101,7 +101,7 @@ struct Building {
     std::array<FarmTile, kFarmTileCount> crops{};  // 仅 Farm 使用，行优先 dy*width+dx
 
     // ---- 只读查询 ----
-    // 坐标是否落在本建筑占地闭矩形内。
+    // 坐标是否落在本建筑占地半开矩形 [origin.x, origin.x+width) x [origin.y, origin.y+height) 内。
     [[nodiscard]] bool contains(const Vec2& p) const;
     // 占地内格的行优先下标 dy*width+dx；不在占地内返回 -1。
     [[nodiscard]] int tileIndex(const Vec2& p) const;
@@ -134,7 +134,7 @@ public:
     // ⑥-1b：仅 Planned -> UnderConstruction；其它状态/不存在返回 false。
     bool startConstruction(std::uint64_t id);
     // 工匠施工：仅 UnderConstruction；每 tick delta=1 推进进度；本次调用使进度达到
-    // buildNeeded 时转 Completed、9 格初始化为 Empty(0) 并返回 true；其它情况返回 false。
+    // buildNeeded 时转 Completed（9 格此时仍为 Empty(0)）并返回 true；其它情况返回 false。
     bool advanceConstruction(std::uint64_t id, int delta = 1);
 
     // Completed Farm 的 Empty -> Growing(0)；其它返回 false。

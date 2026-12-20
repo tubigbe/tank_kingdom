@@ -2,11 +2,11 @@
 // input.cpp
 // ----------------------------------------------------------------------------
 // 脚本字符约定（同时也是 --script 的语法）：
-//   1 / w     王国注入"缺木材"（木材目标 + 一批）
+//   1 / w / W 王国注入"缺木材"（木材目标 + 一批）
 //   2         王国注入"缺肉"（肉类目标 + 一批）
 //   3         王国注入"缺铁矿"（铁矿目标 + 一批）
 //   4         手动规划一座 3x3 农场（据点外围最近合法空地）
-//   0 / S / s 全部停工（三项目标=当前库存，三压力归零）
+//   0 / S / s 停止手动催单（三目标降为当前库存，手动木/肉/铁压清零；自动木压、饥饿肉压、建造/农耕压力保留）
 //   [ / ]     减速 / 加速（[ 从 1x 可降到 0.5x）
 //   空格      暂停 / 继续
 //   r         重开
@@ -17,15 +17,7 @@
 // ============================================================================
 #include "input.h"
 
-#include <vector>
-
-#ifdef _WIN32
-#include <conio.h>
-#else
-#include <sys/select.h>
-#include <termios.h>
-#include <unistd.h>
-#endif
+#include "terminal.h"
 
 namespace tk {
 namespace {
@@ -62,26 +54,6 @@ void Input::useScript(const std::string& script) {
     scriptCursor_ = 0;
 }
 
-bool Input::keyAvailable() const {
-#ifdef _WIN32
-    return ::_kbhit() != 0;
-#else
-    fd_set set;
-    FD_ZERO(&set);
-    FD_SET(STDIN_FILENO, &set);
-    timeval tv{0, 0};
-    return ::select(STDIN_FILENO + 1, &set, nullptr, nullptr, &tv) > 0;
-#endif
-}
-
-int Input::readKey() const {
-#ifdef _WIN32
-    return ::_getch();
-#else
-    return ::getchar();
-#endif
-}
-
 InputState Input::poll() {
     InputState state;
 
@@ -97,20 +69,23 @@ InputState Input::poll() {
 
     // 真实键盘：排空缓冲区（上限 64 次，防外设异常死循环）
     int guard = 0;
-    while (keyAvailable() && guard++ < 64) {
-        const int ch = readKey();
+    while (terminal::keyAvailable() && guard++ < 64) {
+        const int ch = terminal::readKey();
 
         // 扩展键（方向键、F1..F12）：读掉第二个字节，整对丢掉。
         if (ch == kExtPrefix1 || ch == kExtPrefix2) {
-            if (keyAvailable()) readKey();
+            if (terminal::keyAvailable()) terminal::readKey();
             continue;
         }
 
         // ESC 开头的序列：可能是方向键，也可能是单独一个 ESC（= 退出）
         if (ch == 27) {
-            std::vector<int> tail;
-            while (keyAvailable() && tail.size() < 3) tail.push_back(readKey());
-            if (tail.empty()) state.quit = true;
+            int tail = 0;
+            while (terminal::keyAvailable() && tail < 3) {
+                terminal::readKey();
+                ++tail;
+            }
+            if (tail == 0) state.quit = true;
             continue;
         }
 

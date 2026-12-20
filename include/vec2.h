@@ -4,10 +4,9 @@
 // 这个头文件**不包含任何其它项目头文件**，是最下面那块砖。规矩是：
 // 越底层的文件依赖越少。依赖方向永远单向，不允许出现环。
 //
-//   vec2.h  ←  color.h / config.h
-//           ←  map.h / item.h / player.h / npc.h
-//           ←  renderer.h
-//           ←  main.cpp
+//   vec2.h  ←  building.h / claim.h / contract.h / kingdom_base.h
+//           ←  map.h / renderer.h / resident.h / resource.h
+//           ←  main.cpp / simulation.h
 //
 // 【C++ 知识点】
 //   * 聚合类型（aggregate）：没有自定义构造函数、没有 private 成员，
@@ -36,10 +35,9 @@ struct Vec2 {
 inline bool operator==(const Vec2& a, const Vec2& b) { return a.x == b.x && a.y == b.y; }
 inline bool operator!=(const Vec2& a, const Vec2& b) { return !(a == b); }
 
-// 只提供加法与减法两种运算。刻意不提供 * 和 /：
+// 只提供加法运算。刻意不提供 * 和 /：
 // "坐标乘以 2" 在网格语义下几乎总是写错了什么。
 inline Vec2 operator+(const Vec2& a, const Vec2& b) { return Vec2{a.x + b.x, a.y + b.y}; }
-inline Vec2 operator-(const Vec2& a, const Vec2& b) { return Vec2{a.x - b.x, a.y - b.y}; }
 
 // 曼哈顿距离：|dx| + |dy|。
 // 因为移动是四方向的（不能斜着走），这个值**恰好等于**两点间的最少步数。

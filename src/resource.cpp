@@ -156,7 +156,7 @@ bool ResourceField::spawnNaturalOne(const GameMap& map, const ResourceConfig& cf
 void ResourceField::tickWander(const GameMap& map, Rng& rng) {
     for (Resource& r : resources_) {
         const ResourceInfo& info = resourceInfo(r.type);
-        if (!resourceIsAnimal(r.type) || info.moveIntervalTicks <= 0) continue;
+        if (!resourceIsAnimal(r.type)) continue;  // 动物表 moveIntervalTicks 恒为 16/12/8
 
         if (r.moveCooldown > 0) --r.moveCooldown;
         if (r.moveCooldown > 0) continue;
@@ -230,7 +230,7 @@ bool ResourceField::damageById(std::uint64_t id, int damage, int& outYield) {
     for (auto it = resources_.begin(); it != resources_.end(); ++it) {
         if (it->id != id) continue;
         const ResourceInfo& info = resourceInfo(it->type);
-        if (!resourceIsAnimal(it->type) || info.maxHp <= 0 || it->hp <= 0) return false;
+        if (!resourceIsAnimal(it->type) || it->hp <= 0) return false;  // 动物表 maxHp 恒为 30/20/10
         const int dealt = std::max(0, damage);
         it->hp = std::max(0, it->hp - dealt);
         if (it->hp <= 0) {

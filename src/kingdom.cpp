@@ -1,5 +1,6 @@
 // ============================================================================
-// kingdom.cpp —— 三类资源目标/缺口比例压力、10x10 据点、v4 自主饥饿肉压与 Round 2 统一粮食/建筑压力
+// kingdom.cpp —— 资源目标/缺口比例压力、默认 10x10 据点、v4 饥饿肉压、Round 2 统一粮食/建筑/农耕压力、
+//                 Round 3 边界物理与自主经济（外生增口/纯饱食边界奖励/新增人口动态转职）
 // ============================================================================
 #include "kingdom.h"
 
@@ -18,6 +19,12 @@ int computePressure(long long gap, int batch, int pressureMax) {
     const int safeMax = std::max(0, pressureMax);
     const long long pct = std::max(0LL, gap) * 100LL / safeBatch;
     return static_cast<int>(std::clamp<long long>(pct, 0, safeMax));
+}
+
+// 手动一路与第二路（自动木压 / 饥饿粮食压力）直接相加后夹到上限。
+int combinedPressure(int manual, int extra, int pressureMax) {
+    return static_cast<int>(std::clamp<long long>(static_cast<long long>(manual) + extra, 0,
+                                                pressureMax));
 }
 
 }  // namespace
@@ -95,14 +102,12 @@ void Kingdom::recalcPressure(CarryResource resource, int currentStock,
         case CarryResource::Wood:
             // Round 2：手动木压与建筑自动催木两路直接相加后夹到上限。
             manualWoodPressure_ = pressure;
-            demand_.woodPressure = static_cast<int>(std::clamp<long long>(
-                static_cast<long long>(manualWoodPressure_) + autoWoodPressure_, 0, pressureMax));
+            demand_.woodPressure = combinedPressure(manualWoodPressure_, autoWoodPressure_, pressureMax);
             break;
         case CarryResource::Meat:
             // v4：这里算的是手动一路；最终肉压 = 手动 + 饥饿（Round 2 起为统一粮食压力），直接叠加后夹到上限。
             manualMeatPressure_ = pressure;
-            demand_.meatPressure = static_cast<int>(std::clamp<long long>(
-                static_cast<long long>(manualMeatPressure_) + hungerMeatPressure_, 0, pressureMax));
+            demand_.meatPressure = combinedPressure(manualMeatPressure_, hungerMeatPressure_, pressureMax);
             break;
         case CarryResource::Iron: demand_.ironPressure = pressure; break;
         case CarryResource::Wheat:
@@ -112,12 +117,6 @@ void Kingdom::recalcPressure(CarryResource resource, int currentStock,
 
 void Kingdom::receiveReport(const ResidentStatusReport& report) {
     lastReports_[report.residentId] = report;  // 同一居民只保留最后一次据点内上报
-}
-
-void Kingdom::refreshMeatPressure(int currentMeat, const KingdomConfig& kcfg,
-                                  const ResidentConfig& rcfg) {
-    // 兼容入口：小麦为 0 时与旧两路肉压逐位一致。
-    refreshFoodPressure(currentMeat, 0, kcfg, rcfg);
 }
 
 void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat, const KingdomConfig& kcfg,
@@ -136,35 +135,7 @@ void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat, const Kingd
 
     const int batch = plans_[slotOf(CarryResource::Meat)].batchSize;
     const int pressureMax = std::max(0, kcfg.pressureMax);
-    if (kcfg.autonomousEconomy) {
-        // ---- Round 3 选项 B：自治模式粮食需求 = 上报饥饿缺口 + 全员边界往返储备目标 ----
-        // 储备目标按当前在编人数（无有效人数时退回据点内上报人数）与边界精确饱食预算计算；
-        // 库存等效饱食池（肉*肉恢复 + 小麦*小麦恢复）先抵扣总需求，剩余缺口折算肉块并生成压力。
-        const BoundaryReachMetrics boundary =
-            computeBoundaryMetrics(mapWidth, mapHeight, rcfg, kcfg);
-        const int residentCount =
-            totalResidents > 0 ? totalResidents : std::max(1, static_cast<int>(lastReports_.size()));
-        const long long expeditionTarget =
-            static_cast<long long>(std::max(1, residentCount)) *
-            static_cast<long long>(std::max(1, boundary.boundarySatietyRequired));
-        const long long meatRestore = fallbackRestore;
-        const long long wheatRestore = static_cast<long long>(std::max(0, rcfg.wheatSatietyRestore));
-        long long needSatiety = expeditionTarget;
-        for (const auto& entry : lastReports_) {
-            const ResidentStatusReport& report = entry.second;
-            if (report.satiety <= kcfg.hungerReportThreshold) {
-                needSatiety += static_cast<long long>(
-                    std::max(1, kcfg.hungerTargetSatiety - report.satiety));
-            }
-        }
-        const long long suppliedSatiety =
-            static_cast<long long>(std::max(0, currentMeat)) * meatRestore +
-            static_cast<long long>(std::max(0, currentWheat)) * wheatRestore;
-        const long long remainingSatiety = std::max(0LL, needSatiety - suppliedSatiety);
-        const long long remainingBlocks =
-            remainingSatiety <= 0 ? 0 : (remainingSatiety + meatRestore - 1) / meatRestore;
-        hungerMeatPressure_ = computePressure(remainingBlocks, batch, pressureMax);
-    } else if (currentWheat <= 0) {
+    if (!kcfg.autonomousEconomy && currentWheat <= 0) {
         // ---- 旧肉压公式（逐位兼容）：按每名上报者的恢复量估算所需肉块数（向上取整）。----
         long long hungerMeatNeed = 0;
         for (const auto& entry : lastReports_) {
@@ -181,13 +152,23 @@ void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat, const Kingd
         const long long autoMeatDeficit = std::max(0LL, hungerMeatNeed - std::max(0, currentMeat));
         hungerMeatPressure_ = computePressure(autoMeatDeficit, batch, pressureMax);
     } else {
-        // ---- Round 2：小麦入库后按等效饱食度统一折算，抵扣全体上报饥饿居民的总缺口饱食度。----
-        // 总缺口：每名上报 satiety <= hungerReportThreshold 的居民补到 hungerTargetSatiety 的饱食度差
-        // （与旧口径一致，至少 1 点）。库存粮食可提供的饱食度 = 肉*基础肉恢复 + 小麦*每份小麦恢复。
-        // 剩余缺口饱食度向上取整换算为“还差几块肉”的整数块缺口，再按同一压力公式折算。
+        // ---- 统一饱食度预算（Round 2 小麦>0 / Round 3 自治模式共用的唯一实现）----
+        // 需求：每名上报 satiety <= hungerReportThreshold 的居民补到 hungerTargetSatiety 的饱食度差
+        // （至少 1 点）；自治模式另加全员边界往返储备目标 expeditionTarget（按当前在编人数，
+        // 无有效人数时退回据点内上报人数）。库存等效饱食池 = 肉*肉恢复 + 小麦*小麦恢复，
+        // 抵扣后剩余缺口向上取整换算为“还差几块肉”，再按同一压力公式折算 hungerMeatPressure_。
+        long long needSatiety = 0;
+        if (kcfg.autonomousEconomy) {
+            const BoundaryReachMetrics boundary =
+                computeBoundaryMetrics(mapWidth, mapHeight, rcfg, kcfg);
+            const int residentCount = totalResidents > 0
+                                          ? totalResidents
+                                          : std::max(1, static_cast<int>(lastReports_.size()));
+            needSatiety = static_cast<long long>(std::max(1, residentCount)) *
+                          static_cast<long long>(std::max(1, boundary.boundarySatietyRequired));
+        }
         const long long meatRestore = fallbackRestore;
         const long long wheatRestore = static_cast<long long>(std::max(0, rcfg.wheatSatietyRestore));
-        long long needSatiety = 0;
         for (const auto& entry : lastReports_) {
             const ResidentStatusReport& report = entry.second;
             if (report.satiety <= kcfg.hungerReportThreshold) {
@@ -196,7 +177,7 @@ void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat, const Kingd
         }
         const long long suppliedSatiety =
             static_cast<long long>(std::max(0, currentMeat)) * meatRestore +
-            static_cast<long long>(currentWheat) * wheatRestore;
+            static_cast<long long>(std::max(0, currentWheat)) * wheatRestore;
         const long long remainingSatiety = std::max(0LL, needSatiety - suppliedSatiety);
         const long long remainingBlocks =
             remainingSatiety <= 0 ? 0 : (remainingSatiety + meatRestore - 1) / meatRestore;
@@ -324,7 +305,7 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     // 打分机制复用 decision.h：所有候选都经 tk::weigh 计算四项 ScoreTerms；
     // 特征均归一化到 0..1，deficit = 1 - rewardScore，shortfall = urgency(reward,0,1) = deficit^3。
     // 严格去掉 totalFarms==0 硬编码起步分：是否规划农场完全由粮食/储备缺口（deficit）驱动。
-    // 严格去掉猎人招募/分配候选：猎人是开局限定特殊职业，永不新增。
+    // 严格去掉猎人分配/新增候选：猎人是开局限定特殊职业，永不新增。
     const Weights weights{1.0, 1.0, 1.0, 1.0};
     const double reward = clamp01(rewardScore);
     const double deficit = 1.0 - reward;
@@ -501,8 +482,6 @@ KingdomActionKind Kingdom::decideEconomy(std::uint64_t tick, const KingdomEconom
     KingdomDecisionRecord record;
     record.tick = tick;
     record.chosen = chosen;
-    record.rewardScore = reward;
-    record.boundary = boundary;
     record.reason = reason;
     record.top = std::move(top);
     lastEconomyDecision_ = std::move(record);
@@ -517,8 +496,7 @@ void Kingdom::refreshWoodPressure(int currentWood, int plannedWoodNeeded,
         std::max(0LL, static_cast<long long>(plannedWoodNeeded) - std::max(0, currentWood));
     const int batch = plans_[slotOf(CarryResource::Wood)].batchSize;
     autoWoodPressure_ = computePressure(autoDeficit, batch, pressureMax);
-    demand_.woodPressure = static_cast<int>(std::clamp<long long>(
-        static_cast<long long>(manualWoodPressure_) + autoWoodPressure_, 0, pressureMax));
+    demand_.woodPressure = combinedPressure(manualWoodPressure_, autoWoodPressure_, pressureMax);
 }
 
 void Kingdom::refreshBuildAndFarmPressure(bool hasUnderConstruction, bool hasFarmWork,
@@ -594,8 +572,7 @@ void Kingdom::stopAll(int currentWood, int currentMeat, int currentIron,
     // v4：停的只是“手动催单”。手动肉压清零后，仍按真实据点上报的饥饿肉压重算叠加值；
     // lastReports_ 与 hungerMeatPressure_ 绝不被 stopAll 抹掉。
     // Round 2：手动木压清零后仍保留 autoWoodPressure_（建筑规划产生的自动催木不会被停工取消）。
-    manualWoodPressure_ = 0;
-    manualMeatPressure_ = 0;
+    // 目标已降回当前库存，随后 recalcPressure 会把手动木压/肉压重算为 0，同时保留第二路压力。
     recalcPressure(CarryResource::Wood, currentWood, cfg);
     recalcPressure(CarryResource::Meat, currentMeat, cfg);
     recalcPressure(CarryResource::Iron, currentIron, cfg);

@@ -27,11 +27,24 @@ static_assert(kBuildingInfo[0].width * kBuildingInfo[0].height == kFarmTileCount
 
 std::size_t typeIndex(BuildingType type) { return static_cast<std::size_t>(type); }
 
-// 两块占地闭矩形是否重叠（半开区间判交）。
+// 两块占地矩形（半开区间 [origin, origin+size)）是否重叠。
 bool overlaps(const Building& a, const Building& b) {
     if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return false;
     return a.origin.x < b.origin.x + b.width && b.origin.x < a.origin.x + a.width &&
            a.origin.y < b.origin.y + b.height && b.origin.y < a.origin.y + a.height;
+}
+
+// 当前唯一可种收的建筑：已完工农场。
+bool isCompletedFarm(const Building& b) {
+    return b.type == BuildingType::Farm && b.status == BuildingStatus::Completed;
+}
+
+int countByStatus(const std::vector<Building>& buildings, BuildingType type, BuildingStatus status) {
+    int count = 0;
+    for (const Building& b : buildings) {
+        if (b.type == type && b.status == status) ++count;
+    }
+    return count;
 }
 
 }  // namespace
@@ -73,7 +86,7 @@ int Building::tileIndex(const Vec2& p) const {
     const int dx = p.x - origin.x;
     const int dy = p.y - origin.y;
     const int idx = dy * width + dx;
-    if (idx < 0 || idx >= kFarmTileCount) return -1;
+    if (idx >= kFarmTileCount) return -1;
     return idx;
 }
 
@@ -164,13 +177,9 @@ std::uint64_t BuildingField::planBuilding(BuildingType type, const Vec2& origin,
     // 但不允许配置把 9 格 crops 撑破）。
     b.width = info.width;
     b.height = info.height;
-    b.status = BuildingStatus::Planned;
-    b.buildProgress = 0;
     switch (type) {
         case BuildingType::Farm: b.buildNeeded = std::max(1, bcfg.farmBuildTicks); break;
     }
-    b.assignedWorkerId = 0;
-    for (FarmTile& tile : b.crops) { tile.stage = CropStage::Empty; tile.growthTicks = 0; }
     buildings_.push_back(b);
     return id;
 }
@@ -195,15 +204,12 @@ bool BuildingField::advanceConstruction(std::uint64_t id, int delta) {
     }
     b->buildProgress = needed;
     b->status = BuildingStatus::Completed;
-    for (FarmTile& tile : b->crops) { tile.stage = CropStage::Empty; tile.growthTicks = 0; }
     return true;
 }
 
 bool BuildingField::sowTile(std::uint64_t id, const Vec2& pos) {
     Building* b = findById(id);
-    if (b == nullptr || b->status != BuildingStatus::Completed || b->type != BuildingType::Farm) {
-        return false;
-    }
+    if (b == nullptr || !isCompletedFarm(*b)) return false;
     const int idx = b->tileIndex(pos);
     if (idx < 0) return false;
     FarmTile& tile = b->crops[static_cast<std::size_t>(idx)];
@@ -215,9 +221,7 @@ bool BuildingField::sowTile(std::uint64_t id, const Vec2& pos) {
 
 bool BuildingField::harvestTile(std::uint64_t id, const Vec2& pos) {
     Building* b = findById(id);
-    if (b == nullptr || b->status != BuildingStatus::Completed || b->type != BuildingType::Farm) {
-        return false;
-    }
+    if (b == nullptr || !isCompletedFarm(*b)) return false;
     const int idx = b->tileIndex(pos);
     if (idx < 0) return false;
     FarmTile& tile = b->crops[static_cast<std::size_t>(idx)];
@@ -230,7 +234,7 @@ bool BuildingField::harvestTile(std::uint64_t id, const Vec2& pos) {
 void BuildingField::tickCrops(const BuildingConfig& bcfg) {
     const int growTicks = std::max(1, bcfg.wheatGrowTicks);
     for (Building& b : buildings_) {
-        if (b.type != BuildingType::Farm || b.status != BuildingStatus::Completed) continue;
+        if (!isCompletedFarm(b)) continue;
         for (FarmTile& tile : b.crops) {
             if (tile.stage != CropStage::Growing) continue;
             ++tile.growthTicks;
@@ -242,10 +246,7 @@ void BuildingField::tickCrops(const BuildingConfig& bcfg) {
 bool BuildingField::assignFarmer(std::uint64_t farmId, std::uint64_t residentId) {
     if (residentId == 0) return false;
     Building* farm = findById(farmId);
-    if (farm == nullptr || farm->type != BuildingType::Farm ||
-        farm->status != BuildingStatus::Completed) {
-        return false;
-    }
+    if (farm == nullptr || !isCompletedFarm(*farm)) return false;
     if (farm->assignedWorkerId == residentId) return true;  // 幂等
     if (farm->assignedWorkerId != 0) return false;          // 农场已绑定其他农民
     for (const Building& b : buildings_) {
@@ -270,8 +271,7 @@ bool BuildingField::unassignFarmer(std::uint64_t residentId) {
 std::uint64_t BuildingField::findFarmByFarmer(std::uint64_t residentId) const {
     if (residentId == 0) return 0;
     for (const Building& b : buildings_) {
-        if (b.type == BuildingType::Farm && b.status == BuildingStatus::Completed &&
-            b.assignedWorkerId == residentId) {
+        if (isCompletedFarm(b) && b.assignedWorkerId == residentId) {
             return b.id;
         }
     }
@@ -280,8 +280,7 @@ std::uint64_t BuildingField::findFarmByFarmer(std::uint64_t residentId) const {
 
 std::uint64_t BuildingField::findUnassignedCompletedFarm() const {
     for (const Building& b : buildings_) {
-        if (b.type == BuildingType::Farm && b.status == BuildingStatus::Completed &&
-            b.assignedWorkerId == 0) {
+        if (isCompletedFarm(b) && b.assignedWorkerId == 0) {
             return b.id;
         }
     }
@@ -291,10 +290,7 @@ std::uint64_t BuildingField::findUnassignedCompletedFarm() const {
 int BuildingField::assignedFarmerCount() const {
     int count = 0;
     for (const Building& b : buildings_) {
-        if (b.type == BuildingType::Farm && b.status == BuildingStatus::Completed &&
-            b.assignedWorkerId != 0) {
-            ++count;
-        }
+        if (isCompletedFarm(b) && b.assignedWorkerId != 0) ++count;
     }
     return count;
 }
@@ -304,7 +300,6 @@ int BuildingField::plannedWoodRequired(const BuildingConfig& bcfg) const {
     for (const Building& b : buildings_) {
         if (b.status == BuildingStatus::Planned) total += b.woodCost(bcfg);
     }
-    if (total < 0) return 0;
     if (total > 2147483647LL) return 2147483647;
     return static_cast<int>(total);
 }
@@ -317,32 +312,20 @@ bool BuildingField::hasUnderConstruction() const {
 }
 
 int BuildingField::completedCount(BuildingType type) const {
-    int count = 0;
-    for (const Building& b : buildings_) {
-        if (b.type == type && b.status == BuildingStatus::Completed) ++count;
-    }
-    return count;
+    return countByStatus(buildings_, type, BuildingStatus::Completed);
 }
 
 int BuildingField::plannedCount(BuildingType type) const {
-    int count = 0;
-    for (const Building& b : buildings_) {
-        if (b.type == type && b.status == BuildingStatus::Planned) ++count;
-    }
-    return count;
+    return countByStatus(buildings_, type, BuildingStatus::Planned);
 }
 
 int BuildingField::underConstructionCount(BuildingType type) const {
-    int count = 0;
-    for (const Building& b : buildings_) {
-        if (b.type == type && b.status == BuildingStatus::UnderConstruction) ++count;
-    }
-    return count;
+    return countByStatus(buildings_, type, BuildingStatus::UnderConstruction);
 }
 
 bool BuildingField::hasFarmWork() const {
     for (const Building& b : buildings_) {
-        if (b.type != BuildingType::Farm || b.status != BuildingStatus::Completed) continue;
+        if (!isCompletedFarm(b)) continue;
         if (b.countStage(CropStage::Empty) > 0 || b.countStage(CropStage::Mature) > 0) return true;
     }
     return false;
@@ -350,7 +333,7 @@ bool BuildingField::hasFarmWork() const {
 
 bool BuildingField::hasGrowingCrops() const {
     for (const Building& b : buildings_) {
-        if (b.type != BuildingType::Farm || b.status != BuildingStatus::Completed) continue;
+        if (!isCompletedFarm(b)) continue;
         if (b.countStage(CropStage::Growing) > 0) return true;
     }
     return false;

@@ -1,9 +1,11 @@
 // ============================================================================
-// kingdom.h —— 王国层：三类资源目标/缺口压力 + 10x10 据点 + 自主饥饿肉压 + Round 2 建筑/农场/统一粮食压力
+// kingdom.h —— 王国层：资源目标/缺口压力 + 默认 10x10 据点 + 饥饿肉压 + Round 2 建筑/农场/统一粮食压力
+//                + Round 3 边界物理/自主经济（外生增口/纯饱食边界奖励/新增人口动态转职）
 // ----------------------------------------------------------------------------
 // Kingdom 对木/肉/铁分别维护一套 {target, batchSize}：
 //   木：默认一批 5；肉：6；铁：9。全部 target/batchSize/压力进指纹。
-// 玩家按 1/2/3 分别催一批；按 0 或 S 全部停工（三项目标=当前库存，三压力归 0）。
+// 玩家按 1/2/3 分别催一批；按 0 或 S 全部停工（三项目标降为当前库存 -> 手动压力清零；
+// 自动木压 autoWoodPressure_ 与饥饿/粮食压力 hungerMeatPressure_ 仍然保留并继续叠加）。
 // 压力 = clamp(缺口 * 100 / batchSize, 0, pressureMax)；
 // 只有 ⑥ 结算收到对应资源真实交货入库后才重算对应压力；野外砍/猎/挖阶段不动。
 //
@@ -11,11 +13,12 @@
 // 每次由编排层传入当前库存，只记目标与压力。
 //
 // 【v4 上行饥饿肉压】Kingdom 只保存“居民在据点内亲口上报”的最后一份状态
-// （lastReports_，按 residentId 覆盖）。refreshMeatPressure 时：
+// （lastReports_，按 residentId 覆盖）。refreshFoodPressure 时：
 //   manualMeatPressure_ = clamp(floor(手动肉缺口*100/肉批次),0,pressureMax)
 //   hungerMeatPressure_ = clamp(floor(自主缺口*100/肉批次),0,pressureMax)
-//   自治缺口 = max(0, 所有饥饿上报估算的生肉块数 - max(0,当前肉库存))
-//   任一上报 Weakened 或 Starving 且库存肉<=0 -> hungerMeatPressure_ = pressureMax（保底急救）
+//   非自治且小麦<=0（旧肉压公式）：自治缺口 = max(0, 所有饥饿上报估算的生肉块数 - max(0,当前肉库存))
+//   小麦>0 或自治模式：按肉+小麦等效饱食池抵扣饥饿缺口（自治另加边界储备目标）折算肉块缺口
+//   任一上报 Weakened 或 Starving 且肉与小麦库存都为 0 -> hungerMeatPressure_ = pressureMax（保底急救）
 //   demand_.meatPressure = clamp(manualMeatPressure_ + hungerMeatPressure_,0,pressureMax)
 // 直接叠加、不互相覆盖；stopAll 只清手动目标/手动肉压，保留真实上报算出的饥饿肉压。
 // ============================================================================
@@ -33,8 +36,6 @@
 
 namespace tk {
 
-class Fingerprint;
-
 class Kingdom {
 public:
     // 一局开始：三套目标清零，批大小取配置，据点 center=baseCenter, level=1,
@@ -46,7 +47,7 @@ public:
     void requestMeatBatch(int currentMeat, const KingdomConfig& cfg);
     void requestIronBatch(int currentIron, const KingdomConfig& cfg);
 
-    // 玩家按 0 / S：三项目标全部降为当前库存，三压力全部重算（缺口 0 => 0）。
+    // 玩家按 0 / S：三项目标全部降为当前库存并重算三路压力（手动木/肉压=0，自动木压与饥饿肉压保留并叠加，铁压=0）。
     void stopAll(int currentWood, int currentMeat, int currentIron, const KingdomConfig& cfg);
 
     // ⑥ 结算：对应资源已入库后调用；只按该资源最新库存重算其缺口比例压力。
@@ -57,20 +58,18 @@ public:
     // 按 residentId 覆盖保存居民最后一次在据点内上报的状态（野外绝不上报）。
     void receiveReport(const ResidentStatusReport& report);
 
-    // 用最新肉库存、手动肉目标与 lastReports_ 一起重算两路肉压并直接叠加。
-    // Round 2 起是 refreshFoodPressure(currentMeat, 0, ...) 的兼容入口（小麦为 0 时逐位一致）。
-    void refreshMeatPressure(int currentMeat, const KingdomConfig& kcfg, const ResidentConfig& rcfg);
-
     // ---- Round 2：统一粮食压力（肉 + 小麦）----
-    // currentWheat == 0：与旧 refreshMeatPressure 逐位一致（含猎人 2x 上报块数估算与零库存急救）。
-    // currentWheat > 0 ：把小麦按 wheatSatietyRestore 折算成饱食度，从所有上报饥饿居民的总缺口
-    //   饱食度 needSatiety 中扣除 currentMeat*meatSatietyRestore + currentWheat*wheatSatietyRestore，
-    //   剩余饱食度向上取整换算为肉块缺口 -> hungerMeatPressure_；只有肉与小 wheat 库存都为 0
-    //   且有人上报 Weakened/Starving 时才拉满急救。最后重算手动肉压并与饥饿一路叠加。
-    // Round 3：kcfg.autonomousEconomy == true 时，粮食需求总量 = 所有上报饥饿缺口饱食度
-    //   + 全员边界往返储备目标 expeditionTarget = max(1,totalResidents)*boundarySatietyRequired；
-    //   库存等效饱食池抵扣后剩余缺口折算肉块并生成 hungerMeatPressure_。
-    //   mapWidth/mapHeight/totalResidents 仅自治分支使用；默认 50/50/上报人数，旧 4 参调用不变。
+    // 用最新肉/小麦库存、手动肉目标与 lastReports_ 重算统一粮食压力，再重算手动肉压并叠加。
+    // 非自治且 currentWheat <= 0：走旧肉压公式，与历史 refreshMeatPressure 口径逐位一致
+    //   （含猎人 2x 上报块数估算与零库存急救）；此时 mapWidth/mapHeight/totalResidents 不参与计算。
+    // 小麦 > 0 或 kcfg.autonomousEconomy == true：唯一统一饱食度预算分支——
+    //   需求 = 所有上报饥饿缺口饱食度（补到 hungerTargetSatiety，至少 1 点）
+    //        + 自治时的全员边界往返储备目标 expeditionTarget =
+    //          max(1,totalResidents)*boundarySatietyRequired（totalResidents<=0 时退回 max(1,上报人数)）；
+    //   库存等效饱食池 = max(0,currentMeat)*meatSatietyRestore + max(0,currentWheat)*wheatSatietyRestore；
+    //   剩余缺口向上取整换算为肉块缺口 -> hungerMeatPressure_。
+    //   只有肉与小麦库存都为 0 且有人上报 Weakened/Starving 时才拉满急救。
+    // mapWidth/mapHeight/totalResidents 仅自治分支使用；默认 50/50/0（以 max(1,上报人数) 兜底）。
     void refreshFoodPressure(int currentMeat, int currentWheat, const KingdomConfig& kcfg,
                              const ResidentConfig& rcfg, int mapWidth = 50, int mapHeight = 50,
                              int totalResidents = 0);
@@ -152,7 +151,9 @@ public:
 
     // 全部行为状态进指纹：据点几何、三套目标/批大小、五压力（木/肉/铁/建造/农耕）、
     // manualWoodPressure_、autoWoodPressure_、manualMeatPressure_、hungerMeatPressure_、
-    // lastReports_ 全部字段。
+    // pressureMax_、farmPressureFloor_ 配置镜像、自主经济时钟/决策计数（decisionCooldown_、
+    // populationGrowthCountdown_/Count_、economyDecisionCount_/PlanCount_/ReassignCount_）、
+    // lastReports_ 全部字段。观测计数 injections_ 与决策账本 lastEconomyDecision_ 不进指纹。
     void mixInto(Fingerprint& fp) const;
 
 private:

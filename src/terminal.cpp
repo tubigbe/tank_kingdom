@@ -5,7 +5,6 @@
 
 #include <cstdint>
 #include <cstdio>
-#include <string_view>
 
 #ifdef _WIN32
 // 这两个宏必须在 <windows.h> **之前**定义：
@@ -19,9 +18,11 @@
 #define NOMINMAX
 #endif
 #include <io.h>
+#include <conio.h>
 #include <windows.h>
 #else
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <unistd.h>
 #endif
 
@@ -29,9 +30,8 @@ namespace tk {
 namespace terminal {
 namespace {
 
-// 拿不到真实终端尺寸时的默认值。
-// 特意挑成"比游戏默认视口大一点"，这样被重定向到文件时，
-// 日志里看到的仍然是完整的 40x19 视口，而不是被截断的 80x25。
+// 拿不到真实终端尺寸时的兜底值（100 列 x 30 行）。
+// 注意：默认严格全图需要 158 列 x 52 行；重定向时若读不到窗口尺寸会退回该兜底值。
 constexpr int kDefaultColumns = 100;
 constexpr int kDefaultRows = 30;
 
@@ -185,6 +185,29 @@ bool isTty() {
     return ::_isatty(::_fileno(stdout)) != 0;
 #else
     return ::isatty(STDOUT_FILENO) != 0;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 原始键盘输入（仅此处出现平台分支；Input 层只做按键映射）
+// ---------------------------------------------------------------------------
+bool keyAvailable() {
+#ifdef _WIN32
+    return ::_kbhit() != 0;
+#else
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(STDIN_FILENO, &set);
+    timeval tv{0, 0};
+    return ::select(STDIN_FILENO + 1, &set, nullptr, nullptr, &tv) > 0;
+#endif
+}
+
+int readKey() {
+#ifdef _WIN32
+    return ::_getch();
+#else
+    return ::getchar();
 #endif
 }
 

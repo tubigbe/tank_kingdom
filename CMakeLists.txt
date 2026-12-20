@@ -26,6 +26,7 @@ endif()
 # ---------------------------------------------------------------------------
 add_executable(tank_kingdom
     main.cpp
+    src/simulation.cpp
     src/building.cpp
     src/contract.cpp
     src/map.cpp
@@ -92,10 +93,12 @@ add_custom_command(TARGET verify POST_BUILD
 #   ./build/bin/sim_bench --out <jsonPath>   写 UTF-8 基线 JSON 并打印汇总表
 #   ./build/sim_bench                        构建根目录同步副本（同 verify 约定）
 # 纯基线测量工具：只读 include/config.h 的默认参数，不修改任何游戏默认平衡数值。
-# 与 verify 一样显式列出全部 src/*.cpp（不链接 main.cpp；七段同步钟在 sim_bench.cpp 内复刻）。
+# 无头基准与主程序共同链接 src/simulation.cpp（Game/startNewGame/tickWorld/指纹唯一真相源），
+# 不链接 main.cpp、input.cpp、renderer.cpp；terminal.cpp 仍提供共享 tickWorld 事件正文所需的 displayWidth。
 # ---------------------------------------------------------------------------
 add_executable(sim_bench EXCLUDE_FROM_ALL
     tools/sim_bench.cpp
+    src/simulation.cpp
     src/building.cpp
     src/contract.cpp
     src/map.cpp
@@ -106,8 +109,6 @@ add_executable(sim_bench EXCLUDE_FROM_ALL
     src/group.cpp
     src/resident.cpp
     src/fingerprint.cpp
-    src/input.cpp
-    src/renderer.cpp
     src/terminal.cpp
 )
 target_include_directories(sim_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

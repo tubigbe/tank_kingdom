@@ -1,7 +1,7 @@
 // ============================================================================
 // map.cpp —— 地图生成与寻路的实现
 // ----------------------------------------------------------------------------
-// 阅读顺序建议：generate() → 各生成步骤（按调用顺序）→ findPath() → 视线
+// 阅读顺序建议：generate() → 各生成步骤（按调用顺序）→ findPath()
 // ============================================================================
 #include "map.h"
 
@@ -27,7 +27,7 @@ bool GameMap::inBounds(const Vec2& p) const {
 }
 
 Tile GameMap::at(const Vec2& p) const {
-    // 地图外当作高山：不可走、挡视线。调用方不必先判边界。
+    // 地图外当作高山：不可走。调用方不必先判边界。
     if (!inBounds(p)) return Tile::Wall;
     return tiles_[index(p)];
 }
@@ -112,7 +112,7 @@ void GameMap::growMountains(int densityPercent, int iterations, Rng& rng) {
     }
 
     const int rounds = std::clamp(iterations, 0, 10);
-    std::vector<Tile> next(tiles_.size(), Tile::Floor);
+    std::vector<Tile> next;
     for (int round = 0; round < rounds; ++round) {
         next = tiles_;
         for (int y = 1; y < height_ - 1; ++y) {
@@ -121,8 +121,7 @@ void GameMap::growMountains(int densityPercent, int iterations, Rng& rng) {
                 for (int dy = -1; dy <= 1; ++dy) {
                     for (int dx = -1; dx <= 1; ++dx) {
                         if (dx == 0 && dy == 0) continue;
-                        if (!inBounds(Vec2{x + dx, y + dy}) ||
-                            at(Vec2{x + dx, y + dy}) == Tile::Wall) {
+                        if (at(Vec2{x + dx, y + dy}) == Tile::Wall) {
                             ++wallNeighbors;
                         }
                     }
@@ -159,7 +158,7 @@ void GameMap::carveRiver(const MapConfig& cfg, Rng& rng) {
     // 宽度最多 3（中心 ±1），所以中心坐标至少离内部边界 1 格。
     const int minLateral = 2;
     const int maxLateral = lateralLen - 3;
-    if (maxLateral < minLateral || primaryLen < 5) return;  // 地图太小，不强行放河
+    if (maxLateral < minLateral) return;  // 侧向走廊不足，不强行放河（主方向恒 >=5）
 
     // 两条避让带都要留 1 格缓冲：
     //   * 旧的圆形出生保护带：河宽中心 ±1 在 lane ±(clearR+1) 之外；
@@ -358,7 +357,6 @@ void GameMap::replaceOre(const Vec2& spawn, const MapConfig& cfg, Rng& rng) {
         for (const Vec2& p : eligible) {
             if (!used[index(p)]) leftover.push_back(p);
         }
-        if (leftover.empty()) break;
         const Vec2 p = leftover[rng.pick(leftover.size())];
         used[index(p)] = 1;
         setTile(p, Tile::Ore);

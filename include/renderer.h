@@ -6,14 +6,15 @@
 // 显式 --view WxH 使用固定视口，仍不跟随任何实体。
 //
 // 右栏展示：标题/Tick/倍速(含 0.5x)/暂停/种子/指纹；三类资源库存/目标/缺口/压力条；
-// 10x10 据点；四物种自然数/上限 + 铁矿脉格数/总储量；三层状态（含 4 名王国实体）；
+// 据点（默认 10x10，配置驱动）；四物种自然数/上限 + 铁矿脉格数/总储量；三层状态与农场/小麦观测；
 // 主观测 #1 四项分解与 Top3；事件消息与按键提示。
 // v4：第 21 行肉类压力显示两路分解 (手m+饿h)；第 31-38 行每人第二行追加 饱/血/[虚弱]；
 // 虚弱居民在左栏地图与右栏状态行用 Color::BrightRed。
 //
 // Round 2 扩展：左栏单格优先级 居民 > 建筑/农场 > 资源 > 据点 > 地形（居民永远覆盖在最上层）；
 // 右栏显示小麦库存与农场/建筑状态；<=4 名居民且无农业事件时保持旧版精确行位置，
-// >4 名居民时切紧凑摘要（每名居民一行，安全截断/滚动摘要，内宽恒 <=54）。
+// >4 名居民、存在建筑/小麦事件或开启自主经济时切紧凑摘要（最多展示 5 名居民 + 剩余计数提示，
+// 不滚动；所有行经 displayWidth 安全截断，内宽恒 <=54）。
 // 渲染器纯只读：RenderState 只含指针与值快照。所有宽度/补齐/截断只用
 // tk::terminal::displayWidth()；对齐区禁止 Unicode 歧义宽度字符。
 // ============================================================================
@@ -40,7 +41,7 @@ struct KingdomBase;
 struct RenderState {
     const GameMap* map = nullptr;
     const ResourceField* resources = nullptr;
-    const Resident* residents = nullptr;  // 连续数组：默认 2 伐木工 + 1 猎人 + 1 矿工；可选 +工匠 +农民
+    const Resident* residents = nullptr;  // 连续数组：初始 4 元老（伐木工/工匠/猎人/矿工，锁职）+ 自然新增人口
     std::size_t residentCount = 0;
     // Round 2：建筑场地只读快照（左栏画建筑/农场 9 格；右栏画小麦库存与农场状态）。
     const BuildingField* buildings = nullptr;
@@ -92,7 +93,6 @@ struct RenderState {
     double kingdomReward = 1.0;         // 当前即时纯奖励 R_kingdom
     int boundaryMapRadius = 0;          // R_map_boundary
     int boundaryTankRadius = 0;         // R_tank
-    int boundaryTargetRadius = 0;       // R_target = min(R_map_boundary, R_tank)
     int boundarySatietyRequired = 0;    // 单次边界往返精确饱食预算
     int economyCooldown = 0;            // 王国决策冷却剩余 tick
     int populationGrowthCountdown = 0;  // 距离下次固定周期自然增口的剩余 tick

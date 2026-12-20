@@ -37,7 +37,7 @@ namespace tk {
 class Rng {
 public:
     // explicit：不接受 Rng r = 42; 这种隐式转换
-    explicit Rng(std::uint32_t seed) : engine_(seed), seed_(seed) {}
+    explicit Rng(std::uint32_t seed) : engine_(seed) {}
 
     // 闭区间 [lo, hi] 上的均匀整数。
     // 用「拒绝采样」消掉取模偏差：如果直接写 lo + engine() % span，
@@ -79,9 +79,6 @@ public:
     // 一共从底层引擎取了多少个数。用于确定性自检，不参与游戏逻辑。
     std::uint64_t draws() const { return draws_; }
 
-    // 复现一局时把种子打出来用
-    std::uint32_t seed() const { return seed_; }
-
 private:
     // 每取一个原始 32 位数就 +1，这样「抽样次数」是精确的
     std::uint32_t nextRaw() {
@@ -90,7 +87,6 @@ private:
     }
 
     std::mt19937 engine_;        // 标准钉死的算法，跨平台一致
-    std::uint32_t seed_ = 0;     // 留一份种子，方便直接打印/存档
     std::uint64_t draws_ = 0;    // 累计抽样次数 → 进状态指纹
 };
 

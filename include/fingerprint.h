@@ -34,9 +34,6 @@ public:
     static constexpr std::uint64_t kOffsetBasis = 0xcbf29ce484222325ull;
     static constexpr std::uint64_t kPrime = 0x100000001b3ull;
 
-    // 重启一个新的指纹（换一局游戏时用）
-    void reset() { hash_ = kOffsetBasis; }
-
     // 把一个 64 位数折进去。
     // 逐字节异或再乘质数 —— 不能直接 hash_ ^= value，那样会丢掉字节顺序，
     // 比如 (x=1,y=0) 和 (x=0,y=1) 打平成一个数就撞了。

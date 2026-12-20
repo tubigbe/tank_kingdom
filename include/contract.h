@@ -184,7 +184,6 @@ struct KingdomEconomySnapshot {
     int plannedFarms = 0;
     int buildingFarms = 0;
     int completedFarms = 0;
-    int boundFarmers = 0;              // 已绑定完工农场的农民数
     int woodPressure = 0;              // 当前木材压力（0..100）
     int ironPressure = 0;              // 当前铁矿压力（0..100）
     int buildPressure = 0;             // 当前建造压力（0..100）
@@ -193,7 +192,6 @@ struct KingdomEconomySnapshot {
     bool canReassignToFarmer = false;
     bool canReassignToMiner = false;
     bool hasAvailableFarmSite = false;
-    bool hasAvailableSpawnTile = false;
 };
 
 // 尺度无关的边界可达物理指标：王国据点 -> 地图内边界最远角。
@@ -218,8 +216,6 @@ struct KingdomCandidate {
 struct KingdomDecisionRecord {
     std::uint64_t tick = 0;
     KingdomActionKind chosen = KingdomActionKind::Hold;
-    double rewardScore = 0.0;
-    BoundaryReachMetrics boundary{};
     const char* reason = "";
     std::vector<KingdomCandidate> top;
 };

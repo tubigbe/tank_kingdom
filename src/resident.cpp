@@ -95,6 +95,17 @@ bool hasOccupied(const Vec2& p, const std::vector<Vec2>& occupiedByOthers) {
            occupiedByOthers.end();
 }
 
+// 工匠站位合法性：界内可走、未被其他王国实体占用，且在建筑占地内或与其某格正交相邻。
+bool validBuildingStand(const GameMap& map, const Building& b, const Vec2& s,
+                        const std::vector<Vec2>& occupiedByOthers) {
+    if (!map.inBounds(s) || !map.isWalkable(s) || hasOccupied(s, occupiedByOthers)) return false;
+    if (b.contains(s)) return true;
+    for (const Vec2& d : kCardinalDirs) {
+        if (b.contains(s + d)) return true;  // 与占地某格正交相邻
+    }
+    return false;
+}
+
 std::vector<Vec2> findPathAvoiding(const GameMap& map, const Vec2& from, const Vec2& to,
                                    const std::vector<Vec2>& occupiedByOthers) {
     return map.findPath(from, to, [&](const Vec2& p) {
@@ -123,7 +134,6 @@ RoleTraits roleTraits(ResidentRole role, const ResidentConfig& rcfg) {
             break;
         case ResidentRole::Hunter:
             t.attack = std::max(0, rcfg.hunterAttack);
-            t.attackIntervalTicks = std::max(1, rcfg.hunterAttackIntervalTicks);
             t.carryCapacity = std::max(0, rcfg.hunterCarryCapacity);
             t.immuneToHungerWeakening = rcfg.hunterImmuneToHungerWeakening;
             t.meatSatietyRestore =
@@ -232,10 +242,6 @@ int Resident::terrainMoveCost(Tile tile) {
     return 0;
 }
 
-bool Resident::occupiedByOther(const Vec2& p, const std::vector<Vec2>& occupiedByOthers) {
-    return hasOccupied(p, occupiedByOthers);
-}
-
 void Resident::clearTarget() {
     hasTarget_ = false;
     target_ = Vec2{0, 0};
@@ -326,16 +332,14 @@ Resident::TravelTables Resident::buildTravelTables(const GameMap& map, const Kin
     for (int y = std::max(0, base.minY()); y <= std::min(h - 1, base.maxY()); ++y) {
         for (int x = std::max(0, base.minX()); x <= std::min(w - 1, base.maxX()); ++x) {
             const Vec2 p{x, y};
-            if (!map.inBounds(p) || !map.isWalkable(p)) continue;
+            if (!map.isWalkable(p)) continue;
             // Round 2 修复：回程表也必须避开其他王国实体当前占位（与去程 sumGo 对称）。
             // 否则站位旁唯一的据点入口被队友占着时 tBack 会低估实际绕行/等待，
             // 非免疫新职业（工匠/农民）在低饱食下会因门控算错而回不到据点就 Starving。
             if (hasOccupied(p, occupiedByOthers)) continue;
             const std::size_t pi = indexOf(p);
-            if (tables.sumBack[pi] != 0) {
-                tables.sumBack[pi] = 0;
-                open.push({0, pi});
-            }
+            tables.sumBack[pi] = 0;  // 每个界内据点格只作一次种子（初值均为 kUnreachableTicks）
+            open.push({0, pi});
         }
     }
     while (!open.empty()) {
@@ -455,6 +459,18 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
     if (gated) tables = buildTravelTables(map, base, rcfg, occupiedByOthers);
     bool sawFreeCandidate = false;
 
+    // 精确门控统一受理：不可达 -> 跳过；买不起 -> 记诊断并跳过；买得起 -> 写入精确账本字段。
+    auto acceptQuote = [&](WorkOption& option, const TripQuote& quote) {
+        if (!quote.reachable) return false;
+        if (static_cast<TripTicks>(satiety_) < quote.satietyRequired) {
+            probe.sawUnaffordable = true;
+            return false;
+        }
+        option.tripTicks = quote.tTrip;
+        option.satietyRequired = quote.satietyRequired;
+        return true;
+    };
+
     // 非免疫职业按精确 T_trip 严格更小择优（平局保留先出现者）；免疫猎人仍按曼哈顿距离。
     auto consider = [&](const WorkOption& option) {
         if (gated) {
@@ -480,7 +496,7 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
                 continue;
             }
             sawFreeCandidate = true;
-            if (requireUnoccupied && occupiedByOther(r.position, occupiedByOthers)) continue;
+            if (requireUnoccupied && hasOccupied(r.position, occupiedByOthers)) continue;
             WorkOption option;
             option.kind = kind;
             option.entityId = r.id;
@@ -490,13 +506,7 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
             if (gated) {
                 const TripQuote quote = quoteTrip(map, base, rcfg, tables, kind, r.id,
                                                    r.position, r.position);
-                if (!quote.reachable) continue;
-                if (static_cast<TripTicks>(satiety_) < quote.satietyRequired) {
-                    probe.sawUnaffordable = true;
-                    continue;
-                }
-                option.tripTicks = quote.tTrip;
-                option.satietyRequired = quote.satietyRequired;
+                if (!acceptQuote(option, quote)) continue;
             }
             consider(option);
         }
@@ -522,7 +532,7 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
             std::vector<Vec2> stands;
             for (const Vec2& d : kCardinalDirs) {
                 const Vec2 s = orePos + d;
-                if (!map.isWalkable(s) || occupiedByOther(s, occupiedByOthers)) continue;
+                if (!map.isWalkable(s) || hasOccupied(s, occupiedByOthers)) continue;
                 stands.push_back(s);
             }
             sortByDistanceFrom(stands, position_);
@@ -539,13 +549,7 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
                 if (gated) {
                     const TripQuote quote = quoteTrip(map, base, rcfg, tables,
                                                        WorkOption::Kind::Ore, 0, orePos, s);
-                    if (!quote.reachable) continue;
-                    if (static_cast<TripTicks>(satiety_) < quote.satietyRequired) {
-                        probe.sawUnaffordable = true;
-                        continue;
-                    }
-                    option.tripTicks = quote.tTrip;
-                    option.satietyRequired = quote.satietyRequired;
+                    if (!acceptQuote(option, quote)) continue;
                     if (!hasOreOption || option.tripTicks < oreBest.tripTicks) {
                         oreBest = option;
                         hasOreOption = true;
@@ -558,31 +562,13 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
                 }
             }
             if (!hasOreOption) continue;
-            if (gated) {
-                if (!probe.found || oreBest.tripTicks < probe.best.tripTicks) {
-                    probe.found = true;
-                    probe.best = oreBest;
-                }
-            } else if (!probe.found || oreBest.distance < probe.best.distance) {
-                probe.found = true;
-                probe.best = oreBest;
-            }
+            consider(oreBest);
         }
     } else if (role_ == ResidentRole::Builder) {
         // ---- 工匠：探测未被他人认领的 UnderConstruction 工地；在该建筑占地内及四邻中，
         // 枚举可通行且未被其他王国实体占用的站位，逐站位按精确往返 T_trip 择优（非免疫门控）。
         // T_work = 该建筑当前剩余施工 tick（每 tick decide 复算，买不起就立即回据点吃饭）。
         if (buildings != nullptr && bcfg != nullptr) {
-            (void)bcfg;
-            auto standValid = [&](const Building& b, const Vec2& s) {
-                if (!map.inBounds(s) || !map.isWalkable(s)) return false;
-                if (occupiedByOther(s, occupiedByOthers)) return false;
-                if (b.contains(s)) return true;
-                for (const Vec2& d : kCardinalDirs) {
-                    if (b.contains(s + d)) return true;  // 与占地某格正交相邻
-                }
-                return false;
-            };
             for (const Building& b : buildings->all()) {
                 if (b.status != BuildingStatus::UnderConstruction) continue;
                 probe.anyResource = true;
@@ -596,7 +582,7 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
 
                 std::vector<Vec2> stands;
                 auto addStand = [&](const Vec2& s) {
-                    if (!standValid(b, s)) return;
+                    if (!validBuildingStand(map, b, s, occupiedByOthers)) return;
                     if (std::find(stands.begin(), stands.end(), s) != stands.end()) return;
                     stands.push_back(s);
                 };
@@ -623,13 +609,7 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
                         const TripQuote quote = quoteTrip(map, base, rcfg, tables,
                                                            WorkOption::Kind::Construction, b.id,
                                                            b.origin, s, remaining);
-                        if (!quote.reachable) continue;
-                        if (static_cast<TripTicks>(satiety_) < quote.satietyRequired) {
-                            probe.sawUnaffordable = true;
-                            continue;
-                        }
-                        option.tripTicks = quote.tTrip;
-                        option.satietyRequired = quote.satietyRequired;
+                        if (!acceptQuote(option, quote)) continue;
                         consider(option);
                     } else if (s == position_ ||
                                !findPathAvoiding(map, position_, s, occupiedByOthers).empty()) {
@@ -674,7 +654,7 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
                             if (farm->crops[static_cast<std::size_t>(idx)].stage != targetStage) continue;
                             const Vec2 tile = farm->tilePos(idx);
                             if (!map.inBounds(tile) || !map.isWalkable(tile)) continue;
-                            if (occupiedByOther(tile, occupiedByOthers)) continue;  // 未占用（无他人站在该格）
+                            if (hasOccupied(tile, occupiedByOthers)) continue;  // 未占用（无他人站在该格）
                             WorkOption option;
                             option.kind = kind;
                             option.entityId = farm->id;
@@ -689,13 +669,7 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
                                 }
                                 const TripQuote quote = quoteTrip(map, base, rcfg, tables, kind,
                                                                    farm->id, tile, tile, remaining);
-                                if (!quote.reachable) continue;
-                                if (static_cast<TripTicks>(satiety_) < quote.satietyRequired) {
-                                    probe.sawUnaffordable = true;
-                                    continue;
-                                }
-                                option.tripTicks = quote.tTrip;
-                                option.satietyRequired = quote.satietyRequired;
+                                if (!acceptQuote(option, quote)) continue;
                                 consider(option);
                             } else if (tile == position_ ||
                                        !findPathAvoiding(map, position_, tile, occupiedByOthers).empty()) {
@@ -773,7 +747,7 @@ double Resident::selfFit(ResidentState state, bool outside, const ResidentConfig
         case ResidentState::Return: {
             if (!outside) return 0.0;
             // 免疫饥饿虚弱的职业（如猎人）在野外不因饥饿空手折返（否则带不回肉，形成空跑抖动）；
-            // 仅受伤时触发野外回巢，回据点有肉时再由 Rest 吃肉补满。
+            // 仅受伤时触发野外回巢，回据点有粮（肉或小麦）时再由 Rest 进食补满。
             const RoleTraits traits = roleTraits(role_, cfg);
             const double hurt = normalizeInverse(static_cast<double>(hp_), 0.0,
                                                  static_cast<double>(cfg.maxHp));
@@ -781,8 +755,8 @@ double Resident::selfFit(ResidentState state, bool outside, const ResidentConfig
         }
         case ResidentState::Rest: {
             // 已在 Rest 中回血且尚未满血时保留 healFloor=0.25：
-            // 待命期 0.40 + 1.5*0.25 = 0.775 > Idle 0.700；
-            // 满压期有效 alpha=0.60，0.60*0.25 = 0.150 << Work 0.850。
+            // R7 当前 alpha=3.20 / beta=1.0 / lambda=0.20：待命期该地板贡献 3.20*0.25 = 0.80；
+            // 满压期有效 alpha=2.56，仅贡献 2.56*0.25 = 0.64（低于 Work 的 0.85），切态仍由总打分决定。
             const double healFloor =
                 (state_ == ResidentState::Rest && hp_ < cfg.maxHp) ? 0.25 : 0.0;
             return std::max(selfUrgency(cfg), healFloor);
@@ -823,7 +797,7 @@ std::vector<Candidate> Resident::buildAndScore(const GameMap& map, const Kingdom
 
     // Stage 2 Rest 可行性（买不起 = 不许赢）：
     //   1) 必须在据点内；
-    //   2) 仓库有肉且饱食低于退出线（<90），或需要回血且 Healthy && satiety>0。
+    //   2) 仓库有粮（肉或小麦）且饱食低于退出线（<90），或需要回血且 Healthy && satiety>0。
     //      回血只属于 Healthy：Weakened 与 Starving 均不回血（Rest 仍可进食）。
     // 空仓且满血时 Rest 不可行，保证饥饿猎人不会卡在空仓库里躺平。
     // Round 2：吃粮双食物——基地有肉或有小麦都允许据点内 Rest 进食补给。
@@ -986,7 +960,7 @@ void Resident::ensureWorkTarget(const GameMap& map, const ResourceField& field,
         claims.ownerOf(TargetKey::entity(claimedEntityId_)) == id_) {
         const Resource* tree = field.findById(claimedEntityId_);
         if (tree != nullptr && tree->type == ResourceType::Tree &&
-            !occupiedByOther(tree->position, occupiedByOthers) &&
+            !hasOccupied(tree->position, occupiedByOthers) &&
             affordable(WorkOption::Kind::Tree, tree->id, tree->position, tree->position, 0)) {
             target_ = tree->position;
             keep = true;
@@ -1004,7 +978,7 @@ void Resident::ensureWorkTarget(const GameMap& map, const ResourceField& field,
         const bool oreAlive = map.at(target_) == Tile::Ore && map.oreReserveAt(target_) > 0;
         const bool standValid = map.isWalkable(workStandPos_) &&
                                 manhattan(workStandPos_, target_) == 1 &&
-                                !occupiedByOther(workStandPos_, occupiedByOthers);
+                                !hasOccupied(workStandPos_, occupiedByOthers);
         if (oreAlive && standValid &&
             affordable(WorkOption::Kind::Ore, 0, target_, workStandPos_, 0)) {
             keep = true;
@@ -1015,15 +989,7 @@ void Resident::ensureWorkTarget(const GameMap& map, const ResourceField& field,
         // 工匠：旧工地仍 UnderConstruction、站位仍合法且在最新剩余进度下仍买得起 -> 保留旧锁继续施工。
         const Building* site = buildings->findById(claimedEntityId_);
         if (site != nullptr && site->status == BuildingStatus::UnderConstruction) {
-            bool standOk = map.inBounds(workStandPos_) && map.isWalkable(workStandPos_) &&
-                           !occupiedByOther(workStandPos_, occupiedByOthers);
-            if (standOk && !site->contains(workStandPos_)) {
-                bool adjacent = false;
-                for (const Vec2& d : kCardinalDirs) {
-                    if (site->contains(workStandPos_ + d)) adjacent = true;
-                }
-                standOk = adjacent;
-            }
+            const bool standOk = validBuildingStand(map, *site, workStandPos_, occupiedByOthers);
             if (standOk && affordable(WorkOption::Kind::Construction, site->id, site->origin,
                                       workStandPos_, std::max(1, site->remainingBuildTicks()))) {
                 keep = true;
@@ -1050,7 +1016,7 @@ void Resident::ensureWorkTarget(const GameMap& map, const ResourceField& field,
                 }
                 if (kind != WorkOption::Kind::None && workStandPos_ == target_ &&
                     map.isWalkable(workStandPos_) &&
-                    !occupiedByOther(workStandPos_, occupiedByOthers)) {
+                    !hasOccupied(workStandPos_, occupiedByOthers)) {
                     int remaining = fullTicks;
                     if (position_ == target_ && progress_ > 0 && neededTicks_ == fullTicks) {
                         remaining = std::max(1, fullTicks - progress_);
@@ -1322,10 +1288,6 @@ ActionResult Resident::actRest(const ResidentConfig& rcfg, const KingdomBase& ba
     } else {
         restHealAccum_ = 0;
     }
-    if (satiety_ >= rcfg.restExitSatiety && hp_ >= rcfg.maxHp) {
-        // Rest 退出由下一次 choose() 的可行性即时判定（饱食/血量充足时 Rest 不可行），
-        // 不再保留任何完成标记或承诺期。
-    }
     return result;
 }
 
@@ -1385,7 +1347,7 @@ ActionResult Resident::actWorkHunter(GameMap& map, ResourceField& field, TargetC
     }
 
     if (moveCooldown_ > 0) return result;
-    if (!occupiedByOther(target_, occupiedByOthers)) {
+    if (!hasOccupied(target_, occupiedByOthers)) {
         stepToward(map, target_, rcfg, occupiedByOthers);
         return result;
     }
@@ -1393,7 +1355,7 @@ ActionResult Resident::actWorkHunter(GameMap& map, ResourceField& field, TargetC
     std::vector<Vec2> goals;
     for (const Vec2& d : kCardinalDirs) {
         const Vec2 n = target_ + d;
-        if (!map.isWalkable(n) || occupiedByOther(n, occupiedByOthers)) continue;
+        if (!map.isWalkable(n) || hasOccupied(n, occupiedByOthers)) continue;
         goals.push_back(n);
     }
     sortByDistanceFrom(goals, position_);
@@ -1417,7 +1379,7 @@ ActionResult Resident::actWorkMiner(GameMap& map, TargetClaimTable& claims,
     if (!(position_ == workStandPos_)) {
         if (moveCooldown_ > 0) return result;
         if (manhattan(workStandPos_, orePos) != 1 || !map.isWalkable(workStandPos_) ||
-            occupiedByOther(workStandPos_, occupiedByOthers)) {
+            hasOccupied(workStandPos_, occupiedByOthers)) {
             abandonWork(claims);
             return result;
         }
@@ -1442,8 +1404,7 @@ ActionResult Resident::actWorkMiner(GameMap& map, TargetClaimTable& claims,
 ActionResult Resident::actWorkBuilder(GameMap& map, TargetClaimTable& claims,
                                       const ResidentConfig& rcfg,
                                       const std::vector<Vec2>& occupiedByOthers,
-                                      BuildingField* buildings, const BuildingConfig* bcfg) {
-    (void)bcfg;
+                                      BuildingField* buildings, const BuildingConfig* /*bcfg*/) {
     ActionResult result;
     if (buildings == nullptr) return result;
     if (!hasTarget_ || claimedEntityId_ == 0) return result;
@@ -1455,16 +1416,7 @@ ActionResult Resident::actWorkBuilder(GameMap& map, TargetClaimTable& claims,
 
     if (position_ != workStandPos_) {
         if (moveCooldown_ > 0) return result;
-        bool standOk = map.inBounds(workStandPos_) && map.isWalkable(workStandPos_) &&
-                       !occupiedByOther(workStandPos_, occupiedByOthers);
-        if (standOk && !site->contains(workStandPos_)) {
-            bool adjacent = false;
-            for (const Vec2& d : kCardinalDirs) {
-                if (site->contains(workStandPos_ + d)) adjacent = true;
-            }
-            standOk = adjacent;
-        }
-        if (!standOk) {
+        if (!validBuildingStand(map, *site, workStandPos_, occupiedByOthers)) {
             abandonWork(claims);
             return result;
         }
@@ -1512,7 +1464,7 @@ ActionResult Resident::actWorkFarmer(GameMap& map, TargetClaimTable& claims,
     if (position_ != workStandPos_) {
         if (moveCooldown_ > 0) return result;
         if (!map.inBounds(workStandPos_) || !map.isWalkable(workStandPos_) ||
-            occupiedByOther(workStandPos_, occupiedByOthers)) {
+            hasOccupied(workStandPos_, occupiedByOthers)) {
             abandonWork(claims);
             return result;
         }
@@ -1577,7 +1529,7 @@ ActionResult Resident::actReturn(GameMap& map, TargetClaimTable& claims, const R
         for (int x = base.minX(); x <= base.maxX(); ++x) {
             const Vec2 slot{x, y};
             if (!map.inBounds(slot) || !map.isWalkable(slot)) continue;
-            if (occupiedByOther(slot, occupiedByOthers)) continue;
+            if (hasOccupied(slot, occupiedByOthers)) continue;
             slots.push_back(slot);
         }
     }
@@ -1600,7 +1552,7 @@ bool Resident::stepToward(const GameMap& map, const Vec2& goal, const ResidentCo
 
     const Vec2 next = path.front();
     // 执行层二次硬校验：目标格绝不允许被任何其他王国实体占用。
-    if (occupiedByOther(next, occupiedByOthers) || !map.isWalkable(next)) return false;
+    if (hasOccupied(next, occupiedByOthers) || !map.isWalkable(next)) return false;
     const int cost = terrainMoveCost(map.at(next));
     if (cost <= 0) return false;
 

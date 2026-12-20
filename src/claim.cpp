@@ -8,7 +8,7 @@
 namespace tk {
 
 bool TargetClaimTable::isClaimed(const TargetKey& key) const {
-    return claims_.find(key) != claims_.end();
+    return ownerOf(key) != 0;  // 表内值恒非 0（claim 拒绝 owner=0）
 }
 
 bool TargetClaimTable::claim(const TargetKey& key, OwnerId owner) {
