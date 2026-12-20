@@ -60,6 +60,10 @@ constexpr std::array<RoleStaticInfo, kResidentRoleCount> kRoleTable = {{
      "当前没有待施工的工地", "所有工地已被其他工匠锁定"},
     {"Farmer",     "农民",   CarryResource::Wheat, GroupTask::Farm,
      "尚未绑定已完工的农场", "已完工农场均已被其他农民绑定"},
+    {"Civilian",   "居民",   CarryResource::None, GroupTask::Standby,
+     "无职业居民不外出生产", "无职业居民不外出生产"},
+    {"Soldier",    "士兵",   CarryResource::None, GroupTask::Defend,
+     "当前无防御任务", "当前无防御任务"},
 }};
 
 static_assert(static_cast<int>(ResidentRole::Woodcutter) == 0, "kRoleTable 顺序：Woodcutter");
@@ -67,6 +71,8 @@ static_assert(static_cast<int>(ResidentRole::Hunter) == 1, "kRoleTable 顺序：
 static_assert(static_cast<int>(ResidentRole::Miner) == 2, "kRoleTable 顺序：Miner");
 static_assert(static_cast<int>(ResidentRole::Builder) == 3, "kRoleTable 顺序：Builder");
 static_assert(static_cast<int>(ResidentRole::Farmer) == 4, "kRoleTable 顺序：Farmer");
+static_assert(static_cast<int>(ResidentRole::Civilian) == 5, "kRoleTable 顺序：Civilian");
+static_assert(static_cast<int>(ResidentRole::Soldier) == 6, "kRoleTable 顺序：Soldier");
 
 const StateInfo& infoOf(ResidentState state) {
     const std::size_t i = static_cast<std::size_t>(state);
@@ -116,6 +122,32 @@ std::vector<Vec2> findPathAvoiding(const GameMap& map, const Vec2& from, const V
 
 }  // namespace
 
+GroupKind groupOf(ResidentRole role) {
+    switch (role) {
+        case ResidentRole::Civilian: return GroupKind::Civilian;
+        case ResidentRole::Soldier: return GroupKind::Soldier;
+        case ResidentRole::Woodcutter:
+        case ResidentRole::Hunter:
+        case ResidentRole::Miner:
+        case ResidentRole::Builder:
+        case ResidentRole::Farmer: break;
+    }
+    return GroupKind::Worker;
+}
+
+WorkSpecialty specialtyOf(ResidentRole role) {
+    switch (role) {
+        case ResidentRole::Woodcutter: return WorkSpecialty::Woodcutter;
+        case ResidentRole::Hunter: return WorkSpecialty::Hunter;
+        case ResidentRole::Miner: return WorkSpecialty::Miner;
+        case ResidentRole::Builder: return WorkSpecialty::Builder;
+        case ResidentRole::Farmer: return WorkSpecialty::Farmer;
+        case ResidentRole::Soldier: return WorkSpecialty::Soldier;
+        case ResidentRole::Civilian: break;
+    }
+    return WorkSpecialty::None;
+}
+
 const RoleStaticInfo& roleInfo(ResidentRole role) {
     const std::size_t i = static_cast<std::size_t>(role);
     return kRoleTable[i < kRoleTable.size() ? i : 0];
@@ -156,6 +188,14 @@ RoleTraits roleTraits(ResidentRole role, const ResidentConfig& rcfg) {
             // 农民：1 对 1 种收自有农场；非免疫，饱食消耗 1x/3x、Starving 扣血与精确门控与普通工人一致。
             t.attack = 0;
             t.carryCapacity = std::max(0, rcfg.farmerCarryCapacity);
+            t.immuneToHungerWeakening = false;
+            t.meatSatietyRestore = baseMeatRestore;
+            break;
+        case ResidentRole::Civilian:
+        case ResidentRole::Soldier:
+            // 居民与士兵（预留骨架）：不参与生产采集，背负上限 0，非免疫。
+            t.attack = 0;
+            t.carryCapacity = 0;
             t.immuneToHungerWeakening = false;
             t.meatSatietyRestore = baseMeatRestore;
             break;
@@ -454,6 +494,10 @@ Resident::WorkProbe Resident::probeWork(const GameMap& map, const ResourceField&
                                         const BuildingField* buildings,
                                         const BuildingConfig* bcfg) const {
     WorkProbe probe;
+    if (role_ == ResidentRole::Civilian || role_ == ResidentRole::Soldier) {
+        probe.unavailableReason = roleInfo(role_).noResourceReason;
+        return probe;
+    }
     const bool gated = !roleTraits(role_, rcfg).immuneToHungerWeakening;
     TravelTables tables;
     if (gated) tables = buildTravelTables(map, base, rcfg, occupiedByOthers);
@@ -795,15 +839,14 @@ std::vector<Candidate> Resident::buildAndScore(const GameMap& map, const Kingdom
     // 只有 Starving 在野外被冻结、Return 不可行；Weakened 猎人仍可归巢。
     const bool canReturn = !(isStarving() && outside) && (groupWantsReturn || (outside && needsBaseCare));
 
-    // Stage 2 Rest 可行性（买不起 = 不许赢）：
-    //   1) 必须在据点内；
+    // Stage 2/v5 Rest 可行性（买不起 = 不许赢）：
+    //   1) 必须在据点内且有房（homeless_==true 时禁食禁回血，Rest 不可行）；
     //   2) 仓库有粮（肉或小麦）且饱食低于退出线（<90），或需要回血且 Healthy && satiety>0。
     //      回血只属于 Healthy：Weakened 与 Starving 均不回血（Rest 仍可进食）。
     // 空仓且满血时 Rest 不可行，保证饥饿猎人不会卡在空仓库里躺平。
-    // Round 2：吃粮双食物——基地有肉或有小麦都允许据点内 Rest 进食补给。
-    const bool needsEatInRest = baseHasFood && (satiety_ < rcfg.restExitSatiety);
-    const bool needsHealInRest = (condition_ == ResidentCondition::Healthy) && (satiety_ > 0) &&
-                                 (hp_ < rcfg.maxHp);
+    const bool needsEatInRest = !homeless_ && baseHasFood && (satiety_ < rcfg.restExitSatiety);
+    const bool needsHealInRest = !homeless_ && (condition_ == ResidentCondition::Healthy) &&
+                                 (satiety_ > 0) && (hp_ < rcfg.maxHp);
     const bool canRest = inside && (needsEatInRest || needsHealInRest);
 
     const double workDistance = probe.found ? static_cast<double>(probe.best.distance) : 0.0;
@@ -865,6 +908,9 @@ std::vector<Candidate> Resident::buildAndScore(const GameMap& map, const Kingdom
                 if (outside) {
                     candidate.feasible = false;
                     candidate.note = "需先回据点才能进食休息";
+                } else if (homeless_) {
+                    candidate.feasible = false;
+                    candidate.note = "无家可归，无法在据点进食休养";
                 } else if (!canRest) {
                     candidate.feasible = false;
                     candidate.note = (!baseHasFood && satiety_ < rcfg.restExitSatiety && !needsHealInRest)
@@ -1129,17 +1175,14 @@ void Resident::settlePhysiology(const ResidentConfig& rcfg, const KingdomBase& b
         const RoleTraits traits = roleTraits(role_, rcfg);
         if (traits.immuneToHungerWeakening) {
             // 免疫职业（如猎人）：首次饿到 0 进入 Weakened，而非 Starving。
-            // 绝不扣血、不打断 Work 打猎与 Return 归巢；Weakened 期间不回血（actRest 只认 Healthy）。
+            // 绝不因饥饿扣血、不打断 Work 打猎与 Return 归巢；Weakened 期间不回血（actRest 只认 Healthy）。
             if (condition_ != ResidentCondition::Weakened) {
                 condition_ = ResidentCondition::Weakened;
                 result.enteredWeakened = true;
             }
             starveDamageCooldown_ = 0;
             satietyDrainAccum_ = 0;
-            return;
-        }
-
-        if (condition_ != ResidentCondition::Starving) {
+        } else if (condition_ != ResidentCondition::Starving) {
             // 非免疫职业首次饿到 0：进入 Starving；当 tick 只装填倒计时，不扣血、不递减。
             condition_ = ResidentCondition::Starving;
             result.enteredStarving = true;
@@ -1151,15 +1194,31 @@ void Resident::settlePhysiology(const ResidentConfig& rcfg, const KingdomBase& b
                 state_ = ResidentState::Idle;
             }
         } else {
-            // 已处于 Starving：倒计时到期扣血，保底 minHpFloor；仅实际扣血才置 tookStarveDamage。
+            // 已处于 Starving：倒计时到期扣血（v5 移除 minHpFloor，允许降至 0 触发死亡）。
             if (starveDamageCooldown_ > 0) --starveDamageCooldown_;
             if (starveDamageCooldown_ <= 0) {
                 const int before = hp_;
-                hp_ = std::max(rcfg.minHpFloor, hp_ - std::max(0, rcfg.starveDamageAmount));
+                hp_ = std::max(0, hp_ - std::max(0, rcfg.starveDamageAmount));
                 if (hp_ < before) result.tookStarveDamage = true;
                 starveDamageCooldown_ = std::max(1, rcfg.starveDamageIntervalTicks);
             }
         }
+    }
+
+    // v5 无家可归惩罚：全员平等（含免疫饥饿扣血的猎人与 4 元老），每 tick 固定扣血直至死亡。
+    if (homeless_ && hp_ > 0) {
+        const int dmg = std::max(0, rcfg.homelessDamagePerTick);
+        if (dmg > 0) {
+            const int before = hp_;
+            hp_ = std::max(0, hp_ - dmg);
+            if (hp_ < before) result.tookHomelessDamage = true;
+        }
+    }
+
+    if (hp_ <= 0 && state_ == ResidentState::Work) {
+        releaseClaim(claims);
+        clearTarget();
+        state_ = ResidentState::Idle;
     }
 }
 
@@ -1190,16 +1249,17 @@ int Resident::applyMeal(CarryResource foodType, const ResidentConfig& rcfg) {
     return satiety_ - before;
 }
 
-ResidentStatusReport Resident::makeStatusReport(const ResidentConfig& rcfg) const {
-    const RoleTraits traits = roleTraits(role_, rcfg);
-    ResidentStatusReport report;
-    report.residentId = id_;
+MemberReport Resident::makeMemberReport(const ResidentConfig& rcfg, bool insideBase,
+                                        bool boundToFarm) const {
+    MemberReport report;
+    report.id = id_;
+    report.group = groupOf(role_);
+    report.specialty = specialtyOf(role_);
     report.satiety = satiety_;
     report.maxSatiety = rcfg.maxSatiety;
-    report.hp = hp_;
-    report.maxHp = rcfg.maxHp;
     report.condition = condition_;
-    report.meatSatietyRestore = traits.meatSatietyRestore;
+    report.homeless = homeless_;
+    report.reassignable = !roleLocked_ && insideBase && !isCarrying() && !boundToFarm;
     return report;
 }
 
@@ -1213,6 +1273,10 @@ ActionResult Resident::execute(GameMap& map, ResourceField& field, TargetClaimTa
 
     ActionResult result;
     settlePhysiology(rcfg, base, claims, result);
+    if (hp_ <= 0) {
+        // 已死亡：跳过本 tick 所有动作与吃粮申请，等待内核 ⑥-1a 原子移除与清理。
+        return result;
+    }
 
     if (state_ != ResidentState::Rest) restHealAccum_ = 0;
 
@@ -1247,6 +1311,9 @@ ActionResult Resident::execute(GameMap& map, ResourceField& field, TargetClaimTa
                     case ResidentRole::Farmer:
                         action = actWorkFarmer(map, claims, rcfg, occupiedByOthers, buildings, bcfg);
                         break;
+                    case ResidentRole::Civilian:
+                    case ResidentRole::Soldier:
+                        break;
                 }
                 break;
         }
@@ -1262,9 +1329,9 @@ ActionResult Resident::execute(GameMap& map, ResourceField& field, TargetClaimTa
         result.cropHarvested = action.cropHarvested;
     }
 
-    // ⑤ 吃粮申请：仅据点内 Idle/Rest、冷却结束、饱食度 <= 触发线。
+    // ⑤ 吃粮申请：仅据点内 Idle/Rest、存活、有房（!homeless_）、冷却结束、饱食度 <= 触发线。
     // 这里只申报“想吃一份粮”，不扣库存、不加饱食度；等 ⑥-2 按职业优先级权威扣肉/小麦后回调 applyMeal。
-    if (base.contains(position_) &&
+    if (!homeless_ && hp_ > 0 && base.contains(position_) &&
         (state_ == ResidentState::Idle || state_ == ResidentState::Rest) &&
         eatCooldown_ == 0 && satiety_ <= rcfg.eatTriggerSatiety) {
         result.requestEatFood = true;
@@ -1274,9 +1341,9 @@ ActionResult Resident::execute(GameMap& map, ResourceField& field, TargetClaimTa
 
 ActionResult Resident::actRest(const ResidentConfig& rcfg, const KingdomBase& base) {
     ActionResult result;
-    // 回血只允许 Healthy && satiety>0 && hp<maxHp；Weakened 与 Starving 都不回血。
-    if (base.contains(position_) && condition_ == ResidentCondition::Healthy && satiety_ > 0 &&
-        hp_ < rcfg.maxHp) {
+    // 回血只允许 !homeless_ && Healthy && satiety>0 && hp<maxHp；无家可归、Weakened、Starving 均不回血。
+    if (!homeless_ && base.contains(position_) && condition_ == ResidentCondition::Healthy &&
+        satiety_ > 0 && hp_ < rcfg.maxHp) {
         ++restHealAccum_;
         const int interval = std::max(1, rcfg.restHealIntervalTicks);
         if (restHealAccum_ >= interval) {
@@ -1582,12 +1649,13 @@ void Resident::mixInto(Fingerprint& fp) const {
     fp.mix(satiety_);
     fp.mix(armor_);
 
-    // v4 生理状态：一个都不能漏。
+    // v4/v5 生理状态：一个都不能漏。
     fp.mix(satietyDrainAccum_);
     fp.mix(starveDamageCooldown_);
     fp.mix(eatCooldown_);
     fp.mix(restHealAccum_);
     fp.mix(static_cast<int>(condition_));
+    fp.mix(homeless_ ? 1 : 0);
 
     fp.mix(moveCooldown_);
 

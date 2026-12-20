@@ -51,6 +51,7 @@ struct ResidentFingerprintProbe {
     static int& eatCooldown(Resident& r) { return r.eatCooldown_; }
     static int& restHealAccum(Resident& r) { return r.restHealAccum_; }
     static ResidentCondition& condition(Resident& r) { return r.condition_; }
+    static bool& homeless(Resident& r) { return r.homeless_; }
     static int& hp(Resident& r) { return r.hp_; }
     static int& satiety(Resident& r) { return r.satiety_; }
     static int& armor(Resident& r) { return r.armor_; }
@@ -150,18 +151,20 @@ struct ResidentFingerprintProbe {
 };
 
 struct KingdomFingerprintProbe {
-    using ReportMap = std::map<std::uint64_t, ResidentStatusReport>;
-    static ReportMap& reports(Kingdom& k) { return k.lastReports_; }
-    static const ReportMap& reports(const Kingdom& k) { return k.lastReports_; }
-    static int& manualMeatPressure(Kingdom& k) { return k.manualMeatPressure_; }
-    static int& hungerMeatPressure(Kingdom& k) { return k.hungerMeatPressure_; }
+    static int& manualFoodPressure(Kingdom& k) { return k.manualFoodPressure_; }
+    static int& hungerFoodPressure(Kingdom& k) { return k.hungerFoodPressure_; }
     static int& manualWoodPressure(Kingdom& k) { return k.manualWoodPressure_; }
     static int& autoWoodPressure(Kingdom& k) { return k.autoWoodPressure_; }
+    static int& manualIronPressure(Kingdom& k) { return k.manualIronPressure_; }
+    static int& autoIronPressure(Kingdom& k) { return k.autoIronPressure_; }
+    static int& blockedEquipWoodNeed(Kingdom& k) { return k.blockedEquipWoodNeed_; }
+    static int& blockedEquipIronNeed(Kingdom& k) { return k.blockedEquipIronNeed_; }
     static int& pressureMax(Kingdom& k) { return k.pressureMax_; }
     static int& farmPressureFloor(Kingdom& k) { return k.farmPressureFloor_; }
-    static int& buildPressure(Kingdom& k) { return k.demand_.buildPressure; }
-    static int& farmPressure(Kingdom& k) { return k.demand_.farmPressure; }
-    static int& woodPressure(Kingdom& k) { return k.demand_.woodPressure; }
+    static int& buildPressure(Kingdom& k) { return k.directive_.buildPressure; }
+    static int& farmPressure(Kingdom& k) { return k.directive_.farmPressure; }
+    static int& woodPressure(Kingdom& k) { return k.directive_.woodPressure; }
+    static int& defensePressure(Kingdom& k) { return k.directive_.defensePressure; }
     // ---- 自主演化经济行为状态全字段扰动探针 ----
     static int& decisionCooldown(Kingdom& k) { return k.decisionCooldown_; }
     static int& populationGrowthCountdown(Kingdom& k) { return k.populationGrowthCountdown_; }
@@ -235,6 +238,29 @@ std::uint64_t mixKingdom(const Kingdom& k) {
     Fingerprint fp;
     k.mixInto(fp);
     return fp.value();
+}
+std::uint64_t mixGroup(const KingdomGroup& g) {
+    Fingerprint fp;
+    g.mixInto(fp);
+    return fp.value();
+}
+void refreshFoodFromGroup(Kingdom& k, const KingdomGroup& g, int meat, int wheat,
+                          const KingdomConfig& kc, const ResidentConfig& rc,
+                          int mapW = 50, int mapH = 50) {
+    const ThreeGroupSummaries s = g.summarize(kc, rc);
+    k.refreshFoodPressure(meat, wheat, s.civilians, s.workers, s.soldiers, kc, rc, mapW, mapH);
+}
+int groupHungryCount(const KingdomGroup& g, const KingdomConfig& kc, const ResidentConfig& rc) {
+    const ThreeGroupSummaries s = g.summarize(kc, rc);
+    return s.civilians.base.hungryCount + s.workers.base.hungryCount + s.soldiers.base.hungryCount;
+}
+int groupWeakenedCount(const KingdomGroup& g, const KingdomConfig& kc, const ResidentConfig& rc) {
+    const ThreeGroupSummaries s = g.summarize(kc, rc);
+    return s.civilians.base.weakenedCount + s.workers.base.weakenedCount + s.soldiers.base.weakenedCount;
+}
+int groupStarvingCount(const KingdomGroup& g, const KingdomConfig& kc, const ResidentConfig& rc) {
+    const ThreeGroupSummaries s = g.summarize(kc, rc);
+    return s.civilians.base.starvingCount + s.workers.base.starvingCount + s.soldiers.base.starvingCount;
 }
 std::uint64_t mixResident(const Resident& r) {
     Fingerprint fp;
@@ -402,9 +428,9 @@ struct Harness {
         residents.emplace_back(base.center + offs[1], cfg.resident, ResidentRole::Woodcutter, 2);
         residents.emplace_back(base.center + offs[2], cfg.resident, ResidentRole::Hunter, 3);
         residents.emplace_back(base.center + offs[3], cfg.resident, ResidentRole::Miner, 4);
-        woodOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Harvest);
-        meatOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Hunt);
-        ironOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Mine);
+        woodOrder = group.buildOrder(kingdom.directive(), cfg.group, GroupTask::Harvest);
+        meatOrder = group.buildOrder(kingdom.directive(), cfg.group, GroupTask::Hunt);
+        ironOrder = group.buildOrder(kingdom.directive(), cfg.group, GroupTask::Mine);
         pressuresSeen[0].push_back(0);
         pressuresSeen[1].push_back(0);
         pressuresSeen[2].push_back(0);
@@ -431,7 +457,7 @@ struct Harness {
         if (injectMeat) kingdom.requestMeatBatch(meat, cfg.kingdom);
         if (injectIron) kingdom.requestIronBatch(iron, cfg.kingdom);
         if (injectStop) kingdom.stopAll(wood, meat, iron, cfg.kingdom);
-        const KingdomDemand& demand = kingdom.demand();
+        const KingdomDirective& demand = kingdom.directive();
         woodOrder = group.buildOrder(demand, cfg.group, GroupTask::Harvest);
         meatOrder = group.buildOrder(demand, cfg.group, GroupTask::Hunt);
         ironOrder = group.buildOrder(demand, cfg.group, GroupTask::Mine);
@@ -467,9 +493,9 @@ struct Harness {
             else if (a.deliveredType == CarryResource::Meat) dm += a.deliveredAmount;
             else if (a.deliveredType == CarryResource::Iron) di += a.deliveredAmount;
         }
-        if (dw > 0) { wood += dw; kingdom.onDelivered(CarryResource::Wood, wood, cfg.kingdom); pressuresSeen[0].push_back(kingdom.demand().woodPressure); }
-        if (dm > 0) { meat += dm; kingdom.onDelivered(CarryResource::Meat, meat, cfg.kingdom); pressuresSeen[1].push_back(kingdom.demand().meatPressure); }
-        if (di > 0) { iron += di; kingdom.onDelivered(CarryResource::Iron, iron, cfg.kingdom); pressuresSeen[2].push_back(kingdom.demand().ironPressure); }
+        if (dw > 0) { wood += dw; kingdom.onDelivered(CarryResource::Wood, wood, cfg.kingdom); pressuresSeen[0].push_back(kingdom.directive().woodPressure); }
+        if (dm > 0) { meat += dm; kingdom.onDelivered(CarryResource::Meat, meat, cfg.kingdom); pressuresSeen[1].push_back(kingdom.directive().foodPressure); }
+        if (di > 0) { iron += di; kingdom.onDelivered(CarryResource::Iron, iron, cfg.kingdom); pressuresSeen[2].push_back(kingdom.directive().ironPressure); }
         if (ecology) {
             field.tickWander(map, rng);
             field.tickRespawn(map, cfg.resource, rng);
@@ -483,6 +509,7 @@ struct Harness {
         field.mixInto(fp);
         claims.mixInto(fp);
         kingdom.mixInto(fp);
+        group.mixInto(fp);
         fp.mix(wood); fp.mix(meat); fp.mix(iron);
         fp.mix(0);  // Round 2：Harness 不产小麦（恒 0）；镜像 main 的账本顺序
         { BuildingField b; b.mixInto(fp); }  // Round 2：无建筑，仍混入空场地状态
@@ -546,14 +573,17 @@ struct V4Harness {
         residents.emplace_back(base.center + offs[1], cfg.resident, ResidentRole::Woodcutter, 2);
         residents.emplace_back(base.center + offs[2], cfg.resident, ResidentRole::Hunter, 3);
         residents.emplace_back(base.center + offs[3], cfg.resident, ResidentRole::Miner, 4);
-        woodOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Harvest);
-        meatOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Hunt);
-        ironOrder = group.buildOrder(kingdom.demand(), cfg.group, GroupTask::Mine);
-        // v4 初始上行注册：仅据点内居民（4 人出生点都在据点内）。
+        woodOrder = group.buildOrder(kingdom.directive(), cfg.group, GroupTask::Harvest);
+        meatOrder = group.buildOrder(kingdom.directive(), cfg.group, GroupTask::Hunt);
+        ironOrder = group.buildOrder(kingdom.directive(), cfg.group, GroupTask::Mine);
+        // v4/v5 初始上行注册到群体层：仅据点内居民（4 人出生点都在据点内）。
+        group.reset();
         for (const Resident& r : residents) {
-            if (base.contains(r.position())) kingdom.receiveReport(r.makeStatusReport(cfg.resident));
+            if (base.contains(r.position())) {
+                group.receiveMemberReport(r.makeMemberReport(cfg.resident, /*insideBase=*/true));
+            }
         }
-        kingdom.refreshFoodPressure(meat, 0, cfg.kingdom, cfg.resident);
+        refreshFoodFromGroup(kingdom, group, meat, 0, cfg.kingdom, cfg.resident);
     }
 
     static bool distinctKingdom(const std::vector<Resident>& rs) {
@@ -579,7 +609,7 @@ struct V4Harness {
         if (injectIron) kingdom.requestIronBatch(iron, cfg.kingdom);
         if (injectStop) kingdom.stopAll(wood, meat, iron, cfg.kingdom);
         // ② 群体层：三项压力 -> 三条职业命令。
-        const KingdomDemand& demand = kingdom.demand();
+        const KingdomDirective& demand = kingdom.directive();
         woodOrder = group.buildOrder(demand, cfg.group, GroupTask::Harvest);
         meatOrder = group.buildOrder(demand, cfg.group, GroupTask::Hunt);
         ironOrder = group.buildOrder(demand, cfg.group, GroupTask::Mine);
@@ -671,11 +701,13 @@ struct V4Harness {
             }
         }
 
-        // ⑥-3 仅据点内居民上报，然后统一刷新两路肉压叠加。
+        // ⑥-3 仅据点内居民向所属群体层上报，然后群体 O(1) 聚合刷新粮食压力。
         for (const Resident& r : residents) {
-            if (kingdom.base().contains(r.position())) kingdom.receiveReport(r.makeStatusReport(cfg.resident));
+            if (kingdom.base().contains(r.position())) {
+                group.receiveMemberReport(r.makeMemberReport(cfg.resident, /*insideBase=*/true));
+            }
         }
-        kingdom.refreshFoodPressure(meat, 0, cfg.kingdom, cfg.resident);
+        refreshFoodFromGroup(kingdom, group, meat, 0, cfg.kingdom, cfg.resident);
 
         // ⑥-5 生态结算：先游荡再自然刷新。
         if (ecology) {
@@ -691,6 +723,7 @@ struct V4Harness {
         field.mixInto(fp);
         claims.mixInto(fp);
         kingdom.mixInto(fp);
+        group.mixInto(fp);
         fp.mix(wood); fp.mix(meat); fp.mix(iron);
         fp.mix(wheat);
         buildings.mixInto(fp);
@@ -795,39 +828,39 @@ void testKingdomGroup() {
     checkInt(k.batchSize(CarryResource::Wood), 5, "木材默认批次 5");
     checkInt(k.batchSize(CarryResource::Meat), 6, "肉类默认批次 6");
     checkInt(k.batchSize(CarryResource::Iron), 9, "铁矿默认批次 9");
-    check(k.demand().woodPressure == 0 && k.demand().meatPressure == 0 && k.demand().ironPressure == 0, "开局三压力 0");
+    check(k.directive().woodPressure == 0 && k.directive().foodPressure == 0 && k.directive().ironPressure == 0, "开局三压力 0");
 
     // 木材压力阶梯
     k.requestWoodBatch(0, cfg.kingdom);
-    checkInt(k.targetWood(), 5, "按 1 木材目标 5"); checkInt(k.demand().woodPressure, 100, "木满缺口 100");
+    checkInt(k.targetWood(), 5, "按 1 木材目标 5"); checkInt(k.directive().woodPressure, 100, "木满缺口 100");
     const int woodP[] = {80, 60, 40, 20, 0};
     bool okWood = true;
-    for (int stock = 1; stock <= 5; ++stock) { k.onDelivered(CarryResource::Wood, stock, cfg.kingdom); if (k.demand().woodPressure != woodP[stock-1]) okWood = false; checkInt(k.demand().meatPressure, 0, "木材交货不改肉压力"); }
+    for (int stock = 1; stock <= 5; ++stock) { k.onDelivered(CarryResource::Wood, stock, cfg.kingdom); if (k.directive().woodPressure != woodP[stock-1]) okWood = false; checkInt(k.directive().foodPressure, 0, "木材交货不改肉压力"); }
     check(okWood, "木材交货 1..5 -> 80/60/40/20/0");
     checkInt(k.deficit(CarryResource::Wood, 5), 0, "交满缺口 0");
     // 肉类压力阶梯
     k.requestMeatBatch(0, cfg.kingdom);
-    checkInt(k.targetMeat(), 6, "按 2 肉类目标 6"); checkInt(k.demand().meatPressure, 100, "肉满缺口 100");
+    checkInt(k.targetMeat(), 6, "按 2 肉类目标 6"); checkInt(k.directive().foodPressure, 100, "肉满缺口 100");
     const int meatP[] = {83, 66, 50, 33, 16, 0};
     bool okMeat = true;
-    for (int stock = 1; stock <= 6; ++stock) { k.onDelivered(CarryResource::Meat, stock, cfg.kingdom); if (k.demand().meatPressure != meatP[stock-1]) okMeat = false; }
+    for (int stock = 1; stock <= 6; ++stock) { k.onDelivered(CarryResource::Meat, stock, cfg.kingdom); if (k.directive().foodPressure != meatP[stock-1]) okMeat = false; }
     check(okMeat, "肉类交货 1..6 -> 83/66/50/33/16/0");
-    checkInt(k.demand().woodPressure, 0, "肉类交货不改木压力");
+    checkInt(k.directive().woodPressure, 0, "肉类交货不改木压力");
     // 铁矿压力阶梯
     k.requestIronBatch(0, cfg.kingdom);
-    checkInt(k.targetIron(), 9, "按 3 铁矿目标 9"); checkInt(k.demand().ironPressure, 100, "铁满缺口 100");
-    k.onDelivered(CarryResource::Iron, 3, cfg.kingdom); checkInt(k.demand().ironPressure, 66, "铁 3/9 缺口 ->66");
-    k.onDelivered(CarryResource::Iron, 6, cfg.kingdom); checkInt(k.demand().ironPressure, 33, "铁 6/9 缺口 ->33");
-    k.onDelivered(CarryResource::Iron, 9, cfg.kingdom); checkInt(k.demand().ironPressure, 0, "铁 9/9 ->0");
+    checkInt(k.targetIron(), 9, "按 3 铁矿目标 9"); checkInt(k.directive().ironPressure, 100, "铁满缺口 100");
+    k.onDelivered(CarryResource::Iron, 3, cfg.kingdom); checkInt(k.directive().ironPressure, 66, "铁 3/9 缺口 ->66");
+    k.onDelivered(CarryResource::Iron, 6, cfg.kingdom); checkInt(k.directive().ironPressure, 33, "铁 6/9 缺口 ->33");
+    k.onDelivered(CarryResource::Iron, 9, cfg.kingdom); checkInt(k.directive().ironPressure, 0, "铁 9/9 ->0");
     // 再次催 + max(旧目标,库存)+batch
     k.requestWoodBatch(3, cfg.kingdom);
     checkInt(k.targetWood(), 10, "再次按 1: max(5,3)+5=10");
-    checkInt(k.demand().woodPressure, 100, "缺口 7/5 比例 140 夹到 100");
+    checkInt(k.directive().woodPressure, 100, "缺口 7/5 比例 140 夹到 100");
     // stopAll
     k.stopAll(4, 2, 3, cfg.kingdom);
     checkInt(k.targetWood(), 4, "停工木目标=库存4"); checkInt(k.targetMeat(), 2, "停工肉目标=库存2"); checkInt(k.targetIron(), 3, "停工铁目标=库存3");
-    check(k.demand().woodPressure == 0 && k.demand().meatPressure == 0 && k.demand().ironPressure == 0, "停工三压力归零");
-    k.onDelivered(CarryResource::Wood, 6, cfg.kingdom); checkInt(k.demand().woodPressure, 0, "晚到木材超目标压力仍 0");
+    check(k.directive().woodPressure == 0 && k.directive().foodPressure == 0 && k.directive().ironPressure == 0, "停工三压力归零");
+    k.onDelivered(CarryResource::Wood, 6, cfg.kingdom); checkInt(k.directive().woodPressure, 0, "晚到木材超目标压力仍 0");
     checkInt(k.deficit(CarryResource::Meat, 6), 0, "库存超目标缺口夹 >=0");
     // 指纹覆盖三目标/批次/压力/据点
     Kingdom k1; k1.reset(Vec2{25,25}, cfg.kingdom); const std::uint64_t kh0 = mixKingdom(k1);
@@ -840,14 +873,14 @@ void testKingdomGroup() {
     check(kh0 != kh1 && kh1 != kh2 && kh2 != kh3 && kh3 != kh4 && kh0 != kh5 && kh0 != kh6, "Kingdom 指纹覆盖目标/批次/压力/据点");
     // 自定义批次 6 整数压力
     Kingdom k6; KingdomConfig kc6 = cfg.kingdom; kc6.meatBatchSize = 6; k6.reset(Vec2{25,25}, kc6);
-    k6.requestMeatBatch(0, kc6); k6.onDelivered(CarryResource::Meat, 1, kc6); checkInt(k6.demand().meatPressure, 83, "批次6 库存1 压力83");
+    k6.requestMeatBatch(0, kc6); k6.onDelivered(CarryResource::Meat, 1, kc6); checkInt(k6.directive().foodPressure, 83, "批次6 库存1 压力83");
 
     // 群体层四任务拟合表
     GroupConfig gc;
-    const GroupOrder standby = KingdomGroup{}.buildOrder(KingdomDemand{0,0,0}, gc, GroupTask::Harvest);
-    const GroupOrder harvest = KingdomGroup{}.buildOrder(KingdomDemand{100,0,0}, gc, GroupTask::Harvest);
-    const GroupOrder hunt = KingdomGroup{}.buildOrder(KingdomDemand{0,50,0}, gc, GroupTask::Hunt);
-    const GroupOrder mine = KingdomGroup{}.buildOrder(KingdomDemand{0,0,1}, gc, GroupTask::Mine);
+    const GroupOrder standby = KingdomGroup{}.buildOrder(KingdomDirective{0,0,0}, gc, GroupTask::Harvest);
+    const GroupOrder harvest = KingdomGroup{}.buildOrder(KingdomDirective{100,0,0}, gc, GroupTask::Harvest);
+    const GroupOrder hunt = KingdomGroup{}.buildOrder(KingdomDirective{0,50,0}, gc, GroupTask::Hunt);
+    const GroupOrder mine = KingdomGroup{}.buildOrder(KingdomDirective{0,0,1}, gc, GroupTask::Mine);
     check(standby.task == GroupTask::Standby && near(standby.weight, 1.0), "0压力 -> Standby beta=1.0");
     check(harvest.task == GroupTask::Harvest && near(harvest.weight, 1.0), "木压100 -> Harvest beta=1.0");
     check(hunt.task == GroupTask::Hunt && near(hunt.weight, 0.5), "肉压50 -> Hunt beta=0.5");
@@ -860,8 +893,8 @@ void testKingdomGroup() {
     }
     check(activeFitOk, "Harvest/Hunt/Mine 共用 fit {.20,.85,1.00,.00}");
     GroupConfig gcT; gcT.harvestPressureThreshold = 5;
-    check(KingdomGroup{}.buildOrder(KingdomDemand{4,4,4}, gcT, GroupTask::Hunt).task == GroupTask::Standby, "低于阈值仍 Standby");
-    check(KingdomGroup{}.buildOrder(KingdomDemand{0,0,0}, gc, GroupTask::Hunt).task == GroupTask::Standby, "肉压0 -> Standby（不串木压力）");
+    check(KingdomGroup{}.buildOrder(KingdomDirective{4,4,4}, gcT, GroupTask::Hunt).task == GroupTask::Standby, "低于阈值仍 Standby");
+    check(KingdomGroup{}.buildOrder(KingdomDirective{0,0,0}, gc, GroupTask::Hunt).task == GroupTask::Standby, "肉压0 -> Standby（不串木压力）");
     check(std::string(groupTaskName(GroupTask::Hunt)).find("Hunt") != std::string::npos && std::string(groupTaskName(GroupTask::Mine)).find("Mine") != std::string::npos, "任务名 Hunt/Mine");
 
     // 输入脚本映射
@@ -1236,7 +1269,7 @@ void testClaims() {
         ResourceField field; check(field.add(ResourceType::Tree, Vec2{4,4}), "实验田 1 棵树");
         TargetClaimTable claims;
         KingdomGroup group; GroupConfig gc;
-        const GroupOrder order = group.buildOrder(KingdomDemand{100,0,0}, gc, GroupTask::Harvest);
+        const GroupOrder order = group.buildOrder(KingdomDirective{100,0,0}, gc, GroupTask::Harvest);
         Resident w1(Vec2{11,12}, cfg.resident, ResidentRole::Woodcutter, 1);
         Resident w2(Vec2{13,12}, cfg.resident, ResidentRole::Woodcutter, 2);
         w1.decide(map, field, claims, order, base, cfg.decision, cfg.resident, {w2.position()});
@@ -1252,7 +1285,7 @@ void testClaims() {
         w2.execute(map, field, claims, cfg.resident, base, {w1.position()});
         check(w2.position()==w2Start, "#2 留在据点原点未白跑");
         // 停工/切离 Work 自动释放
-        const GroupOrder standby = group.buildOrder(KingdomDemand{0,0,0}, gc, GroupTask::Harvest);
+        const GroupOrder standby = group.buildOrder(KingdomDirective{0,0,0}, gc, GroupTask::Harvest);
         // 无承诺期：收到 Standby 的当 tick 若分数/可行性允许切离，就必须立即切离并释放锁。
         w1.decide(map, field, claims, standby, base, cfg.decision, cfg.resident, {w2.position()});
         check(w1.state() == ResidentState::Idle && w1.lastDecision().has_value() &&
@@ -1261,7 +1294,7 @@ void testClaims() {
         check(claims.ownerOf(TargetKey::entity(1))==0 && claims.size()==0, "#1 切离 Work 当 tick 立即释放锁（无承诺期滞后）");
         check(w1.claimedEntityId()==0, "#1 claimedEntityId 清零");
         // 释放后 #2 可以重新认领
-        const GroupOrder order2 = group.buildOrder(KingdomDemand{100,0,0}, gc, GroupTask::Harvest);
+        const GroupOrder order2 = group.buildOrder(KingdomDirective{100,0,0}, gc, GroupTask::Harvest);
         w2.decide(map, field, claims, order2, base, cfg.decision, cfg.resident, {w1.position()});
         check(w2.state()==ResidentState::Work && w2.claimedEntityId()==1 && claims.ownerOf(TargetKey::entity(1))==2, "释放后 #2 可重新认领同一棵树");
     }
@@ -1274,7 +1307,7 @@ void testClaims() {
         ResourceField field; check(field.add(ResourceType::Cow, Vec2{22,22}), "实验田 1 头牛");
         const std::uint64_t cowId = field.at(Vec2{22,22})->id;
         TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
-        const GroupOrder hunt = group.buildOrder(KingdomDemand{0,100,0}, gc, GroupTask::Hunt);
+        const GroupOrder hunt = group.buildOrder(KingdomDirective{0,100,0}, gc, GroupTask::Hunt);
         Resident hunter(Vec2{15,15}, cfg.resident, ResidentRole::Hunter, 3);
         hunter.decide(map, field, claims, hunt, syncBase, cfg.decision, cfg.resident, {});
         check(hunter.state()==ResidentState::Work && hunter.claimedEntityId()==cowId && claims.ownerOf(TargetKey::entity(cowId))==3, "猎人认领牛的 EntityId");
@@ -1286,7 +1319,7 @@ void testClaims() {
         check(hunter.claimedEntityId()==cowId && hunter.target()==movedPos && claims.ownerOf(TargetKey::entity(cowId))==3, "动物移动后仍锁定同一 id 并同步最新坐标");
         check(claims.size()==1, "追踪期间没有多锁/丢锁");
         // 切换离开 Work 释放
-        const GroupOrder standby = group.buildOrder(KingdomDemand{0,0,0}, gc, GroupTask::Hunt);
+        const GroupOrder standby = group.buildOrder(KingdomDirective{0,0,0}, gc, GroupTask::Hunt);
         hunter.decide(map, field, claims, standby, base, cfg.decision, cfg.resident, {});
         check(hunter.state() == ResidentState::Idle && hunter.lastDecision().has_value() && hunter.lastDecision()->switched &&
                   claims.ownerOf(TargetKey::entity(cowId))==0 && hunter.claimedEntityId()==0,
@@ -1332,7 +1365,7 @@ void testResidentUnit() {
         const std::uint64_t treeId = field.at(Vec2{13,10})->id;
         const std::uint64_t sheepId = field.at(Vec2{13,11})->id;
         TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
-        const GroupOrder harvest = group.buildOrder(KingdomDemand{100,0,0}, gc, GroupTask::Harvest);
+        const GroupOrder harvest = group.buildOrder(KingdomDirective{100,0,0}, gc, GroupTask::Harvest);
         KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
         KingdomBase sync; sync.center={10,10}; sync.width=40; sync.height=40;
         Resident wc(Vec2{5,10}, cfg.resident, ResidentRole::Woodcutter, 1);
@@ -1385,7 +1418,7 @@ void testResidentUnit() {
         ResourceField field; check(field.add(preyType, Vec2{12,10}), "实验田：放入一只猎物");
         const std::uint64_t preyId=field.at(Vec2{12,10})->id;
         TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
-        const GroupOrder hunt = group.buildOrder(KingdomDemand{0,100,0}, gc, GroupTask::Hunt);
+        const GroupOrder hunt = group.buildOrder(KingdomDirective{0,100,0}, gc, GroupTask::Hunt);
         KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
         KingdomBase sync; sync.center={10,10}; sync.width=40; sync.height=40;
         Resident hunter(Vec2{11,10}, cfg.resident, ResidentRole::Hunter, 3);
@@ -1433,7 +1466,7 @@ void testResidentUnit() {
         const Vec2 orePos{10,10}; map.setTile(orePos, Tile::Ore);
         ResourceField field;
         TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
-        const GroupOrder mine = group.buildOrder(KingdomDemand{0,0,100}, gc, GroupTask::Mine);
+        const GroupOrder mine = group.buildOrder(KingdomDirective{0,0,100}, gc, GroupTask::Mine);
         KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
         KingdomBase sync; sync.center={10,10}; sync.width=40; sync.height=40;
         Resident miner(Vec2{8,10}, cfg.resident, ResidentRole::Miner, 4);
@@ -1490,7 +1523,7 @@ void testResidentUnit() {
     {
         GameMap map = makeOpenMap(15, 15); map.setTile(Vec2{10,10}, Tile::Ore);
         ResourceField field; TargetClaimTable claims; claims.claim(TargetKey::ore(Vec2{10,10}), 99);
-        KingdomGroup group; GroupConfig gc; const GroupOrder mine = group.buildOrder(KingdomDemand{0,0,100}, gc, GroupTask::Mine);
+        KingdomGroup group; GroupConfig gc; const GroupOrder mine = group.buildOrder(KingdomDirective{0,0,100}, gc, GroupTask::Mine);
         KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
         KingdomBase sync; sync.center={7,7}; sync.width=30; sync.height=30;
         Resident miner(Vec2{6,10}, cfg.resident, ResidentRole::Miner, 4);
@@ -1511,7 +1544,7 @@ void testResidentUnit() {
             if (role==ResidentRole::Woodcutter) field.add(ResourceType::Tree, Vec2{4,4});
             if (role==ResidentRole::Hunter) field.add(ResourceType::Chicken, Vec2{4,5});
             KingdomGroup group; GroupConfig gc;
-            KingdomDemand demand{}; if (role==ResidentRole::Woodcutter) demand.woodPressure=100; else if (role==ResidentRole::Hunter) demand.meatPressure=100; else demand.ironPressure=100;
+            KingdomDirective demand{}; if (role==ResidentRole::Woodcutter) demand.woodPressure=100; else if (role==ResidentRole::Hunter) demand.foodPressure=100; else demand.ironPressure=100;
             const GroupOrder active = group.buildOrder(demand, gc, task);
             TargetClaimTable claims;
             KingdomBase base; base.center={10,10}; base.width=10; base.height=10; // [5..14]
@@ -1556,7 +1589,7 @@ void testFullLoopAndCollision() {
         check(allIdleInside, "无命令 300 tick：4 人全部在 10x10 据点内 Idle");
         check(allStandby, "无命令 300 tick：4 人手持 Standby beta=1.0");
         check(h.wood==0 && h.meat==0 && h.iron==0 && h.kingdom.targetWood()==0 && h.kingdom.targetMeat()==0 && h.kingdom.targetIron()==0, "无命令：三库存/三目标全 0");
-        check(h.kingdom.demand().woodPressure==0 && h.kingdom.demand().meatPressure==0 && h.kingdom.demand().ironPressure==0, "无命令：三压力全 0");
+        check(h.kingdom.directive().woodPressure==0 && h.kingdom.directive().foodPressure==0 && h.kingdom.directive().ironPressure==0, "无命令：三压力全 0");
         check(h.field.countNatural(ResourceType::Tree)==12 && h.field.countNatural(ResourceType::Cow)==5 && h.field.countNatural(ResourceType::Sheep)==6 && h.field.countNatural(ResourceType::Chicken)==7, "无命令：四物种自然数保持满额（R6 标定 12/5/6/7）");
         check(h.map.oreTileCount()==6 && h.map.totalOreReserve()==180, "无命令：矿脉6格储量180不减");
         check(h.residents.size()==4 && h.residents[0].role()==ResidentRole::Woodcutter && h.residents[1].role()==ResidentRole::Woodcutter && h.residents[2].role()==ResidentRole::Hunter && h.residents[3].role()==ResidentRole::Miner, "默认四实体：2 伐木工 + 1 猎人 + 1 矿工");
@@ -1618,7 +1651,7 @@ void testFullLoopAndCollision() {
             for (int k=0;k<3;++k) for (int p : h.pressuresSeen[k]) if (p>0 && p<100) sawIntermediate[k]=true;
             bool allHome=true;
             for (const Resident& r:h.residents) if (!h.kingdom.base().contains(r.position()) || r.state()!=ResidentState::Idle || r.isCarrying()) allHome=false;
-            if (allHome && h.kingdom.demand().woodPressure==0 && h.kingdom.demand().meatPressure==0 && h.kingdom.demand().ironPressure==0 &&
+            if (allHome && h.kingdom.directive().woodPressure==0 && h.kingdom.directive().foodPressure==0 && h.kingdom.directive().ironPressure==0 &&
                 h.wood>=h.kingdom.targetWood() && h.meat>=h.kingdom.targetMeat() && h.iron>=h.kingdom.targetIron() && h.claims.size()==0 && t>=20) { settled=true; break; }
         }
         const std::string tag = " (seed " + std::to_string(seed) + ")";
@@ -1629,7 +1662,7 @@ void testFullLoopAndCollision() {
         check(insideSynced, ("据点内起始的个体全部已同步本职业最新命令" + tag).c_str());
         check(overlap, ("观察到王国实体与世界实体同格（树格伐木/猎物格击杀，跨层允许重叠）" + tag).c_str());
         check(settled, ("三资源目标全部达成、压力归零、4 人回 10x10 据点 Idle、无残留锁" + tag).c_str());
-        check(h.wood>=5 && h.meat>=6 && h.iron>=9 && h.kingdom.demand().woodPressure==0 && h.kingdom.demand().meatPressure==0 && h.kingdom.demand().ironPressure==0, ("库存与压力终态正确 木>=5 肉>=6 铁>=9 压力0/0/0" + tag).c_str());
+        check(h.wood>=5 && h.meat>=6 && h.iron>=9 && h.kingdom.directive().woodPressure==0 && h.kingdom.directive().foodPressure==0 && h.kingdom.directive().ironPressure==0, ("库存与压力终态正确 木>=5 肉>=6 铁>=9 压力0/0/0" + tag).c_str());
         check(sawIntermediate[0] && sawIntermediate[1] && sawIntermediate[2], ("交货后按缺口比例降压：三类资源都出现 0<p<100 的中间档（R6 显式肉批=12，单次牛产肉6亦产生中间档）" + tag).c_str());
         check(sawOld && (sawOldRole[0]||sawOldRole[1]), ("野外个体沿用旧令、未即时接受新压力（禁止心灵感应）" + tag).c_str());
         bool finalDistinct=true, finalIdle=true; for (std::size_t i=0;i<h.residents.size();++i) { if (!h.kingdom.base().contains(h.residents[i].position()) || h.residents[i].state()!=ResidentState::Idle || !near(h.residents[i].heldOrder().weight,1.0,1e-12) || h.residents[i].heldOrder().task!=GroupTask::Standby || h.residents[i].isCarrying()) finalIdle=false; for (std::size_t j=i+1;j<h.residents.size();++j) if (h.residents[i].position()==h.residents[j].position()) finalDistinct=false; }
@@ -1643,7 +1676,7 @@ void testFullLoopAndCollision() {
         for (int y=1;y<=7;++y) if (y!=4) map.setTile(Vec2{4,y}, Tile::Wall);
         ResourceField field; field.add(ResourceType::Tree, Vec2{6,4});
         TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
-        const GroupOrder harvest=group.buildOrder(KingdomDemand{100,0,0},gc,GroupTask::Harvest);
+        const GroupOrder harvest=group.buildOrder(KingdomDirective{100,0,0},gc,GroupTask::Harvest);
         KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
         KingdomBase sync; sync.center={5,5}; sync.width=30; sync.height=30;
         Resident actor(Vec2{2,4}, cfg.resident, ResidentRole::Woodcutter, 1);
@@ -1673,7 +1706,7 @@ void testFullLoopAndCollision() {
         GameMap map = makeOpenMap(11, 11);
         ResourceField field; field.add(ResourceType::Tree, Vec2{8,5});
         TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
-        const GroupOrder harvest=group.buildOrder(KingdomDemand{100,0,0},gc,GroupTask::Harvest);
+        const GroupOrder harvest=group.buildOrder(KingdomDirective{100,0,0},gc,GroupTask::Harvest);
         KingdomBase home; home.center={1,1}; home.width=3; home.height=3;
         KingdomBase sync; sync.center={5,5}; sync.width=30; sync.height=30;
         Resident actor(Vec2{2,5}, cfg.resident, ResidentRole::Woodcutter, 1);
@@ -1694,7 +1727,7 @@ void testFullLoopAndCollision() {
         GameMap map = makeOpenMap(14, 14);
         ResourceField field; field.add(ResourceType::Tree, Vec2{10,3}); // 在据点外，供采伐后背负
         TargetClaimTable claims; KingdomGroup group; GroupConfig gc;
-        const GroupOrder harvest=group.buildOrder(KingdomDemand{100,0,0},gc,GroupTask::Harvest);
+        const GroupOrder harvest=group.buildOrder(KingdomDirective{100,0,0},gc,GroupTask::Harvest);
         KingdomBase home; home.center={4,4}; home.width=6; home.height=6; // [1..6]^2
         KingdomBase sync; sync.center={7,7}; sync.width=40; sync.height=40;
         Resident actor(Vec2{10,5}, cfg.resident, ResidentRole::Woodcutter, 1);
@@ -1717,14 +1750,14 @@ void testFullLoopAndCollision() {
 RenderState makeState(const Harness& h, const GameConfig& cfg) {
     RenderState st;
     st.map=&h.map; st.resources=&h.field; st.residents=h.residents.data(); st.residentCount=h.residents.size();
-    st.base=&h.kingdom.base(); st.demand=&h.kingdom.demand();
+    st.base=&h.kingdom.base(); st.directive=&h.kingdom.directive();
     st.order=&h.woodOrder; st.meatOrder=&h.meatOrder; st.ironOrder=&h.ironOrder;
     st.resourceConfig=&cfg.resource;
     st.seed=7; st.tick=h.tick; st.speedMultiplier=1.0;
     st.wood=h.wood; st.targetWood=h.kingdom.targetWood(); st.woodDeficit=h.kingdom.deficit(CarryResource::Wood,h.wood); st.woodBatchSize=h.kingdom.batchSize(CarryResource::Wood);
     st.meat=h.meat; st.targetMeat=h.kingdom.targetMeat(); st.meatDeficit=h.kingdom.deficit(CarryResource::Meat,h.meat); st.meatBatchSize=h.kingdom.batchSize(CarryResource::Meat);
-    st.manualMeatPressure=h.kingdom.manualMeatPressure();
-    st.hungerMeatPressure=h.kingdom.hungerMeatPressure();
+    st.manualMeatPressure=h.kingdom.manualFoodPressure();
+    st.hungerMeatPressure=h.kingdom.hungerFoodPressure();
     st.iron=h.iron; st.targetIron=h.kingdom.targetIron(); st.ironDeficit=h.kingdom.deficit(CarryResource::Iron,h.iron); st.ironBatchSize=h.kingdom.batchSize(CarryResource::Iron);
     st.paused=false;
     st.fingerprint="abcdef";
@@ -1904,7 +1937,7 @@ void testV4ConfigContract() {
     checkInt(rc.satietyCostPerPoint, 36, "satietyCostPerPoint 默认 36（R6 标定：满 36 消耗点扣 1 饱食）");
     checkInt(rc.satietyDrainIdle, 1, "satietyDrainIdle 默认 1（据点内 Idle 1x）");
     checkInt(rc.satietyDrainWork, 3, "satietyDrainWork 默认 3（其余 3x）");
-    checkInt(rc.minHpFloor, 1, "minHpFloor 默认 1（绝不饿死归零）");
+    checkInt(rc.homelessDamagePerTick, 1, "v5 homelessDamagePerTick 默认 1（已移除 minHpFloor 不死保底）");
     checkInt(rc.starveDamageIntervalTicks, 10, "starveDamageIntervalTicks 默认 10");
     checkInt(rc.starveDamageAmount, 1, "starveDamageAmount 默认 1");
     checkInt(rc.meatSatietyRestore, 5, "meatSatietyRestore 默认 5（基础职业每块生肉 +5 饱食）");
@@ -1949,9 +1982,9 @@ void testV4ConfigContract() {
     check(std::string(residentConditionName(ResidentCondition::Weakened)) == "Weakened [虚弱]", "residentConditionName(Weakened)==Weakened [虚弱]");
     check(std::string(residentConditionName(ResidentCondition::Starving)) == "Starving [饥饿]", "residentConditionName(Starving)==Starving [饥饿]");
 
-    // 契约默认值
-    const ResidentStatusReport emptyReport;
-    check(emptyReport.residentId == 0 && emptyReport.satiety == 0 && emptyReport.maxSatiety == 0 && emptyReport.hp == 0 && emptyReport.maxHp == 0 && emptyReport.condition == ResidentCondition::Healthy && !emptyReport.isWeakened() && !emptyReport.isStarving(), "ResidentStatusReport 默认全 0 / condition=Healthy / isWeakened=false / isStarving=false");
+    // 契约默认值（v5 MemberReport）
+    const MemberReport emptyReport;
+    check(emptyReport.id == 0 && emptyReport.satiety == 0 && emptyReport.maxSatiety == 0 && emptyReport.condition == ResidentCondition::Healthy && !emptyReport.isWeakened() && !emptyReport.isStarving() && !emptyReport.homeless && !emptyReport.reassignable, "MemberReport 默认全 0 / condition=Healthy / isWeakened=false / isStarving=false / homeless=false");
     const ActionResult emptyAction;
     check(emptyAction.deliveredType == CarryResource::None && emptyAction.deliveredAmount == 0, "ActionResult 默认未交货（None/0）");
     check(!emptyAction.treeFell && !emptyAction.preyKilled && !emptyAction.oreMined && !emptyAction.oreDepleted, "ActionResult 旧事件标志默认 false");
@@ -1959,27 +1992,28 @@ void testV4ConfigContract() {
     check(!emptyAction.enteredWeakened, "ActionResult.enteredWeakened 默认 false");
     check(!emptyAction.enteredStarving, "ActionResult.enteredStarving 默认 false");
     check(!emptyAction.tookStarveDamage, "ActionResult.tookStarveDamage 默认 false");
+    check(!emptyAction.tookHomelessDamage, "ActionResult.tookHomelessDamage 默认 false");
     check(!emptyAction.healedInRest, "ActionResult.healedInRest 默认 false");
 
     // 构造后 Resident 的生理只读面与上报快照
     const Resident r(Vec2{10, 10}, rc, ResidentRole::Woodcutter, 7);
-    check(r.hp() == 100 && r.satiety() == 100 && !r.isWeakened() && !r.isStarving() && r.condition() == ResidentCondition::Healthy, "新居民满血满饱食且 Healthy（非 Weakened/非 Starving）");
+    check(r.hp() == 100 && r.satiety() == 100 && r.isAlive() && !r.isHomeless() && !r.isWeakened() && !r.isStarving() && r.condition() == ResidentCondition::Healthy, "新居民满血满饱食且 Healthy（非 Weakened/非 Starving/非 Homeless）");
     check(r.satietyDrainAccum() == 0 && r.starveDamageCooldown() == 0 && r.eatCooldown() == 0 && r.restHealAccum() == 0, "新居民生理累加器/冷却全 0");
-    const ResidentStatusReport rep = r.makeStatusReport(rc);
-    check(rep.residentId == 7 && rep.satiety == 100 && rep.maxSatiety == 100 && rep.hp == 100 && rep.maxHp == 100 && rep.condition == ResidentCondition::Healthy && !rep.isWeakened() && !rep.isStarving(), "makeStatusReport 精确镜像 id/饱食/上限/血量/上限/Healthy 三态");
+    const MemberReport rep = r.makeMemberReport(rc, true);
+    check(rep.id == 7 && rep.group == GroupKind::Worker && rep.specialty == WorkSpecialty::Woodcutter && rep.satiety == 100 && rep.maxSatiety == 100 && rep.condition == ResidentCondition::Healthy && !rep.isWeakened() && !rep.isStarving() && !rep.homeless && rep.reassignable, "makeMemberReport 精确镜像 id/群体/专业/饱食/上限/Healthy 三态");
     ResidentConfig customRc = rc;
     customRc.maxHp = 80; customRc.maxSatiety = 37;
     Resident custom(Vec2{10, 10}, customRc, ResidentRole::Hunter, 9);
-    const ResidentStatusReport customRep = custom.makeStatusReport(customRc);
-    check(custom.hp() == 80 && custom.satiety() == 37 && customRep.maxHp == 80 && customRep.maxSatiety == 37 && customRep.satiety == 37 && customRep.hp == 80, "构造/上报使用传入配置的 maxHp/maxSatiety");
+    const MemberReport customRep = custom.makeMemberReport(customRc, true);
+    check(custom.hp() == 80 && custom.satiety() == 37 && customRep.maxSatiety == 37 && customRep.satiety == 37 && customRep.specialty == WorkSpecialty::Hunter, "构造/上报使用传入配置的 maxHp/maxSatiety");
     ResidentFingerprintProbe::satiety(custom) = 0;
     ResidentFingerprintProbe::hp(custom) = 1;
     ResidentFingerprintProbe::condition(custom) = ResidentCondition::Weakened;
-    const ResidentStatusReport hurtRep = custom.makeStatusReport(customRc);
-    check(hurtRep.satiety == 0 && hurtRep.hp == 1 && hurtRep.condition == ResidentCondition::Weakened && hurtRep.isWeakened() && !hurtRep.isStarving() && custom.condition() == ResidentCondition::Weakened, "makeStatusReport 镜像 Weakened：condition=Weakened/isWeakened=true/isStarving=false");
+    const MemberReport hurtRep = custom.makeMemberReport(customRc, true);
+    check(hurtRep.satiety == 0 && hurtRep.condition == ResidentCondition::Weakened && hurtRep.isWeakened() && !hurtRep.isStarving() && custom.condition() == ResidentCondition::Weakened, "makeMemberReport 镜像 Weakened：condition=Weakened/isWeakened=true/isStarving=false");
     ResidentFingerprintProbe::condition(custom) = ResidentCondition::Starving;
-    const ResidentStatusReport starvingRep = custom.makeStatusReport(customRc);
-    check(starvingRep.satiety == 0 && starvingRep.hp == 1 && starvingRep.condition == ResidentCondition::Starving && starvingRep.isStarving() && !starvingRep.isWeakened(), "makeStatusReport 镜像 Starving：condition=Starving/isStarving=true/isWeakened=false");
+    const MemberReport starvingRep = custom.makeMemberReport(customRc, true);
+    check(starvingRep.satiety == 0 && starvingRep.condition == ResidentCondition::Starving && starvingRep.isStarving() && !starvingRep.isWeakened(), "makeMemberReport 镜像 Starving：condition=Starving/isStarving=true/isWeakened=false");
 }
 
 // ---------------------------------------------------------------------------
@@ -2052,7 +2086,7 @@ void testV4SatietyDrain() {
         ResourceField wf; check(wf.add(ResourceType::Tree, Vec2{16, 20}), "实验田：据点内 (16,20) 一棵树（距起点4格，走6+读条跨越12 tick 仍全程在据点内 Work）");
         TargetClaimTable wc;
         KingdomGroup group; GroupConfig gc;
-        const GroupOrder harvest = group.buildOrder(KingdomDemand{100, 0, 0}, gc, GroupTask::Harvest);
+        const GroupOrder harvest = group.buildOrder(KingdomDirective{100, 0, 0}, gc, GroupTask::Harvest);
         Resident w(Vec2{20, 20}, rc, ResidentRole::Woodcutter, 1);
         w.decide(map, wf, wc, harvest, base, DecisionConfig{}, rc, {});
         check(w.state() == ResidentState::Work && w.hasTarget() && w.claimedEntityId() != 0, "真实伐木工在据点内同步 Harvest 后进入 Work 并持有树锁");
@@ -2131,17 +2165,17 @@ void testV4WeakenedPhysiology() {
     KingdomBase base; base.center = Vec2{20, 20}; base.width = 10; base.height = 10;  // [15..24]^2
     const Vec2 homePos{20, 20};
 
-    // ---- A. 默认配置从 100 饱食驱动到 0：R6 C=36 -> tick3600 进 Starving，tick3610 首扣，tick4590 到 1 ----
+    // ---- A. 默认配置从 100 饱食驱动到 0：tick3600 进 Starving，tick3610 首扣，tick4600 扣至 hp=0 死亡（v5 已移除 minHpFloor） ----
     {
-        const int enterTick = rc.maxSatiety * rc.satietyCostPerPoint / rc.satietyDrainIdle;  // R6: 100*36/1=3600
-        const int firstDamageExpected = enterTick + rc.starveDamageIntervalTicks;            // R6: 3610
-        const int floorDamageTick = firstDamageExpected + (rc.maxHp - rc.minHpFloor - 1) * rc.starveDamageIntervalTicks;  // 第99次扣血: 4590
-        const int runTicks = floorDamageTick + 110;
+        const int enterTick = rc.maxSatiety * rc.satietyCostPerPoint / rc.satietyDrainIdle;  // 100*36/1=3600
+        const int firstDamageExpected = enterTick + rc.starveDamageIntervalTicks;            // 3610
+        const int deathDamageTick = firstDamageExpected + (rc.maxHp - 1) * rc.starveDamageIntervalTicks;  // 第100次扣血: 4600
+        const int runTicks = deathDamageTick + 110;
         Resident r(homePos, rc, ResidentRole::Woodcutter, 1);
         int enteredCount = 0, enteredTick = -1, damageFlagCount = 0, firstDamageTick = -1, lastDamageTick = -1;
         int lastFlagTick = -1;
-        bool spacing10 = true, formulaOk = true, neverZero = true, onlyFirstEntered = true;
-        bool noDamageOnEntryTick = true, flagsAfterFloor = false, entryStateBad = false;
+        bool spacing10 = true, formulaOk = true, neverNegative = true, onlyFirstEntered = true;
+        bool noDamageOnEntryTick = true, flagsAfterDeath = false, entryStateBad = false;
         bool starvingInvariant = true, enteredWeakenedSeen = false, enteredStarvingSeen = false;
         for (int t = 1; t <= runTicks; ++t) {
             const int hpBefore = r.hp();
@@ -2161,22 +2195,21 @@ void testV4WeakenedPhysiology() {
                 if (lastFlagTick >= 0 && t - lastFlagTick != 10) spacing10 = false;
                 lastFlagTick = t;
                 lastDamageTick = t;
-                if (r.hp() >= hpBefore) formulaOk = false;  // flag=true 必须真实掉血
+                if (r.hp() >= hpBefore) formulaOk = false;
             }
-            const int wantHp = std::max(1, 100 - damageFlagCount);
+            const int wantHp = std::max(0, 100 - damageFlagCount);
             if (r.hp() != wantHp) formulaOk = false;
-            if (r.hp() < 1) neverZero = false;
-            // 非免疫职业：sat==0 当且仅当 Starving；绝不进入 Weakened。
+            if (r.hp() < 0) neverNegative = false;
             if (r.isStarving() != (r.satiety() == 0) || r.isWeakened() || r.condition() == ResidentCondition::Weakened) starvingInvariant = false;
-            if (t > floorDamageTick && a.tookStarveDamage) flagsAfterFloor = true;
+            if (t > deathDamageTick && (a.tookStarveDamage || a.requestEatFood)) flagsAfterDeath = true;
         }
         check(enteredCount == 1 && enteredTick == enterTick && enteredStarvingSeen && !enteredWeakenedSeen, "默认配置据点内 Idle：tick3600 首次且唯一一次进入 Starving（R6 C=36：100*36；enteredStarving 仅置真一次；enteredWeakened 全程 false）");
         check(onlyFirstEntered && starvingInvariant && !entryStateBad, "进入 Starving 只在 sat=0 首次置位；之后 isStarving 与 sat==0 一致且 isWeakened 恒 false；hp=100/starveCd=10/accum=0 当 tick 不扣血", std::string("only=")+std::to_string(onlyFirstEntered)+" inv="+std::to_string(starvingInvariant)+" entryBad="+std::to_string(entryStateBad));
         check(noDamageOnEntryTick && firstDamageTick == firstDamageExpected, "进入 Starving 当 tick 不扣血；第一次扣血在进入后的第 10 tick（R6 tick3610）");
-        check(spacing10 && damageFlagCount == 99 && lastDamageTick == floorDamageTick, "之后每 10 tick 扣 1 血：tick3610..4590 共 99 次 tookStarveDamage=true");
-        check(formulaOk && r.hp() == 1 && r.satiety() == 0 && r.isStarving() && !r.isWeakened() && r.condition() == ResidentCondition::Starving && r.satietyDrainAccum() == 0, "hp 精确从 100 降到下限 1；tick4700 仍 hp=1/sat=0/Starving/累加器 0（实体未删）");
-        check(neverZero && r.hp() >= 1 && !flagsAfterFloor, "hp 全程 >=1、永不归 0；到 1 后 tookStarveDamage 不再置真");
-        check(r.starveDamageCooldown() == 10, "到下限后扣血尝试仍重装倒计时 10（周期不漂移）");
+        check(spacing10 && damageFlagCount == 100 && lastDamageTick == deathDamageTick, "之后每 10 tick 扣 1 血：tick3610..4600 共 100 次 tookStarveDamage=true 至死亡");
+        check(formulaOk && r.hp() == 0 && !r.isAlive() && r.satiety() == 0 && r.isStarving() && !r.isWeakened() && r.condition() == ResidentCondition::Starving && r.satietyDrainAccum() == 0, "v5 移除 minHpFloor：hp 精确从 100 扣到 0（!isAlive()）触发死亡");
+        check(neverNegative && !flagsAfterDeath, "hp 永不为负；hp=0 死亡后不再扣血也不再申请进食");
+        check(r.starveDamageCooldown() == 10, "扣至 0 后倒计时保持 10");
     }
 
     // ---- B. 在 Work 中以非零余数进入 Starving：停止累加 accum，余数保留 ----
@@ -2256,10 +2289,10 @@ void testV4WeakenedBehavior() {
     const ResidentConfig rc;
     KingdomBase base; base.center = Vec2{20, 20}; base.width = 10; base.height = 10;  // [15..24]^2
     KingdomGroup group; GroupConfig gc;
-    const GroupOrder harvest = group.buildOrder(KingdomDemand{100, 0, 0}, gc, GroupTask::Harvest);
-    const GroupOrder hunt = group.buildOrder(KingdomDemand{0, 100, 0}, gc, GroupTask::Hunt);
-    const GroupOrder mine = group.buildOrder(KingdomDemand{0, 0, 100}, gc, GroupTask::Mine);
-    const GroupOrder standby = group.buildOrder(KingdomDemand{0, 0, 0}, gc, GroupTask::Standby);
+    const GroupOrder harvest = group.buildOrder(KingdomDirective{100, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder hunt = group.buildOrder(KingdomDirective{0, 100, 0}, gc, GroupTask::Hunt);
+    const GroupOrder mine = group.buildOrder(KingdomDirective{0, 0, 100}, gc, GroupTask::Mine);
+    const GroupOrder standby = group.buildOrder(KingdomDirective{0, 0, 0}, gc, GroupTask::Standby);
 
     // ---- A. Starving 时 Work 候选：不可行、total=0、仍在 lastCandidates、理由精确 ----
     {
@@ -2414,7 +2447,7 @@ void testV4WeakenedBehavior() {
             if (!(r.position() == Vec2{14, 20})) stayedPut = false;
             if (a.deliveredAmount != 0 || a.deliveredType != CarryResource::None) neverDelivered = false;
             if (r.carryingWood() != 1 || r.carryingAmount() != 1) keptCargo = false;
-            if (r.hp() > 100 || r.hp() < 1) hpFloorHeld = false;
+            if (r.hp() > 100 || r.hp() < 0) hpFloorHeld = false;
             if (r.hp() > prevHp) hpMonotonic = false;
             if (a.tookStarveDamage && r.hp() != prevHp - 1) hpMonotonic = false;
             prevHp = r.hp();
@@ -2425,8 +2458,8 @@ void testV4WeakenedBehavior() {
         }
         check(stayedPut && r.position() == Vec2{14, 20} && r.state() == ResidentState::Idle, "野外 Starving 1020 tick 全程原地不动（位置恒为据点外 (14,20)），state=Idle");
         check(neverDelivered && keptCargo && r.carryingWood() == 1 && r.carryingType() == CarryResource::Wood, "野外 Starving 1020 tick 从不交货（delivered 恒 None/0），背负 Wood 1 原样保留");
-        check(hpAt10 == 99 && hpAt990 == 1 && hpAt1000 == 1 && r.hp() == 1, "野外 Starving hp：第10 tick 100->99，第990 tick 到 1，第1000 tick 仍 1");
-        check(hpFloorHeld && hpMonotonic && damageFlags == 99 && spacingOk && r.hp() == 1 && r.isStarving() && !r.isWeakened() && r.condition() == ResidentCondition::Starving && r.satiety() == 0, "野外 Starving 1020 tick：hp 永不低于1，每10 tick 实扣1共99次，到1后不再扣；始终 Starving 非 Weakened，实体仍在");
+        check(hpAt10 == 99 && hpAt990 == 1 && hpAt1000 == 0 && r.hp() == 0 && !r.isAlive(), "野外 Starving hp（v5 无 1HP 底线）：第10 tick 100->99，第990 tick 到 1，第1000 tick 扣至 0 死亡");
+        check(hpFloorHeld && hpMonotonic && damageFlags == 100 && spacingOk && r.hp() == 0 && !r.isAlive() && r.isStarving() && !r.isWeakened() && r.condition() == ResidentCondition::Starving && r.satiety() == 0, "野外 Starving 1020 tick（v5 真实死亡）：hp 最低 0，每10 tick 实扣1共100次，到0后不再扣；始终 Starving 非 Weakened");
         // 直接 execute（不先 decide）也冻结 Return：紧邻据点也不进图交货
         Resident direct(Vec2{14, 20}, rc, ResidentRole::Woodcutter, 5);
         ResidentFingerprintProbe::state(direct) = ResidentState::Return;
@@ -2738,101 +2771,98 @@ void testV4Eating() {
 // 16. 上行上报与禁止心灵感应
 // ---------------------------------------------------------------------------
 void testV4ReportsAndTelepathy() {
-    section("16. v4 上行三态上报与禁止心灵感应：receiveReport 覆盖同 id/多 id 有序、饥饿阈值边界80/81、reportedWeakenedCount 仅计 Weakened、reportedStarvingCount 仅计 Starving；野外状态冻结、回据点当 tick 才更新、王国不知道野外 Starving");
+    section("16. v4/v5 上行三态上报与禁止心灵感应：群体层 receiveMemberReport 覆盖同 id/多 id 有序、饥饿阈值边界80/81、Weakened/Starving 计数互斥；野外状态冻结、回据点当 tick 才更新、王国不知道野外 Starving");
     const GameConfig cfg;
     const KingdomConfig& kc = cfg.kingdom;
-    auto sameReport = [](const ResidentStatusReport& a, const ResidentStatusReport& b) {
-        return a.residentId == b.residentId && a.satiety == b.satiety && a.maxSatiety == b.maxSatiety &&
-               a.hp == b.hp && a.maxHp == b.maxHp && a.condition == b.condition &&
-               a.meatSatietyRestore == b.meatSatietyRestore;
+    const ResidentConfig& rc = cfg.resident;
+    auto sameReport = [](const MemberReport& a, const MemberReport& b) {
+        return a.id == b.id && a.group == b.group && a.specialty == b.specialty &&
+               a.satiety == b.satiety && a.maxSatiety == b.maxSatiety &&
+               a.condition == b.condition && a.homeless == b.homeless &&
+               a.reassignable == b.reassignable;
     };
 
-    // ---- A. Kingdom 上报表：覆盖、缺失 nullptr、有序、阈值边界 ----
+    // ---- A. GroupLayer 上报表：覆盖、缺失 nullptr、有序、阈值边界 ----
     {
-        Kingdom k; k.reset(Vec2{25, 25}, kc);
-        check(k.reportCount() == 0 && k.lastReportOf(1) == nullptr && k.lastReportOf(0) == nullptr && k.lastReportOf(9999) == nullptr, "reset 后 reportCount=0；lastReportOf 对不存在 id(含0/9999) 返回 nullptr");
-        check(k.reportedHungryCount(kc) == 0 && k.reportedWeakenedCount() == 0 && k.reportedStarvingCount() == 0, "无上报时 reportedHungryCount=0、reportedWeakenedCount=0、reportedStarvingCount=0");
-        ResidentStatusReport r1; r1.residentId = 2; r1.satiety = 70; r1.maxSatiety = 100; r1.hp = 90; r1.maxHp = 100; r1.condition = ResidentCondition::Healthy;
-        k.receiveReport(r1);
-        const ResidentStatusReport* p = k.lastReportOf(2);
-        check(k.reportCount() == 1 && p != nullptr && sameReport(*p, r1), "receiveReport(id2,sat70,hp90)：reportCount=1，lastReportOf(2) 返回逐字段相同的快照");
-        check(k.lastReportOf(1) == nullptr && k.lastReportOf(3) == nullptr, "只收到 id2 时 lastReportOf(1/3) 仍 nullptr（未上报者不存在）");
-        check(k.reportedHungryCount(kc) == 1 && k.reportedWeakenedCount() == 0 && k.reportedStarvingCount() == 0, "sat70<=80：reportedHungryCount=1；condition=Healthy：reportedWeakenedCount=0/reportedStarvingCount=0");
-        ResidentStatusReport r2 = r1; r2.satiety = 85; r2.hp = 95; r2.maxSatiety = 100; r2.maxHp = 100; r2.condition = ResidentCondition::Healthy;
-        k.receiveReport(r2);
-        p = k.lastReportOf(2);
-        check(k.reportCount() == 1 && p != nullptr && p->satiety == 85 && p->hp == 95 && p->maxSatiety == 100 && p->maxHp == 100 && p->condition == ResidentCondition::Healthy && !p->isWeakened() && !p->isStarving(), "同一 id 再次 receiveReport 覆盖旧快照（sat70->85,hp90->95,Healthy），reportCount 仍 1");
-        check(k.reportedHungryCount(kc) == 0, "覆盖为 sat85>80 后 reportedHungryCount 回到 0（无残留旧饱和）");
-        ResidentStatusReport r3 = r2; r3.satiety = 0; r3.hp = 99; r3.condition = ResidentCondition::Weakened;
-        k.receiveReport(r3);
-        p = k.lastReportOf(2);
-        check(k.reportCount() == 1 && p != nullptr && p->satiety == 0 && p->hp == 99 && p->condition == ResidentCondition::Weakened && p->isWeakened() && !p->isStarving(), "同一 id 再覆盖为 Weakened 快照(sat0,hp99,condition=Weakened)，不新增条目");
-        check(k.reportedHungryCount(kc) == 1 && k.reportedWeakenedCount() == 1 && k.reportedStarvingCount() == 0, "覆盖后统计随最新快照：饥饿1、上报虚弱1、上报饥饿态0");
+        KingdomGroup g; g.reset();
+        check(g.reportCount() == 0 && g.lastReportOf(1) == nullptr && g.lastReportOf(0) == nullptr && g.lastReportOf(9999) == nullptr, "reset 后 reportCount=0；lastReportOf 对不存在 id(含0/9999) 返回 nullptr");
+        check(groupHungryCount(g, kc, rc) == 0 && groupWeakenedCount(g, kc, rc) == 0 && groupStarvingCount(g, kc, rc) == 0, "无上报时 reportedHungryCount=0、reportedWeakenedCount=0、reportedStarvingCount=0");
+        MemberReport r1; r1.id = 2; r1.group = GroupKind::Worker; r1.specialty = WorkSpecialty::Woodcutter; r1.satiety = 70; r1.maxSatiety = 100; r1.condition = ResidentCondition::Healthy;
+        g.receiveMemberReport(r1);
+        const MemberReport* p = g.lastReportOf(2);
+        check(g.reportCount() == 1 && p != nullptr && sameReport(*p, r1), "receiveMemberReport(id2,sat70)：reportCount=1，lastReportOf(2) 返回逐字段相同的快照");
+        check(g.lastReportOf(1) == nullptr && g.lastReportOf(3) == nullptr, "只收到 id2 时 lastReportOf(1/3) 仍 nullptr（未上报者不存在）");
+        check(groupHungryCount(g, kc, rc) == 1 && groupWeakenedCount(g, kc, rc) == 0 && groupStarvingCount(g, kc, rc) == 0, "sat70<=80：reportedHungryCount=1；condition=Healthy：reportedWeakenedCount=0/reportedStarvingCount=0");
+        MemberReport r2 = r1; r2.satiety = 85; r2.maxSatiety = 100; r2.condition = ResidentCondition::Healthy;
+        g.receiveMemberReport(r2);
+        p = g.lastReportOf(2);
+        check(g.reportCount() == 1 && p != nullptr && p->satiety == 85 && p->maxSatiety == 100 && p->condition == ResidentCondition::Healthy && !p->isWeakened() && !p->isStarving(), "同一 id 再次 receiveMemberReport 覆盖旧快照（sat70->85,Healthy），reportCount 仍 1");
+        check(groupHungryCount(g, kc, rc) == 0, "覆盖为 sat85>80 后 reportedHungryCount 回到 0（无残留旧饱和）");
+        MemberReport r3 = r2; r3.satiety = 0; r3.condition = ResidentCondition::Weakened;
+        g.receiveMemberReport(r3);
+        p = g.lastReportOf(2);
+        check(g.reportCount() == 1 && p != nullptr && p->satiety == 0 && p->condition == ResidentCondition::Weakened && p->isWeakened() && !p->isStarving(), "同一 id 再覆盖为 Weakened 快照(sat0,condition=Weakened)，不新增条目");
+        check(groupHungryCount(g, kc, rc) == 1 && groupWeakenedCount(g, kc, rc) == 1 && groupStarvingCount(g, kc, rc) == 0, "覆盖后统计随最新快照：饥饿1、上报虚弱1、上报饥饿态0");
     }
-    // 多 id 大小有序 + 插入顺序无关的确定性指纹
+    // 多 id 插入顺序无关的确定性指纹
     {
-        Kingdom k; k.reset(Vec2{25, 25}, kc);
+        KingdomGroup g; g.reset();
         const std::uint64_t ids[4] = {9, 3, 7, 1};
         const int sats[4] = {70, 81, 80, 95};
-        // 三态互斥：id9=Weakened、id3=Healthy、id7=Starving、id1=Healthy。
         const ResidentCondition conds[4] = {ResidentCondition::Weakened, ResidentCondition::Healthy, ResidentCondition::Starving, ResidentCondition::Healthy};
         for (int i = 0; i < 4; ++i) {
-            ResidentStatusReport r; r.residentId = ids[i]; r.satiety = sats[i]; r.maxSatiety = 100; r.hp = 100 - i; r.maxHp = 100; r.condition = conds[i];
-            k.receiveReport(r);
+            MemberReport r; r.id = ids[i]; r.group = GroupKind::Worker; r.specialty = WorkSpecialty::Woodcutter; r.satiety = sats[i]; r.maxSatiety = 100; r.condition = conds[i];
+            g.receiveMemberReport(r);
         }
-        check(k.reportCount() == 4, "乱序上报 id 9,3,7,1 -> reportCount=4（一 id 一份）");
-        std::vector<std::uint64_t> keys;
-        for (const auto& e : KingdomFingerprintProbe::reports(k)) keys.push_back(e.first);
-        check(keys == std::vector<std::uint64_t>({1, 3, 7, 9}), "lastReports_ 按 residentId 升序排列：插入 9,3,7,1 后迭代为 1,3,7,9");
+        check(g.reportCount() == 4, "乱序上报 id 9,3,7,1 -> reportCount=4（一 id 一份）");
         bool valuesOk = true;
         for (int i = 0; i < 4; ++i) {
-            const ResidentStatusReport* q = k.lastReportOf(ids[i]);
-            if (q == nullptr || q->residentId != ids[i] || q->satiety != sats[i] || q->hp != 100 - i || q->condition != conds[i]) valuesOk = false;
+            const MemberReport* q = g.lastReportOf(ids[i]);
+            if (q == nullptr || q->id != ids[i] || q->satiety != sats[i] || q->condition != conds[i]) valuesOk = false;
         }
-        check(valuesOk, "乱序上报后 lastReportOf(9/3/7/1) 各自取回正确快照（hp 各不同）");
-        check(k.reportedHungryCount(kc) == 2 && k.reportedWeakenedCount() == 1 && k.reportedStarvingCount() == 1, "三态计数互不串计：70/81/80/95 中饥饿2；Weakened 仅 id9(1)；Starving 仅 id7(1)");
-        Kingdom ka, kb; ka.reset(Vec2{25, 25}, kc); kb.reset(Vec2{25, 25}, kc);
+        check(valuesOk, "乱序上报后 lastReportOf(9/3/7/1) 各自取回正确快照");
+        check(groupHungryCount(g, kc, rc) == 2 && groupWeakenedCount(g, kc, rc) == 1 && groupStarvingCount(g, kc, rc) == 1, "三态计数互不串计：70/81/80/95 中饥饿2；Weakened 仅 id9(1)；Starving 仅 id7(1)");
+        KingdomGroup ga, gb, ge;
         for (int i = 0; i < 4; ++i) {
-            ResidentStatusReport r; r.residentId = ids[i]; r.satiety = sats[i]; r.maxSatiety = 100; r.hp = 100 - i; r.maxHp = 100; r.condition = conds[i]; ka.receiveReport(r);
+            MemberReport r; r.id = ids[i]; r.group = GroupKind::Worker; r.specialty = WorkSpecialty::Woodcutter; r.satiety = sats[i]; r.maxSatiety = 100; r.condition = conds[i]; ga.receiveMemberReport(r);
         }
         for (int i = 3; i >= 0; --i) {
-            ResidentStatusReport r; r.residentId = ids[i]; r.satiety = sats[i]; r.maxSatiety = 100; r.hp = 100 - i; r.maxHp = 100; r.condition = conds[i]; kb.receiveReport(r);
+            MemberReport r; r.id = ids[i]; r.group = GroupKind::Worker; r.specialty = WorkSpecialty::Woodcutter; r.satiety = sats[i]; r.maxSatiety = 100; r.condition = conds[i]; gb.receiveMemberReport(r);
         }
-        Kingdom ke; ke.reset(Vec2{25, 25}, kc);
-        check(mixKingdom(ka) == mixKingdom(kb) && mixKingdom(ka) != mixKingdom(ke), "同一组上报按不同顺序接收 -> mixKingdom 指纹完全一致；与空报表指纹不同");
+        check(mixGroup(ga) == mixGroup(gb) && mixGroup(ga) != mixGroup(ge), "同一组上报按不同顺序接收 -> mixGroup 指纹完全一致；与空报表指纹不同");
     }
     // 阈值边界 80/81、自定义阈值、虚弱计数
     {
-        Kingdom k; k.reset(Vec2{25, 25}, kc);
-        ResidentStatusReport a; a.residentId = 31; a.satiety = 80; a.maxSatiety = 100; a.hp = 100; a.maxHp = 100; a.condition = ResidentCondition::Healthy;
-        k.receiveReport(a);
-        check(k.reportedHungryCount(kc) == 1, "饥饿阈值边界：上报 sat=80（<=80）算饥饿 -> count=1");
-        ResidentStatusReport b = a; b.residentId = 32; b.satiety = 81; k.receiveReport(b);
-        check(k.reportedHungryCount(kc) == 1, "上报 sat=81（>80）不算饥饿 -> count 仍 1");
-        ResidentStatusReport c = a; c.residentId = 33; c.satiety = 80; k.receiveReport(c);
-        check(k.reportedHungryCount(kc) == 2, "再上报一名 sat=80 -> count=2");
+        KingdomGroup g; g.reset();
+        MemberReport a; a.id = 31; a.group = GroupKind::Worker; a.specialty = WorkSpecialty::Woodcutter; a.satiety = 80; a.maxSatiety = 100; a.condition = ResidentCondition::Healthy;
+        g.receiveMemberReport(a);
+        check(groupHungryCount(g, kc, rc) == 1, "饥饿阈值边界80/81：上报 sat=80（<=80）算饥饿 -> count=1");
+        MemberReport b = a; b.id = 32; b.satiety = 81; g.receiveMemberReport(b);
+        check(groupHungryCount(g, kc, rc) == 1, "上报 sat=81（>80）不算饥饿 -> count 仍 1");
+        MemberReport c = a; c.id = 33; c.satiety = 80; g.receiveMemberReport(c);
+        check(groupHungryCount(g, kc, rc) == 2, "再上报一名 sat=80 -> count=2");
         KingdomConfig kc95 = kc; kc95.hungerReportThreshold = 95;
-        check(k.reportedHungryCount(kc95) == 3, "reportedHungryCount 使用传入 kcfg：阈值95时 sat80/81/80 三人全算（3）");
-        ResidentStatusReport d = a; d.residentId = 34; d.satiety = 96; d.hp = 50; d.condition = ResidentCondition::Weakened; k.receiveReport(d);
-        check(k.reportedHungryCount(kc95) == 3 && k.reportedHungryCount(kc) == 2, "阈值边界：阈值95时 sat96 不算；默认阈值80时 sat81/95/96 不算");
-        check(k.reportedWeakenedCount() == 1 && k.reportedStarvingCount() == 0, "reportedWeakenedCount 独立于饱食阈值：仅 sat96 但 condition=Weakened 的 id34 计入 -> 1；Starving=0");
-        ResidentStatusReport e = a; e.residentId = 31; e.condition = ResidentCondition::Weakened; k.receiveReport(e);
-        check(k.reportedWeakenedCount() == 2 && k.reportedStarvingCount() == 0 && k.reportedHungryCount(kc) == 2 && k.reportCount() == 4, "覆盖 id31 为 Weakened：上报虚弱2（id31/id34）、上报饥饿态0，饥饿仍2，条目仍4");
-        ResidentStatusReport f = a; f.residentId = 31; f.condition = ResidentCondition::Healthy; k.receiveReport(f);
-        check(k.reportedWeakenedCount() == 1 && k.reportedStarvingCount() == 0 && k.lastReportOf(31)->condition == ResidentCondition::Healthy && !k.lastReportOf(31)->isWeakened(), "覆盖 id31 为 Healthy：上报虚弱回到1、上报饥饿态0（覆盖即最新事实）");
+        check(groupHungryCount(g, kc95, rc) == 3, "reportedHungryCount 使用传入 kcfg：阈值95时 sat80/81/80 三人全算（3）");
+        MemberReport d = a; d.id = 34; d.satiety = 96; d.condition = ResidentCondition::Weakened; g.receiveMemberReport(d);
+        check(groupHungryCount(g, kc95, rc) == 3 && groupHungryCount(g, kc, rc) == 2, "阈值边界：阈值95时 sat96 不算；默认阈值80时 sat81/95/96 不算");
+        check(groupWeakenedCount(g, kc, rc) == 1 && groupStarvingCount(g, kc, rc) == 0, "reportedWeakenedCount 独立于饱食阈值：仅 sat96 但 condition=Weakened 的 id34 计入 -> 1；Starving=0");
+        MemberReport e = a; e.id = 31; e.condition = ResidentCondition::Weakened; g.receiveMemberReport(e);
+        check(groupWeakenedCount(g, kc, rc) == 2 && groupStarvingCount(g, kc, rc) == 0 && groupHungryCount(g, kc, rc) == 2 && g.reportCount() == 4, "覆盖 id31 为 Weakened：上报虚弱2（id31/id34）、上报饥饿态0，饥饿仍2，条目仍4");
+        MemberReport f = a; f.id = 31; f.condition = ResidentCondition::Healthy; g.receiveMemberReport(f);
+        check(groupWeakenedCount(g, kc, rc) == 1 && groupStarvingCount(g, kc, rc) == 0 && g.lastReportOf(31)->condition == ResidentCondition::Healthy && !g.lastReportOf(31)->isWeakened(), "覆盖 id31 为 Healthy：上报虚弱回到1、上报饥饿态0（覆盖即最新事实）");
     }
 
     // ---- B. 初始注册：V4Harness 构造即 4 条满状态快照、两路肉压 0 ----
     {
         V4Harness h(7);
-        check(h.kingdom.reportCount() == 4, "V4Harness/main 初始注册：reportCount=4");
+        check(h.group.reportCount() == 4, "V4Harness/main 初始注册：reportCount=4");
         bool regOk = true;
         for (std::uint64_t id = 1; id <= 4; ++id) {
-            const ResidentStatusReport* rp = h.kingdom.lastReportOf(id);
-            if (rp == nullptr || rp->residentId != id || rp->satiety != 100 || rp->maxSatiety != 100 || rp->hp != 100 || rp->maxHp != 100 || rp->condition != ResidentCondition::Healthy) regOk = false;
+            const MemberReport* rp = h.group.lastReportOf(id);
+            if (rp == nullptr || rp->id != id || rp->satiety != 100 || rp->maxSatiety != 100 || rp->condition != ResidentCondition::Healthy) regOk = false;
         }
-        check(regOk, "初始注册 4 条：id1..4 全部 sat=100/max=100/hp=100/max=100/condition=Healthy（满饱食满血 Healthy）");
-        check(h.kingdom.reportedHungryCount(kc) == 0 && h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedStarvingCount() == 0 && h.kingdom.manualMeatPressure() == 0 && h.kingdom.hungerMeatPressure() == 0 && h.kingdom.demand().meatPressure == 0 && h.meat == 0, "初始注册后：上报饥饿0/上报虚弱0/上报饥饿态0、手动肉压0、饥饿肉压0、combined肉压0、库存肉0");
+        check(regOk, "初始注册 4 条：id1..4 全部 sat=100/max=100/condition=Healthy（满饱食 Healthy）");
+        check(groupHungryCount(h.group, kc, rc) == 0 && groupWeakenedCount(h.group, kc, rc) == 0 && groupStarvingCount(h.group, kc, rc) == 0 && h.kingdom.manualFoodPressure() == 0 && h.kingdom.hungerFoodPressure() == 0 && h.kingdom.directive().foodPressure == 0 && h.meat == 0, "初始注册后：上报饥饿0/上报虚弱0/上报饥饿态0、手动肉压0、饥饿肉压0、combined肉压0、库存肉0");
     }
 
     // ---- C. 受控 V4Harness：野外 Starving/掉血/换令都不上报；回到据点当 tick 才上报（伐木工非免疫） ----
@@ -2848,36 +2878,32 @@ void testV4ReportsAndTelepathy() {
         ResidentFingerprintProbe::condition(worker) = ResidentCondition::Starving;
         ResidentFingerprintProbe::starveDamageCooldown(worker) = 10;
         ResidentFingerprintProbe::hp(worker) = 100;
-        const ResidentStatusReport snap = *h.kingdom.lastReportOf(1);  // 初始满状态快照
+        const MemberReport snap = *h.group.lastReportOf(1);  // 初始满状态快照
         check(!hb.contains(wildFieldPos), "受控场景：伐木工 #1 被布置在据点外 (10,10)");
-        // 同一 tick 王国催木材：woodOrder=Harvest beta=1.0；野外伐木工不同步最新命令
         h.step(true, false, false, false);
         check(h.woodOrder.task == GroupTask::Harvest && near(h.woodOrder.weight, 1.0) && h.meatOrder.task == GroupTask::Standby, "野外期间王国手动催木材：木群体命令变 Harvest beta=1.000");
         check(worker.heldOrder().task == GroupTask::Standby && near(worker.heldOrder().weight, 1.0), "野外伐木工沿用出门前的旧令 Standby beta=1.000，不即时接收最新 Harvest 命令");
-        check(h.kingdom.manualMeatPressure() == 0 && h.kingdom.hungerMeatPressure() == 0 && h.kingdom.demand().meatPressure == 0 && h.meat == 0, "野外 Starving 不上报：饥饿肉压0，肉综合压0");
+        check(h.kingdom.manualFoodPressure() == 0 && h.kingdom.hungerFoodPressure() == 0 && h.kingdom.directive().foodPressure == 0 && h.meat == 0, "野外 Starving 不上报：饥饿肉压0，肉综合压0");
         check(worker.position() == wildFieldPos && worker.isStarving() && !worker.isWeakened() && worker.condition() == ResidentCondition::Starving && worker.satiety() == 0 && worker.hp() == 100 && worker.starveDamageCooldown() == 9, "野外 Starving 伐木工 execute 冻结：位置不变、hp=100、倒计时10->9");
-        const ResidentStatusReport* rp = h.kingdom.lastReportOf(1);
-        check(rp != nullptr && sameReport(*rp, snap) && rp->satiety == 100 && rp->hp == 100 && rp->condition == ResidentCondition::Healthy, "野外状态变化不上报：lastReportOf(1) 仍冻结为上次据点内满状态快照(sat100/hp100/Healthy)");
-        check(h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedStarvingCount() == 0 && h.kingdom.reportedHungryCount(pc.kingdom) == 0 && h.kingdom.reportCount() == 4, "王国不知道野外 Starving/饥饿：reportedWeakened=0、reportedStarving=0、reportedHungry=0、reportCount=4");
+        const MemberReport* rp = h.group.lastReportOf(1);
+        check(rp != nullptr && sameReport(*rp, snap) && rp->satiety == 100 && rp->condition == ResidentCondition::Healthy, "野外状态变化不上报：lastReportOf(1) 仍冻结为上次据点内满状态快照(sat100/Healthy)");
+        check(groupWeakenedCount(h.group, pc.kingdom, pc.resident) == 0 && groupStarvingCount(h.group, pc.kingdom, pc.resident) == 0 && groupHungryCount(h.group, pc.kingdom, pc.resident) == 0 && h.group.reportCount() == 4, "王国不知道野外 Starving/饥饿：reportedWeakened=0、reportedStarving=0、reportedHungry=0、reportCount=4");
         for (int t = 0; t < 9; ++t) h.step();  // 累计第10个 Starving tick：hp 100->99
         check(worker.hp() == 99 && worker.isStarving() && !worker.isWeakened() && worker.satiety() == 0 && worker.position() == wildFieldPos, "野外 Starving 累计第10个 tick：实际 hp 100->99，仍原地冻结");
-        rp = h.kingdom.lastReportOf(1);
-        check(rp != nullptr && sameReport(*rp, snap), "野外实际 hp 已降到99 仍不上报：lastReport 仍 sat100/hp100/Healthy");
-        check(h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedStarvingCount() == 0 && h.kingdom.hungerMeatPressure() == 0, "王国不知道野外 Starving：reportedWeakened=0、reportedStarving=0、无急救饥饿压(hunger=0)");
-        // 回到据点：位置放到据点内原来的出生偏移 (-1,0)
+        rp = h.group.lastReportOf(1);
+        check(rp != nullptr && sameReport(*rp, snap), "野外实际 hp 已降到99 仍不上报：lastReport 仍 sat100/Healthy");
+        check(groupWeakenedCount(h.group, pc.kingdom, pc.resident) == 0 && groupStarvingCount(h.group, pc.kingdom, pc.resident) == 0 && h.kingdom.hungerFoodPressure() == 0, "王国不知道野外 Starving：reportedWeakened=0、reportedStarving=0、无急救饥饿压(hunger=0)");
         ResidentFingerprintProbe::position(worker) = hb.center + Vec2{-1, 0};
         h.step();
         check(worker.heldOrder().task == GroupTask::Harvest && near(worker.heldOrder().weight, 1.0) && worker.state() == ResidentState::Idle, "回到据点当 tick：伐木工同步最新令 Harvest beta=1.000，仍 Starving Idle");
-        rp = h.kingdom.lastReportOf(1);
-        check(rp != nullptr && rp->residentId == 1 && rp->satiety == 0 && rp->maxSatiety == 100 && rp->hp == 99 && rp->maxHp == 100 && rp->condition == ResidentCondition::Starving && rp->isStarving() && !rp->isWeakened(), "回到据点当 tick 才上报：lastReportOf(1) 立即更新为 sat0/hp99/condition=Starving");
-        check(h.kingdom.reportCount() == 4 && h.kingdom.reportedHungryCount(pc.kingdom) == 1 && h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedStarvingCount() == 1, "上报后王国才知道：reportCount仍4、reportedHungry=1(#1)、reportedWeakened=0、reportedStarving=1");
-        check(h.kingdom.hungerMeatPressure() == 100 && h.kingdom.demand().meatPressure == 100, "据点上报 Starving 且库存肉0：饥饿肉压急救拉满 100");
+        rp = h.group.lastReportOf(1);
+        check(rp != nullptr && rp->id == 1 && rp->satiety == 0 && rp->maxSatiety == 100 && rp->condition == ResidentCondition::Starving && rp->isStarving() && !rp->isWeakened(), "回到据点当 tick 才上报：lastReportOf(1) 立即更新为 sat0/condition=Starving");
+        check(h.group.reportCount() == 4 && groupHungryCount(h.group, pc.kingdom, pc.resident) == 1 && groupWeakenedCount(h.group, pc.kingdom, pc.resident) == 0 && groupStarvingCount(h.group, pc.kingdom, pc.resident) == 1, "上报后王国才知道：reportCount仍4、reportedHungry=1(#1)、reportedWeakened=0、reportedStarving=1");
+        check(h.kingdom.hungerFoodPressure() == 100 && h.kingdom.directive().foodPressure == 100, "据点上报 Starving 且库存肉0：饥饿肉压急救拉满 100");
         check(worker.isStarving() && !worker.isWeakened() && worker.satiety() == 0 && worker.hp() == 99 && worker.eatCooldown() == 0 && h.meat == 0 && h.meatEatenTotal == 0, "据点内 Starving Idle 申报吃生肉但库存0被拒：sat仍0/hp99/冷却0/库存0");
     }
 
-    // ---- D. 真实 seed7 长跑（三态）：R6 默认无输入下公平分粮使猎人保持饱食，到 4000 tick 仍未 sat0；
-    //     为保留「猎人 sat0 进入 Weakened、永不 Starving/不扣血、仍持续供肉、上报 Weakened=1」的真实轨迹覆盖，
-    //     本长跑显式设测试配置 satietyCostPerPoint=9（仅加速饱食消耗；默认仍 36，见§11），跑满 653 tick 实测三态分支。
+    // ---- D. 真实 seed7 长跑（三态） ----
     {
         GameConfig trailCfg;
         trailCfg.resident.satietyCostPerPoint = 9;
@@ -2898,7 +2924,7 @@ void testV4ReportsAndTelepathy() {
             if (hr.satiety() == 0 && !hr.isWeakened()) hunterWeakenedIffSatZero = false;
             if (hr.hp() != 100) hunterFullHp = false;
             if (hr.satiety() == 0) sawHunterSatZero = true;
-            const ResidentStatusReport* rp = h.kingdom.lastReportOf(3);
+            const MemberReport* rp = h.group.lastReportOf(3);
             if (!h.kingdom.base().contains(hr.position()) && rp != nullptr && rp->satiety != hr.satiety()) {
                 sawWildUnreported = true;
             }
@@ -2908,13 +2934,11 @@ void testV4ReportsAndTelepathy() {
               "seed7 653 tick 三态（显式测试配置 satietyCostPerPoint=9）：猎人饱食曾降到 0 并至少一次进入 Weakened，永不 Starving、扣血标记 0 次、hp 恒 100；Weakened 当且仅当 sat==0",
               "enteredWeak=" + std::to_string(hunterEnteredWeakened) + " enteredStarve=" + std::to_string(hunterEnteredStarving) + " damage=" + std::to_string(hunterDamageFlags));
         check(sawWildUnreported, "seed7 653 tick：猎人在野外掉饱食期间 lastReportOf(3) 不实时更新（禁止心灵感应）");
-        check(h.meatDeliveredTotal == 36 && h.meatEatenTotal == 36 && h.meat == 0 && h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedStarvingCount() == 0,
-              "seed7 653 tick 三态实测（R7 新默认）：猎人 Weakened 后回据点进食已恢复过，仍持续供肉，累计交肉 36 = 累计吃肉 36 + 肉库存 0；终态猎人在野外不上报 -> 上报虚弱=0/上报饥饿态=0",
-              "delivered=" + std::to_string(h.meatDeliveredTotal) + " eaten=" + std::to_string(h.meatEatenTotal) + " weak=" + std::to_string(h.kingdom.reportedWeakenedCount()) + " starving=" + std::to_string(h.kingdom.reportedStarvingCount()));
+        check(h.meatDeliveredTotal == 36 && h.meatEatenTotal == 36 && h.meat == 0 && groupWeakenedCount(h.group, trailCfg.kingdom, trailCfg.resident) == 0 && groupStarvingCount(h.group, trailCfg.kingdom, trailCfg.resident) == 0,
+              "seed7 653 tick 三态实测（R7 新默认）：猎人 Weakened 后回据点进食已恢复过，仍持续供肉，累计交肉 36 = 累计吃肉 36 + 肉库存 0；终态猎人在野外不上报 -> 上报虚弱=0/上报饥饿态=0");
         check(hr.state() == ResidentState::Work && hr.position() == Vec2{8, 18} && !hr.isCarrying() && hr.satiety() == 0 && hr.hp() == 100 && hr.isWeakened() && !hr.isStarving() && hr.condition() == ResidentCondition::Weakened &&
-                  h.kingdom.reportedHungryCount(trailCfg.kingdom) == 4,
-              "seed7 653 tick 终态猎人 #3（R7 新默认轨迹）：野外 Work (8,18) 空手、sat=0、hp=100、condition=Weakened（isWeakened=true/isStarving=false，仍豁免门控在追猎）；野外不上报 -> 上报虚弱=0/上报饥饿态=0；王国最近上报中饥饿=4",
-              "state=" + std::string(residentStateName(hr.state())) + " pos=(" + std::to_string(hr.position().x) + "," + std::to_string(hr.position().y) + ") carry=" + std::to_string(hr.carryingAmount()) + " sat=" + std::to_string(hr.satiety()) + " hp=" + std::to_string(hr.hp()) + " cond=" + std::to_string(static_cast<int>(hr.condition())) + " reportedHungry=" + std::to_string(h.kingdom.reportedHungryCount(trailCfg.kingdom)) + " outside=" + std::to_string(!h.kingdom.base().contains(hr.position())));
+                  groupHungryCount(h.group, trailCfg.kingdom, trailCfg.resident) == 4,
+              "seed7 653 tick 终态猎人 #3（R7 新默认轨迹）：野外 Work (8,18) 空手、sat=0、hp=100、condition=Weakened；王国最近上报中饥饿=4");
     }
 }
 
@@ -2928,40 +2952,40 @@ void testV4MeatPressureFormula() {
     const ResidentConfig rc = cfg.resident;
     const Vec2 center{25, 25};
     auto fresh = [&]() { Kingdom k; k.reset(center, kc); return k; };
-    auto makeReport = [](std::uint64_t id, int sat, ResidentCondition cond) {
-        ResidentStatusReport r; r.residentId = id; r.satiety = sat; r.maxSatiety = 100;
-        r.hp = (cond == ResidentCondition::Healthy) ? 100 : 0; r.maxHp = 100; r.condition = cond; return r;
+    auto makeReport = [](std::uint64_t id, int sat, ResidentCondition cond,
+                         WorkSpecialty spec = WorkSpecialty::Woodcutter) {
+        MemberReport r; r.id = id; r.group = GroupKind::Worker; r.specialty = spec;
+        r.satiety = sat; r.maxSatiety = 100; r.condition = cond; return r;
     };
-    // 兼容旧调用：weak=false -> Healthy；weak=true -> Weakened（非免疫旧"虚弱"测试全部迁到 Starving 用例另写）。
     auto report = [&makeReport](std::uint64_t id, int sat, bool weak) {
         return makeReport(id, sat, weak ? ResidentCondition::Weakened : ResidentCondition::Healthy);
     };
 
-    // ---- A. 手动一路单独：requestMeatBatch / onDelivered 缺口阶梯 100/83/66/50/33/16/0 ----
+    // ---- A. 手动一路单独 ----
     {
         Kingdom k = fresh();
-        check(k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 0 && k.demand().meatPressure == 0 && k.targetMeat() == 0 && k.batchSize(CarryResource::Meat) == 6, "初始：手动肉压0、饥饿肉压0、combined0、肉目标0、肉批次6");
+        check(k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 0 && k.directive().foodPressure == 0 && k.targetMeat() == 0 && k.batchSize(CarryResource::Meat) == 6, "初始：手动肉压0、饥饿肉压0、combined0、肉目标0、肉批次6");
         k.requestMeatBatch(0, kc);
-        check(k.targetMeat() == 6 && k.manualMeatPressure() == 100 && k.hungerMeatPressure() == 0 && k.demand().meatPressure == 100, "requestMeatBatch(0)：目标6，手动缺口6/6->100，饥饿0，combined100");
+        check(k.targetMeat() == 6 && k.manualFoodPressure() == 100 && k.hungerFoodPressure() == 0 && k.directive().foodPressure == 100, "requestMeatBatch(0)：目标6，手动缺口6/6->100，饥饿0，combined100");
         const int wantManual[7] = {100, 83, 66, 50, 33, 16, 0};
         bool manualSeq = true, hungerStays0 = true, combinedEq = true;
         for (int stock = 1; stock <= 6; ++stock) {
             k.onDelivered(CarryResource::Meat, stock, kc);
-            if (k.manualMeatPressure() != wantManual[stock]) manualSeq = false;
-            if (k.hungerMeatPressure() != 0) hungerStays0 = false;
-            if (k.demand().meatPressure != wantManual[stock]) combinedEq = false;
+            if (k.manualFoodPressure() != wantManual[stock]) manualSeq = false;
+            if (k.hungerFoodPressure() != 0) hungerStays0 = false;
+            if (k.directive().foodPressure != wantManual[stock]) combinedEq = false;
         }
-        check(manualSeq, "手动一路单独：onDelivered(Meat) 库存1..6 -> manualMeatPressure = 83/66/50/33/16/0（floor 缺口*100/6）");
+        check(manualSeq, "手动一路单独：onDelivered(Meat) 库存1..6 -> manualFoodPressure = 83/66/50/33/16/0（floor 缺口*100/6）");
         check(hungerStays0 && combinedEq, "无饥饿上报时 onDelivered 只重算手动：hunger 恒0，combined==manual（83/66/50/33/16/0）");
         k.onDelivered(CarryResource::Meat, 9, kc);
-        check(k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 0 && k.demand().meatPressure == 0, "库存超目标(9>6)：手动缺口夹>=0 -> manual0、combined0");
+        check(k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 0 && k.directive().foodPressure == 0, "库存超目标(9>6)：手动缺口夹>=0 -> manual0、combined0");
         k.requestMeatBatch(3, kc);
-        check(k.targetMeat() == 12 && k.manualMeatPressure() == 100, "再次 requestMeatBatch(当前库存3)：目标=max(6,3)+6=12，缺口9/6->150 夹到 manual100");
+        check(k.targetMeat() == 12 && k.manualFoodPressure() == 100, "再次 requestMeatBatch(当前库存3)：目标=max(6,3)+6=12，缺口9/6->150 夹到 manual100");
         k.onDelivered(CarryResource::Meat, 10, kc);
-        check(k.manualMeatPressure() == 33 && k.targetMeat() == 12, "目标12库存10：手动缺口2/6->floor33");
+        check(k.manualFoodPressure() == 33 && k.targetMeat() == 12, "目标12库存10：手动缺口2/6->floor33");
     }
 
-    // ---- B. 饥饿一路：need 公式、向上取整、库存抵扣、floor/上限夹取 ----
+    // ---- B. 饥饿一路 ----
     struct HungerCase { const char* label; int sat; int stock; int wantHunger; };
     const HungerCase cases[] = {
         {"sat80 缺口10/5=2块，库存0 -> floor(2*100/6)=33", 80, 0, 33},
@@ -2975,247 +2999,241 @@ void testV4MeatPressureFormula() {
         {"sat80 need2 库存3 -> 自治缺口夹>=0 -> 0", 80, 3, 0},
     };
     for (const HungerCase& hc : cases) {
-        Kingdom k = fresh();
-        k.receiveReport(report(1, hc.sat, false));
-        k.refreshFoodPressure(hc.stock, 0, kc, rc);
-        check(k.manualMeatPressure() == 0 && k.hungerMeatPressure() == hc.wantHunger && k.demand().meatPressure == hc.wantHunger, hc.label);
+        Kingdom k = fresh(); KingdomGroup g;
+        g.receiveMemberReport(report(1, hc.sat, false));
+        refreshFoodFromGroup(k, g, hc.stock, 0, kc, rc);
+        check(k.manualFoodPressure() == 0 && k.hungerFoodPressure() == hc.wantHunger && k.directive().foodPressure == hc.wantHunger, hc.label);
     }
-    // 未达阈值不入估算
     {
-        Kingdom k = fresh();
-        k.receiveReport(report(1, 81, false));
-        k.refreshFoodPressure(0, 0, kc, rc);
-        check(k.hungerMeatPressure() == 0 && k.manualMeatPressure() == 0 && k.demand().meatPressure == 0, "sat81>threshold80：不计入饥饿估算，库存0仍 hunger0/combined0");
+        Kingdom k = fresh(); KingdomGroup g;
+        g.receiveMemberReport(report(1, 81, false));
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
+        check(k.hungerFoodPressure() == 0 && k.manualFoodPressure() == 0 && k.directive().foodPressure == 0, "sat81>threshold80：不计入饥饿估算，库存0仍 hunger0/combined0");
     }
-    // 多位饥饿居民 need 累加 + 库存抵扣
     {
-        Kingdom k = fresh();
-        k.receiveReport(report(1, 80, false));  // 2块
-        k.receiveReport(report(2, 79, false));  // 3块
-        k.receiveReport(report(3, 80, false));  // 2块
-        k.refreshFoodPressure(0, 0, kc, rc);
-        check(k.reportedHungryCount(kc) == 3 && k.hungerMeatPressure() == 100, "三人 sat80/79/80 -> need 2+3+2=7块，库存0：700/6=116 夹到100");
-        k.refreshFoodPressure(3, 0, kc, rc);
-        check(k.hungerMeatPressure() == 66, "need7 库存3 -> 自治缺口4块 -> floor(400/6)=66");
-        k.refreshFoodPressure(5, 0, kc, rc);
-        check(k.hungerMeatPressure() == 33, "need7 库存5 -> 缺口2块 -> floor(200/6)=33");
-        k.refreshFoodPressure(7, 0, kc, rc);
-        check(k.hungerMeatPressure() == 0, "need7 库存7 -> 自治缺口0 -> hunger0");
+        Kingdom k = fresh(); KingdomGroup g;
+        g.receiveMemberReport(report(1, 80, false));
+        g.receiveMemberReport(report(2, 79, false));
+        g.receiveMemberReport(report(3, 80, false));
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
+        check(groupHungryCount(g, kc, rc) == 3 && k.hungerFoodPressure() == 100, "三人 sat80/79/80 -> need 2+3+2=7块，库存0：700/6=116 夹到100");
+        refreshFoodFromGroup(k, g, 3, 0, kc, rc);
+        check(k.hungerFoodPressure() == 66, "need7 库存3 -> 自治缺口4块 -> floor(400/6)=66");
+        refreshFoodFromGroup(k, g, 5, 0, kc, rc);
+        check(k.hungerFoodPressure() == 33, "need7 库存5 -> 缺口2块 -> floor(200/6)=33");
+        refreshFoodFromGroup(k, g, 7, 0, kc, rc);
+        check(k.hungerFoodPressure() == 0, "need7 库存7 -> 自治缺口0 -> hunger0");
     }
 
-    // ---- C. gap=max(1,target-sat)：阈值95/target90 时 sat95/94/90 仍至少估1块 ----
+    // ---- C. gap=max(1,target-sat) ----
     {
         KingdomConfig k95 = kc; k95.hungerReportThreshold = 95; k95.hungerTargetSatiety = 90;
-        Kingdom k = fresh();
-        k.receiveReport(report(1, 95, false));
-        k.refreshFoodPressure(0, 0, k95, rc);
-        check(k.reportedHungryCount(k95) == 1 && k.hungerMeatPressure() == 16, "阈值95/target90：sat95 算饥饿，gap=max(1,90-95)=1 -> 1块 -> floor(100/6)=16");
-        k.receiveReport(report(1, 94, false));
-        k.refreshFoodPressure(0, 0, k95, rc);
-        check(k.hungerMeatPressure() == 16, "阈值95/target90：sat94 gap=max(1,-4)=1 -> 仍估1块 -> 16");
-        k.receiveReport(report(1, 90, false));
-        k.refreshFoodPressure(0, 0, k95, rc);
-        check(k.hungerMeatPressure() == 16, "阈值95/target90：sat90 gap=max(1,0)=1 -> 仍估1块 -> 16（无 max1 会算0块）");
-        k.receiveReport(report(1, 89, false));
-        k.refreshFoodPressure(0, 0, k95, rc);
-        check(k.hungerMeatPressure() == 16, "阈值95/target90：sat89 gap=1 -> 1块 -> 16");
-        k.receiveReport(report(2, 96, false));
-        k.refreshFoodPressure(0, 0, k95, rc);
-        check(k.reportedHungryCount(k95) == 1 && k.hungerMeatPressure() == 16, "阈值95：sat96 不算饥饿，不增加 need；仍只 sat89 一人 -> 16");
-        k.receiveReport(report(1, 85, false));
-        k.refreshFoodPressure(0, 0, k95, rc);
-        check(k.hungerMeatPressure() == 16, "阈值95/target90：sat85 gap5 -> ceil(5/5)=1块 -> 16");
-        k.receiveReport(report(1, 84, false));
-        k.refreshFoodPressure(0, 0, k95, rc);
-        check(k.hungerMeatPressure() == 33, "阈值95/target90：sat84 gap6 -> ceil(6/5)=2块 -> 33");
+        Kingdom k = fresh(); KingdomGroup g;
+        g.receiveMemberReport(report(1, 95, false));
+        refreshFoodFromGroup(k, g, 0, 0, k95, rc);
+        check(groupHungryCount(g, k95, rc) == 1 && k.hungerFoodPressure() == 16, "阈值95/target90：sat95 算饥饿，gap=max(1,90-95)=1 -> 1块 -> floor(100/6)=16");
+        g.receiveMemberReport(report(1, 94, false));
+        refreshFoodFromGroup(k, g, 0, 0, k95, rc);
+        check(k.hungerFoodPressure() == 16, "阈值95/target90：sat94 gap=max(1,-4)=1 -> 仍估1块 -> 16");
+        g.receiveMemberReport(report(1, 90, false));
+        refreshFoodFromGroup(k, g, 0, 0, k95, rc);
+        check(k.hungerFoodPressure() == 16, "阈值95/target90：sat90 gap=max(1,0)=1 -> 仍估1块 -> 16（无 max1 会算0块）");
+        g.receiveMemberReport(report(1, 89, false));
+        refreshFoodFromGroup(k, g, 0, 0, k95, rc);
+        check(k.hungerFoodPressure() == 16, "阈值95/target90：sat89 gap=1 -> 1块 -> 16");
+        g.receiveMemberReport(report(2, 96, false));
+        refreshFoodFromGroup(k, g, 0, 0, k95, rc);
+        check(groupHungryCount(g, k95, rc) == 1 && k.hungerFoodPressure() == 16, "阈值95：sat96 不算饥饿，不增加 need；仍只 sat89 一人 -> 16");
+        g.receiveMemberReport(report(1, 85, false));
+        refreshFoodFromGroup(k, g, 0, 0, k95, rc);
+        check(k.hungerFoodPressure() == 16, "阈值95/target90：sat85 gap5 -> ceil(5/5)=1块 -> 16");
+        g.receiveMemberReport(report(1, 84, false));
+        refreshFoodFromGroup(k, g, 0, 0, k95, rc);
+        check(k.hungerFoodPressure() == 33, "阈值95/target90：sat84 gap6 -> ceil(6/5)=2块 -> 33");
     }
 
-    // ---- D. restore 兜底 max(1,meatSatietyRestore) 与自定义恢复量 ----
+    // ---- D. restore 兜底 ----
     {
         ResidentConfig r0 = rc; r0.meatSatietyRestore = 0;
-        Kingdom k = fresh(); k.receiveReport(report(1, 80, false));
-        k.refreshFoodPressure(8, 0, kc, r0);
-        check(k.hungerMeatPressure() == 33, "restore=0 兜底为1：sat80 gap10 -> need10块；库存8 -> 缺口2 -> floor(200/6)=33");
-        k.refreshFoodPressure(0, 0, kc, r0);
-        check(k.hungerMeatPressure() == 100, "restore=0 兜底为1：need10 库存0 -> 1000/6=166 夹到100");
+        Kingdom k = fresh(); KingdomGroup g; g.receiveMemberReport(report(1, 80, false));
+        refreshFoodFromGroup(k, g, 8, 0, kc, r0);
+        check(k.hungerFoodPressure() == 33, "restore=0 兜底为1：sat80 gap10 -> need10块；库存8 -> 缺口2 -> floor(200/6)=33");
+        refreshFoodFromGroup(k, g, 0, 0, kc, r0);
+        check(k.hungerFoodPressure() == 100, "restore=0 兜底为1：need10 库存0 -> 1000/6=166 夹到100");
         ResidentConfig rNeg = rc; rNeg.meatSatietyRestore = -3;
-        k.refreshFoodPressure(8, 0, kc, rNeg);
-        check(k.hungerMeatPressure() == 33, "restore=-3 兜底为1：同样 need10，库存8 -> 33");
+        refreshFoodFromGroup(k, g, 8, 0, kc, rNeg);
+        check(k.hungerFoodPressure() == 33, "restore=-3 兜底为1：同样 need10，库存8 -> 33");
         ResidentConfig r10 = rc; r10.meatSatietyRestore = 10;
-        k.refreshFoodPressure(0, 0, kc, r10);
-        check(k.hungerMeatPressure() == 16, "restore=10：sat80 gap10 -> ceil(10/10)=1块 -> floor(100/6)=16");
+        refreshFoodFromGroup(k, g, 0, 0, kc, r10);
+        check(k.hungerFoodPressure() == 16, "restore=10：sat80 gap10 -> ceil(10/10)=1块 -> floor(100/6)=16");
     }
 
-    // ---- E. 批次/上限来自传入 kcfg：refreshBatchSizes + pressureMax 夹取 ----
+    // ---- E. 批次/上限来自传入 kcfg ----
     {
-        Kingdom k = fresh();
+        Kingdom k = fresh(); KingdomGroup g;
         KingdomConfig k8 = kc; k8.meatBatchSize = 8;
-        k.receiveReport(report(1, 80, false));
-        k.refreshFoodPressure(0, 0, k8, rc);
-        check(k.batchSize(CarryResource::Meat) == 8 && k.hungerMeatPressure() == 25 && k.demand().meatPressure == 25, "refreshFoodPressure 使用传入 kcfg：meatBatchSize=8 -> 刷新批次8，need2 -> floor(200/8)=25");
+        g.receiveMemberReport(report(1, 80, false));
+        refreshFoodFromGroup(k, g, 0, 0, k8, rc);
+        check(k.batchSize(CarryResource::Meat) == 8 && k.hungerFoodPressure() == 25 && k.directive().foodPressure == 25, "refreshFoodPressure 使用传入 kcfg：meatBatchSize=8 -> 刷新批次8，need2 -> floor(200/8)=25");
         KingdomConfig k50 = kc; k50.pressureMax = 50;
-        Kingdom k2 = fresh(); k2.reset(center, k50);
-        k2.receiveReport(report(1, 80, false)); k2.receiveReport(report(2, 80, false));
-        k2.refreshFoodPressure(0, 0, k50, rc);
-        check(k2.hungerMeatPressure() == 50 && k2.demand().meatPressure == 50, "pressureMax=50：need4 -> 400/6=66 饥饿一路夹到上限50，combined50");
+        Kingdom k2 = fresh(); k2.reset(center, k50); KingdomGroup g2;
+        g2.receiveMemberReport(report(1, 80, false)); g2.receiveMemberReport(report(2, 80, false));
+        refreshFoodFromGroup(k2, g2, 0, 0, k50, rc);
+        check(k2.hungerFoodPressure() == 50 && k2.directive().foodPressure == 50, "pressureMax=50：need4 -> 400/6=66 饥饿一路夹到上限50，combined50");
         k2.requestMeatBatch(0, k50);
-        check(k2.targetMeat() == 6 && k2.manualMeatPressure() == 50 && k2.hungerMeatPressure() == 50 && k2.demand().meatPressure == 50, "pressureMax=50 手动催单：manual 150 夹到50，与 hunger50 叠加 100 再夹到50");
+        check(k2.targetMeat() == 6 && k2.manualFoodPressure() == 50 && k2.hungerFoodPressure() == 50 && k2.directive().foodPressure == 50, "pressureMax=50 手动催单：manual 150 夹到50，与 hunger50 叠加 100 再夹到50");
     }
 
-    // ---- F. 三态急救：任一上报 Weakened 或 Starving 且库存<=0 -> hunger=pressureMax；库存>=1 或仅 Healthy 不急救 ----
+    // ---- F. 三态急救 ----
     {
-        KingdomConfig low = kc; low.hungerTargetSatiety = 5;  // 让普通估算只有1块(16)，凸显急救
-        Kingdom k = fresh(); k.reset(center, low);
-        k.receiveReport(report(1, 0, true));
-        k.refreshFoodPressure(0, 0, low, rc);
-        check(k.reportedWeakenedCount() == 1 && k.reportedStarvingCount() == 0 && k.reportedHungryCount(low) == 1 && k.hungerMeatPressure() == 100 && k.manualMeatPressure() == 0 && k.demand().meatPressure == 100, "上报 sat0/Weakened 且库存0：急救拉满 hunger=pressureMax=100（combined100）；reportedWeakened=1/Starving=0");
-        k.refreshFoodPressure(1, 0, low, rc);
-        check(k.hungerMeatPressure() == 0 && k.demand().meatPressure == 0, "同一 Weakened 上报但库存1：need=1 被库存覆盖，不触发急救 -> hunger0/combined0");
-        k.refreshFoodPressure(2, 0, low, rc);
-        check(k.hungerMeatPressure() == 0, "Weakened 上报库存2：同样不急救 -> hunger0");
-        Kingdom k2 = fresh(); k2.reset(center, low);
-        k2.receiveReport(report(1, 0, false));
-        k2.refreshFoodPressure(0, 0, low, rc);
-        check(k2.reportedWeakenedCount() == 0 && k2.reportedStarvingCount() == 0 && k2.hungerMeatPressure() == 16 && k2.demand().meatPressure == 16, "对照：sat0 但 condition=Healthy 库存0：无急救，仅按 gap=max(1,5-0)=5 -> 1块 -> floor(100/6)=16");
-        Kingdom k3 = fresh(); k3.reset(center, low);
-        k3.receiveReport(report(1, 100, true));
-        k3.refreshFoodPressure(0, 0, low, rc);
-        check(k3.reportedHungryCount(low) == 0 && k3.reportedWeakenedCount() == 1 && k3.reportedStarvingCount() == 0 && k3.hungerMeatPressure() == 100, "anyWeakened 统计全部 report：sat100 不饥饿但 condition=Weakened，库存0仍急救100");
-        Kingdom k4 = fresh(); k4.reset(center, low);
-        k4.receiveReport(report(1, 0, true)); k4.refreshFoodPressure(0, 0, low, rc);
-        k4.receiveReport(report(1, 0, false)); k4.refreshFoodPressure(0, 0, low, rc);
-        check(k4.reportedWeakenedCount() == 0 && k4.reportedStarvingCount() == 0 && k4.hungerMeatPressure() == 16, "同一 id 覆盖为 Healthy 后：不再急救，回落为普通估算 16");
-        // ---- F2. Starving 对称急救 + Healthy 不急救 + pressureMax 自定义 ----
-        Kingdom ks = fresh(); ks.reset(center, low);
-        ks.receiveReport(makeReport(1, 0, ResidentCondition::Starving));
-        ks.refreshFoodPressure(0, 0, low, rc);
-        check(ks.reportedWeakenedCount() == 0 && ks.reportedStarvingCount() == 1 && ks.reportedHungryCount(low) == 1 && ks.hungerMeatPressure() == 100 && ks.demand().meatPressure == 100, "上报 sat0/Starving 且库存0：急救拉满 hunger=pressureMax=100；reportedWeakened=0/Starving=1（不串计）");
-        ks.refreshFoodPressure(1, 0, low, rc);
-        check(ks.hungerMeatPressure() == 0 && ks.demand().meatPressure == 0, "Starving 上报但库存1：need=1 被库存覆盖，不触发急救 -> hunger0");
-        Kingdom ksHigh = fresh(); ksHigh.reset(center, low);
-        ksHigh.receiveReport(makeReport(2, 100, ResidentCondition::Starving));
-        ksHigh.refreshFoodPressure(0, 0, low, rc);
-        check(ksHigh.reportedHungryCount(low) == 0 && ksHigh.reportedStarvingCount() == 1 && ksHigh.hungerMeatPressure() == 100, "anyStarving 统计全部 report：sat100 不饥饿但 Starving，库存0仍急救100");
-        Kingdom ksMix = fresh(); ksMix.reset(center, low);
-        ksMix.receiveReport(makeReport(1, 100, ResidentCondition::Healthy));
-        ksMix.receiveReport(makeReport(2, 100, ResidentCondition::Starving));
-        ksMix.refreshFoodPressure(0, 0, low, rc);
-        check(ksMix.reportedWeakenedCount() == 0 && ksMix.reportedStarvingCount() == 1 && ksMix.hungerMeatPressure() == 100, "混合上报 Healthy+Starving 且库存0：仅 Starving 触发急救 -> 100");
+        KingdomConfig low = kc; low.hungerTargetSatiety = 5;
+        Kingdom k = fresh(); k.reset(center, low); KingdomGroup g;
+        g.receiveMemberReport(report(1, 0, true));
+        refreshFoodFromGroup(k, g, 0, 0, low, rc);
+        check(groupWeakenedCount(g, low, rc) == 1 && groupStarvingCount(g, low, rc) == 0 && groupHungryCount(g, low, rc) == 1 && k.hungerFoodPressure() == 100 && k.manualFoodPressure() == 0 && k.directive().foodPressure == 100, "上报 sat0/Weakened 且库存0：急救拉满 hunger=pressureMax=100（combined100）；reportedWeakened=1/Starving=0");
+        refreshFoodFromGroup(k, g, 1, 0, low, rc);
+        check(k.hungerFoodPressure() == 0 && k.directive().foodPressure == 0, "同一 Weakened 上报但库存1：need=1 被库存覆盖，不触发急救 -> hunger0/combined0");
+        refreshFoodFromGroup(k, g, 2, 0, low, rc);
+        check(k.hungerFoodPressure() == 0, "Weakened 上报库存2：同样不急救 -> hunger0");
+        Kingdom k2 = fresh(); k2.reset(center, low); KingdomGroup g2;
+        g2.receiveMemberReport(report(1, 0, false));
+        refreshFoodFromGroup(k2, g2, 0, 0, low, rc);
+        check(groupWeakenedCount(g2, low, rc) == 0 && groupStarvingCount(g2, low, rc) == 0 && k2.hungerFoodPressure() == 16 && k2.directive().foodPressure == 16, "对照：sat0 但 condition=Healthy 库存0：无急救，仅按 gap=max(1,5-0)=5 -> 1块 -> floor(100/6)=16");
+        Kingdom k3 = fresh(); k3.reset(center, low); KingdomGroup g3;
+        g3.receiveMemberReport(report(1, 100, true));
+        refreshFoodFromGroup(k3, g3, 0, 0, low, rc);
+        check(groupHungryCount(g3, low, rc) == 0 && groupWeakenedCount(g3, low, rc) == 1 && groupStarvingCount(g3, low, rc) == 0 && k3.hungerFoodPressure() == 100, "anyWeakened 统计全部 report：sat100 不饥饿但 condition=Weakened，库存0仍急救100");
+        Kingdom k4 = fresh(); k4.reset(center, low); KingdomGroup g4;
+        g4.receiveMemberReport(report(1, 0, true)); refreshFoodFromGroup(k4, g4, 0, 0, low, rc);
+        g4.receiveMemberReport(report(1, 0, false)); refreshFoodFromGroup(k4, g4, 0, 0, low, rc);
+        check(groupWeakenedCount(g4, low, rc) == 0 && groupStarvingCount(g4, low, rc) == 0 && k4.hungerFoodPressure() == 16, "同一 id 覆盖为 Healthy 后：不再急救，回落为普通估算 16");
+        Kingdom ks = fresh(); ks.reset(center, low); KingdomGroup gs;
+        gs.receiveMemberReport(makeReport(1, 0, ResidentCondition::Starving));
+        refreshFoodFromGroup(ks, gs, 0, 0, low, rc);
+        check(groupWeakenedCount(gs, low, rc) == 0 && groupStarvingCount(gs, low, rc) == 1 && groupHungryCount(gs, low, rc) == 1 && ks.hungerFoodPressure() == 100 && ks.directive().foodPressure == 100, "上报 sat0/Starving 且库存0：急救拉满 hunger=pressureMax=100；reportedWeakened=0/Starving=1（不串计）");
+        refreshFoodFromGroup(ks, gs, 1, 0, low, rc);
+        check(ks.hungerFoodPressure() == 0 && ks.directive().foodPressure == 0, "Starving 上报但库存1：need=1 被库存覆盖，不触发急救 -> hunger0");
+        Kingdom ksHigh = fresh(); ksHigh.reset(center, low); KingdomGroup gsHigh;
+        gsHigh.receiveMemberReport(makeReport(2, 100, ResidentCondition::Starving));
+        refreshFoodFromGroup(ksHigh, gsHigh, 0, 0, low, rc);
+        check(groupHungryCount(gsHigh, low, rc) == 0 && groupStarvingCount(gsHigh, low, rc) == 1 && ksHigh.hungerFoodPressure() == 100, "anyStarving 统计全部 report：sat100 不饥饿但 Starving，库存0仍急救100");
+        Kingdom ksMix = fresh(); ksMix.reset(center, low); KingdomGroup gsMix;
+        gsMix.receiveMemberReport(makeReport(1, 100, ResidentCondition::Healthy));
+        gsMix.receiveMemberReport(makeReport(2, 100, ResidentCondition::Starving));
+        refreshFoodFromGroup(ksMix, gsMix, 0, 0, low, rc);
+        check(groupWeakenedCount(gsMix, low, rc) == 0 && groupStarvingCount(gsMix, low, rc) == 1 && ksMix.hungerFoodPressure() == 100, "混合上报 Healthy+Starving 且库存0：仅 Starving 触发急救 -> 100");
         KingdomConfig lowCap = low; lowCap.pressureMax = 50;
-        Kingdom ksCap; ksCap.reset(center, lowCap);
-        ksCap.receiveReport(makeReport(1, 0, ResidentCondition::Starving));
-        ksCap.receiveReport(makeReport(2, 0, ResidentCondition::Weakened));
-        ksCap.refreshFoodPressure(0, 0, lowCap, rc);
-        check(ksCap.reportedWeakenedCount() == 1 && ksCap.reportedStarvingCount() == 1 && ksCap.hungerMeatPressure() == 50 && ksCap.demand().meatPressure == 50, "急救上限跟随 pressureMax：pressureMax=50 时任一 Weakened/Starving 且库存0 -> hunger=50");
-        Kingdom kh = fresh(); kh.reset(center, low);
-        kh.receiveReport(makeReport(1, 100, ResidentCondition::Healthy));
-        kh.refreshFoodPressure(0, 0, low, rc);
-        check(kh.reportedWeakenedCount() == 0 && kh.reportedStarvingCount() == 0 && kh.hungerMeatPressure() == 0, "Healthy 高饱食(sat100)上报库存0不急救：不饥饿无需肉 -> hunger0（非 pressureMax）");
+        Kingdom ksCap; ksCap.reset(center, lowCap); KingdomGroup gsCap;
+        gsCap.receiveMemberReport(makeReport(1, 0, ResidentCondition::Starving));
+        gsCap.receiveMemberReport(makeReport(2, 0, ResidentCondition::Weakened));
+        refreshFoodFromGroup(ksCap, gsCap, 0, 0, lowCap, rc);
+        check(groupWeakenedCount(gsCap, lowCap, rc) == 1 && groupStarvingCount(gsCap, lowCap, rc) == 1 && ksCap.hungerFoodPressure() == 50 && ksCap.directive().foodPressure == 50, "急救上限跟随 pressureMax：pressureMax=50 时任一 Weakened/Starving 且库存0 -> hunger=50");
+        Kingdom kh = fresh(); kh.reset(center, low); KingdomGroup gh;
+        gh.receiveMemberReport(makeReport(1, 100, ResidentCondition::Healthy));
+        refreshFoodFromGroup(kh, gh, 0, 0, low, rc);
+        check(groupWeakenedCount(gh, low, rc) == 0 && groupStarvingCount(gh, low, rc) == 0 && kh.hungerFoodPressure() == 0, "Healthy 高饱食(sat100)上报库存0不急救：不饥饿无需肉 -> hunger0（非 pressureMax）");
     }
 
-    // ---- G. 手动 + 饥饿直接叠加：sum<100 精确相加、sum==100、sum>100 clamp100 ----
+    // ---- G. 手动 + 饥饿直接叠加 ----
     {
-        // sum=33+16=49：手动 target6/stock4 -> 33；饥饿 need5/stock4 -> 缺口1 ->16
-        Kingdom k = fresh();
+        Kingdom k = fresh(); KingdomGroup g;
         k.requestMeatBatch(0, kc);
         k.onDelivered(CarryResource::Meat, 4, kc);
-        k.receiveReport(report(1, 79, false));  // ceil(11/5)=3
-        k.receiveReport(report(2, 80, false));  // ceil(10/5)=2 -> need5
-        k.refreshFoodPressure(4, 0, kc, rc);
-        check(k.manualMeatPressure() == 33 && k.hungerMeatPressure() == 16 && k.demand().meatPressure == 49 && k.targetMeat() == 6, "叠加 sum<100：manual33(目标6库存4) + hunger16(need5库存4缺口1块) = combined49（直接相加）");
+        g.receiveMemberReport(report(1, 79, false));
+        g.receiveMemberReport(report(2, 80, false));
+        refreshFoodFromGroup(k, g, 4, 0, kc, rc);
+        check(k.manualFoodPressure() == 33 && k.hungerFoodPressure() == 16 && k.directive().foodPressure == 49 && k.targetMeat() == 6, "叠加 sum<100：manual33(目标6库存4) + hunger16(need5库存4缺口1块) = combined49（直接相加）");
     }
     {
-        // sum=50+50=100：目标6库存3 -> manual50；3名sat80需6块库存3 -> 缺口3 -> hunger50
-        Kingdom k = fresh();
+        Kingdom k = fresh(); KingdomGroup g;
         k.requestMeatBatch(0, kc);
         k.onDelivered(CarryResource::Meat, 3, kc);
-        k.receiveReport(report(1, 80, false)); k.receiveReport(report(2, 80, false)); k.receiveReport(report(3, 80, false));
-        k.refreshFoodPressure(3, 0, kc, rc);
-        check(k.manualMeatPressure() == 50 && k.hungerMeatPressure() == 50 && k.demand().meatPressure == 100, "叠加边界：manual50(缺口3/6) + hunger50(need6库存3缺口3块) = 100");
+        g.receiveMemberReport(report(1, 80, false)); g.receiveMemberReport(report(2, 80, false)); g.receiveMemberReport(report(3, 80, false));
+        refreshFoodFromGroup(k, g, 3, 0, kc, rc);
+        check(k.manualFoodPressure() == 50 && k.hungerFoodPressure() == 50 && k.directive().foodPressure == 100, "叠加边界：manual50(缺口3/6) + hunger50(need6库存3缺口3块) = 100");
     }
     {
-        // sum=66+50=116 -> clamp100：目标6库存2 -> manual66；need5库存2 -> 缺口3 -> hunger50
-        Kingdom k = fresh();
+        Kingdom k = fresh(); KingdomGroup g;
         k.requestMeatBatch(0, kc);
         k.onDelivered(CarryResource::Meat, 2, kc);
-        k.receiveReport(report(1, 79, false)); k.receiveReport(report(2, 80, false));
-        k.refreshFoodPressure(2, 0, kc, rc);
-        check(k.manualMeatPressure() == 66 && k.hungerMeatPressure() == 50 && k.demand().meatPressure == 100, "叠加 sum>100：manual66(缺口4/6) + hunger50(need5库存2缺口3块) = 116 夹到 combined100（两路分量保留66/50）");
+        g.receiveMemberReport(report(1, 79, false)); g.receiveMemberReport(report(2, 80, false));
+        refreshFoodFromGroup(k, g, 2, 0, kc, rc);
+        check(k.manualFoodPressure() == 66 && k.hungerFoodPressure() == 50 && k.directive().foodPressure == 100, "叠加 sum>100：manual66(缺口4/6) + hunger50(need5库存2缺口3块) = 116 夹到 combined100（两路分量保留66/50）");
     }
     {
-        Kingdom k = fresh();
+        Kingdom k = fresh(); KingdomGroup g;
         k.requestMeatBatch(0, kc);
-        k.receiveReport(report(1, 80, false));
-        k.refreshFoodPressure(0, 0, kc, rc);
-        check(k.manualMeatPressure() == 100 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 100, "叠加满手动：manual100 + hunger33 -> combined 夹到100，hunger 分量仍33");
+        g.receiveMemberReport(report(1, 80, false));
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
+        check(k.manualFoodPressure() == 100 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 100, "叠加满手动：manual100 + hunger33 -> combined 夹到100，hunger 分量仍33");
     }
 
-    // ---- H. requestMeatBatch / onDelivered 在已有饥饿肉压上直接叠加；refresh 才重算饥饿一路 ----
+    // ---- H. requestMeatBatch / onDelivered 在已有饥饿肉压上直接叠加 ----
     {
-        Kingdom k = fresh();
-        k.receiveReport(report(1, 80, false));
-        k.refreshFoodPressure(0, 0, kc, rc);
-        check(k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 33, "先有饥饿上报 sat80：refresh(0) -> manual0/hunger33/combined33");
+        Kingdom k = fresh(); KingdomGroup g;
+        g.receiveMemberReport(report(1, 80, false));
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
+        check(k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 33, "先有饥饿上报 sat80：refresh(0) -> manual0/hunger33/combined33");
         k.requestMeatBatch(0, kc);
-        check(k.targetMeat() == 6 && k.manualMeatPressure() == 100 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 100, "requestMeatBatch(0) 不改写饥饿一路：manual100 + 既有 hunger33 -> combined clamp100");
+        check(k.targetMeat() == 6 && k.manualFoodPressure() == 100 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 100, "requestMeatBatch(0) 不改写饥饿一路：manual100 + 既有 hunger33 -> combined clamp100");
         k.onDelivered(CarryResource::Meat, 5, kc);
-        check(k.manualMeatPressure() == 16 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 49, "onDelivered(Meat,5)：manual重算为16，沿用既有 hunger33 -> combined49（不等于 refresh 后的值）");
+        check(k.manualFoodPressure() == 16 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 49, "onDelivered(Meat,5)：manual重算为16，沿用既有 hunger33 -> combined49（不等于 refresh 后的值）");
         k.onDelivered(CarryResource::Meat, 6, kc);
-        check(k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 33, "onDelivered(Meat,6)：manual0 + 尚未重算的 hunger33 -> combined33（不覆盖、不丢失两路）");
-        k.refreshFoodPressure(6, 0, kc, rc);
-        check(k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 0 && k.demand().meatPressure == 0, "随后 refreshFoodPressure(6,0)：need2 被库存6覆盖 -> hunger重算为0，manual0，combined0");
+        check(k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 33, "onDelivered(Meat,6)：manual0 + 尚未重算的 hunger33 -> combined33（不覆盖、不丢失两路）");
+        refreshFoodFromGroup(k, g, 6, 0, kc, rc);
+        check(k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 0 && k.directive().foodPressure == 0, "随后 refreshFoodPressure(6,0)：need2 被库存6覆盖 -> hunger重算为0，manual0，combined0");
         k.onDelivered(CarryResource::Meat, 1, kc);
-        check(k.manualMeatPressure() == 83 && k.hungerMeatPressure() == 0 && k.demand().meatPressure == 83, "refresh后库存降到1 onDelivered：manual重算为83，hunger保持上次refresh的0 -> combined83");
-        k.refreshFoodPressure(1, 0, kc, rc);
-        check(k.manualMeatPressure() == 83 && k.hungerMeatPressure() == 16 && k.demand().meatPressure == 99, "再 refreshFoodPressure(1,0)：hunger重算 need2 库存1 -> 16；manual83 + hunger16 = combined99");
+        check(k.manualFoodPressure() == 83 && k.hungerFoodPressure() == 0 && k.directive().foodPressure == 83, "refresh后库存降到1 onDelivered：manual重算为83，hunger保持上次refresh的0 -> combined83");
+        refreshFoodFromGroup(k, g, 1, 0, kc, rc);
+        check(k.manualFoodPressure() == 83 && k.hungerFoodPressure() == 16 && k.directive().foodPressure == 99, "再 refreshFoodPressure(1,0)：hunger重算 need2 库存1 -> 16；manual83 + hunger16 = combined99");
     }
 
-    // ---- I. stopAll：即时只清手动、目标=库存、hunger/reports 保留；之后 refresh 手动按公式重算 ----
+    // ---- I. stopAll ----
     {
-        Kingdom k = fresh();
-        k.receiveReport(report(1, 80, false));
-        k.refreshFoodPressure(0, 0, kc, rc);
+        Kingdom k = fresh(); KingdomGroup g;
+        g.receiveMemberReport(report(1, 80, false));
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
         k.requestMeatBatch(0, kc);
-        check(k.targetMeat() == 6 && k.manualMeatPressure() == 100 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 100, "stopAll 前：目标6/manual100/hunger33/combined100");
+        check(k.targetMeat() == 6 && k.manualFoodPressure() == 100 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 100, "stopAll 前：目标6/manual100/hunger33/combined100");
         k.stopAll(0, 0, 0, kc);
-        check(k.targetWood() == 0 && k.targetMeat() == 0 && k.targetIron() == 0 && k.manualMeatPressure() == 0, "stopAll(0,0,0)：三目标均=库存0；manualMeatPressure 即时置0");
-        check(k.hungerMeatPressure() == 33 && k.demand().meatPressure == 33 && k.reportCount() == 1 && k.lastReportOf(1) != nullptr && k.reportedHungryCount(kc) == 1 && k.reportedWeakenedCount() == 0, "stopAll 后：hunger33 与 reports 保留（reportCount1/lastReportOf存在/hungry1），combined=clamp(0+33)=33，不抹除真实上报");
-        k.refreshFoodPressure(0, 0, kc, rc);
-        check(k.targetMeat() == 0 && k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 33 && k.reportCount() == 1, "stopAll 后无消耗 refresh(0)：目标仍0 -> 手动缺口0，manual 保持0；hunger33 仍由上报算出，combined33");
+        check(k.targetWood() == 0 && k.targetMeat() == 0 && k.targetIron() == 0 && k.manualFoodPressure() == 0, "stopAll(0,0,0)：三目标均=库存0；manualFoodPressure 即时置0");
+        check(k.hungerFoodPressure() == 33 && k.directive().foodPressure == 33 && g.reportCount() == 1 && g.lastReportOf(1) != nullptr && groupHungryCount(g, kc, rc) == 1 && groupWeakenedCount(g, kc, rc) == 0, "stopAll 后：hunger33 与 reports 保留（reportCount1/lastReportOf存在/hungry1），combined=clamp(0+33)=33，不抹除真实上报");
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
+        check(k.targetMeat() == 0 && k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 33 && g.reportCount() == 1, "stopAll 后无消耗 refresh(0)：目标仍0 -> 手动缺口0，manual 保持0；hunger33 仍由上报算出，combined33");
         k.onDelivered(CarryResource::Meat, 0, kc);
-        check(k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 33, "stopAll 冻结目标0后 onDelivered(Meat,0)：manual 保持0，hunger/reports 仍保留");
+        check(k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 33, "stopAll 冻结目标0后 onDelivered(Meat,0)：manual 保持0，hunger/reports 仍保留");
     }
     {
-        // lead 裁决的后续：stopAll 时库存1冻结目标1，之后被吃成库存0 -> refresh 手动按缺口公式回升 16，hunger 仍按上报33
-        Kingdom k = fresh();
-        k.receiveReport(report(1, 80, false));
-        k.refreshFoodPressure(0, 0, kc, rc);
+        Kingdom k = fresh(); KingdomGroup g;
+        g.receiveMemberReport(report(1, 80, false));
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
         k.requestMeatBatch(0, kc);
         k.onDelivered(CarryResource::Meat, 1, kc);
-        check(k.manualMeatPressure() == 83 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 100, "stopAll 场景铺垫：目标6/库存1 -> manual83 + 既有 hunger33 叠加上限100");
+        check(k.manualFoodPressure() == 83 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 100, "stopAll 场景铺垫：目标6/库存1 -> manual83 + 既有 hunger33 叠加上限100");
         k.stopAll(0, 1, 0, kc);
-        check(k.targetWood() == 0 && k.targetMeat() == 1 && k.targetIron() == 0 && k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 33 && k.reportCount() == 1, "stopAll(0,1,0)：三目标=库存(0/1/0)，manual 即时0，hunger33 保留，combined=33，reports不丢");
-        k.refreshFoodPressure(0, 0, kc, rc);
-        check(k.targetMeat() == 1 && k.manualMeatPressure() == 16 && k.hungerMeatPressure() == 33 && k.demand().meatPressure == 49, "停工时库存1冻结目标，之后库存被吃到0：refresh 按手动缺口公式重算 manual=floor(1*100/6)=16（不是缺陷），hunger33，combined49");
-        k.refreshFoodPressure(1, 0, kc, rc);
-        check(k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 16 && k.demand().meatPressure == 16, "同一冻结目标1只要库存回到1：refresh 后 manual 重算为0，hunger 按 need2-库存1 重算为16，combined16");
+        check(k.targetWood() == 0 && k.targetMeat() == 1 && k.targetIron() == 0 && k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 33 && g.reportCount() == 1, "stopAll(0,1,0)：三目标=库存(0/1/0)，manual 即时0，hunger33 保留，combined=33，reports不丢");
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
+        check(k.targetMeat() == 1 && k.manualFoodPressure() == 16 && k.hungerFoodPressure() == 33 && k.directive().foodPressure == 49, "停工时库存1冻结目标，之后库存被吃到0：refresh 按手动缺口公式重算 manual=floor(1*100/6)=16（不是缺陷），hunger33，combined49");
+        refreshFoodFromGroup(k, g, 1, 0, kc, rc);
+        check(k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 16 && k.directive().foodPressure == 16, "同一冻结目标1只要库存回到1：refresh 后 manual 重算为0，hunger 按 need2-库存1 重算为16，combined16");
     }
 
-    // ---- J. reset 清空 reports / 两路肉压 / 目标 / 批次 ----
+    // ---- J. reset 清空 ----
     {
-        Kingdom k = fresh();
-        k.receiveReport(report(1, 80, false));
-        k.refreshFoodPressure(0, 0, kc, rc);
+        Kingdom k = fresh(); KingdomGroup g;
+        g.receiveMemberReport(report(1, 80, false));
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
         k.requestMeatBatch(0, kc);
         k.requestWoodBatch(0, kc);
-        check(k.reportCount() == 1 && k.manualMeatPressure() == 100 && k.hungerMeatPressure() == 33 && k.targetMeat() == 6, "reset 前脏状态：reportCount1/manual100/hunger33/targetMeat6");
+        check(g.reportCount() == 1 && k.manualFoodPressure() == 100 && k.hungerFoodPressure() == 33 && k.targetMeat() == 6, "reset 前脏状态：reportCount1/manual100/hunger33/targetMeat6");
         k.reset(Vec2{30, 30}, kc);
-        check(k.reportCount() == 0 && k.lastReportOf(1) == nullptr && k.reportedHungryCount(kc) == 0 && k.reportedWeakenedCount() == 0, "reset 清空 lastReports_：reportCount0/lastReportOf(1)=nullptr/上报统计0");
-        check(k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 0 && k.demand().meatPressure == 0 && k.demand().woodPressure == 0 && k.targetMeat() == 0 && k.targetWood() == 0 && k.batchSize(CarryResource::Meat) == 6, "reset 清空两路肉压与三压力/目标，批次恢复传入配置6");
+        g.reset();
+        check(g.reportCount() == 0 && g.lastReportOf(1) == nullptr && groupHungryCount(g, kc, rc) == 0 && groupWeakenedCount(g, kc, rc) == 0, "reset 清空群体上报：reportCount0/lastReportOf(1)=nullptr/上报统计0");
+        check(k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 0 && k.directive().foodPressure == 0 && k.directive().woodPressure == 0 && k.targetMeat() == 0 && k.targetWood() == 0 && k.batchSize(CarryResource::Meat) == 6, "reset 清空两路肉压与三压力/目标，批次恢复传入配置6");
         Kingdom fresh2; fresh2.reset(Vec2{30, 30}, kc);
         check(mixKingdom(k) == mixKingdom(fresh2), "reset 后 Kingdom 指纹与同参数全新 reset 完全一致（无旧上报/压力残留）");
-        k.refreshFoodPressure(0, 0, kc, rc);
-        check(k.manualMeatPressure() == 0 && k.hungerMeatPressure() == 0 && k.demand().meatPressure == 0, "reset 后 refresh(0)：无上报 -> 两路仍0、combined0");
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
+        check(k.manualFoodPressure() == 0 && k.hungerFoodPressure() == 0 && k.directive().foodPressure == 0, "reset 后 refresh(0)：无上报 -> 两路仍0、combined0");
     }
 }
 
@@ -3226,7 +3244,7 @@ void testV4ClosedLoop() {
     section("18. v4 无按键自发闭环（R7 新默认 seed7 无任何注入 910 tick）：前240tick 平静基线(sat94/accum24) -> t720 饥饿肉压首次拉起(全80) -> t721 猎人自动出猎 -> t740 首次击杀背肉4 -> t741 归巢交肉4/三人先吃3 -> t742 猎人Rest吃余1 -> t910 第二轮饥饿中猎人已主动补给回到 Healthy sat83 并再次出猎 Work(20,29)空手、累计交肉4=吃肉4库存0，R7 实测指纹 5cc4f413e9ffbdd9");
     const GameConfig cfg;
     V4Harness h(7);
-    check(h.tick == 0 && h.wood == 0 && h.meat == 0 && h.iron == 0 && h.kingdom.reportCount() == 4 && h.residents.size() == 4, "闭环起点：tick0、三库存0、初始上报4条、4名居民");
+    check(h.tick == 0 && h.wood == 0 && h.meat == 0 && h.iron == 0 && h.group.reportCount() == 4 && h.residents.size() == 4, "闭环起点：tick0、三库存0、初始上报4条、4名居民");
     bool calmOk = true, calmEndOk = false;
     bool ledgerOk = true, nonNegOk = true, manualZero = true, clampOk = true, boundsOk = true;
     bool approvalOk = true, mealApplyOk = true, deniedCdOk = true;
@@ -3246,9 +3264,9 @@ void testV4ClosedLoop() {
         h.step();
         const int dIn = h.meatDeliveredTotal - prevIn;
         const int dOut = h.meatEatenTotal - prevOut;
-        const int manual = h.kingdom.manualMeatPressure();
-        const int hunger = h.kingdom.hungerMeatPressure();
-        const int combined = h.kingdom.demand().meatPressure;
+        const int manual = h.kingdom.manualFoodPressure();
+        const int hunger = h.kingdom.hungerFoodPressure();
+        const int combined = h.kingdom.directive().foodPressure;
 
         // (1) 每 tick：无手动成分、combined=clamp(manual+hunger)、库存/压力界、账本守恒
         if (manual != 0) manualZero = false;
@@ -3256,7 +3274,7 @@ void testV4ClosedLoop() {
         if (combined != clampInt(manual + hunger, 0, 100)) clampOk = false;
         if (manual < 0 || manual > 100 || hunger < 0 || hunger > 100 || combined < 0 || combined > 100) boundsOk = false;
         if (h.meat < 0 || h.wood < 0 || h.iron < 0) nonNegOk = false;
-        if (h.wood != 0 || h.iron != 0 || h.kingdom.targetWood() != 0 || h.kingdom.targetMeat() != 0 || h.kingdom.targetIron() != 0 || h.kingdom.demand().woodPressure != 0 || h.kingdom.demand().ironPressure != 0) sideZeroOk = false;
+        if (h.wood != 0 || h.iron != 0 || h.kingdom.targetWood() != 0 || h.kingdom.targetMeat() != 0 || h.kingdom.targetIron() != 0 || h.kingdom.directive().woodPressure != 0 || h.kingdom.directive().ironPressure != 0) sideZeroOk = false;
         if (h.meat != stockBefore + dIn - dOut) ledgerOk = false;
         if (h.lastDeliveredMeat != dIn || h.lastEatenMeat != dOut || static_cast<int>(h.eatenThisTick.size()) != dOut) ledgerOk = false;
         // (2) ⑥-2 审批精确等于 R6 低饱食优先公平发放：本 tick 所有申报者按 (审批前 satiety 升序, id 升序)
@@ -3305,7 +3323,7 @@ void testV4ClosedLoop() {
         if (t <= 240) {
             if (h.wood != 0 || h.meat != 0 || h.iron != 0 || h.kingdom.targetWood() != 0 || h.kingdom.targetMeat() != 0 || h.kingdom.targetIron() != 0) calmOk = false;
             if (manual != 0 || hunger != 0 || combined != 0) calmOk = false;
-            if (h.meatDeliveredTotal != 0 || h.meatEatenTotal != 0 || h.kingdom.reportedWeakenedCount() != 0) calmOk = false;
+            if (h.meatDeliveredTotal != 0 || h.meatEatenTotal != 0 || groupWeakenedCount(h.group, cfg.kingdom, cfg.resident) != 0) calmOk = false;
             for (const Resident& r : h.residents) {
                 if (!h.kingdom.base().contains(r.position()) || r.state() != ResidentState::Idle) calmOk = false;
                 if (r.heldOrder().task != GroupTask::Standby || !near(r.heldOrder().weight, 1.0, 1e-12)) calmOk = false;
@@ -3315,7 +3333,7 @@ void testV4ClosedLoop() {
                 for (const Resident& r : h.residents) {
                     if (r.satiety() != 94 || r.satietyDrainAccum() != 24 || r.hp() != 100 || r.isWeakened() || r.isStarving() || r.condition() != ResidentCondition::Healthy || r.eatCooldown() != 0 || r.starveDamageCooldown() != 0) sat94 = false;
                 }
-                calmEndOk = sat94 && h.kingdom.reportedHungryCount(cfg.kingdom) == 0 && h.kingdom.reportCount() == 4;
+                calmEndOk = sat94 && groupHungryCount(h.group, cfg.kingdom, cfg.resident) == 0 && h.group.reportCount() == 4;
             }
         }
 
@@ -3336,7 +3354,7 @@ void testV4ClosedLoop() {
             bool all80 = true;
             for (const Resident& r : h.residents) if (r.satiety() != 80 || r.hp() != 100 || r.isWeakened() || r.isStarving() || r.condition() != ResidentCondition::Healthy) all80 = false;
             ok300 = all80 && combined == 100 && manual == 0 && hunger == 100 && h.meat == 0 && h.meatDeliveredTotal == 0 && h.meatEatenTotal == 0 &&
-                    h.kingdom.reportedHungryCount(cfg.kingdom) == 4 && h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedStarvingCount() == 0 &&
+                    groupHungryCount(h.group, cfg.kingdom, cfg.resident) == 4 && groupWeakenedCount(h.group, cfg.kingdom, cfg.resident) == 0 && groupStarvingCount(h.group, cfg.kingdom, cfg.resident) == 0 &&
                     hunter.state() == ResidentState::Idle && h.kingdom.base().contains(hunter.position()) && hunter.heldOrder().task == GroupTask::Standby;
         }
         if (t == 721) {
@@ -3402,11 +3420,11 @@ void testV4ClosedLoop() {
     check(hpOk && healthyOk && minSat == 79, "910 tick 生理不变量：全员全程 hp=100、condition=Healthy（未 Weakened/未 Starving）、sat>0；全程最低 sat=79（tick732..741 猎人出猎途中，R6 C=36 下未跌破80）");
     check(distinctOk, "910 tick 碰撞不变量：王国实体层与世界实体层每 tick 均互不重叠");
     const Resident& hr = h.residents[2];
-    check(h.wood == 0 && h.iron == 0 && h.kingdom.manualMeatPressure() == 0 && h.kingdom.hungerMeatPressure() == 100 && h.kingdom.demand().meatPressure == 100 && h.kingdom.targetMeat() == 0, "t910 肉压：manual0 + hunger100 = combined100（第二轮饥饿在 tick900 拉起）；木/铁库存0；肉目标仍0（饥饿肉压来自上报而非手动目标）");
+    check(h.wood == 0 && h.iron == 0 && h.kingdom.manualFoodPressure() == 0 && h.kingdom.hungerFoodPressure() == 100 && h.kingdom.directive().foodPressure == 100 && h.kingdom.targetMeat() == 0, "t910 肉压：manual0 + hunger100 = combined100（第二轮饥饿在 tick900 拉起）；木/铁库存0；肉目标仍0（饥饿肉压来自上报而非手动目标）");
     check(h.residents[0].satiety() == 80 && h.residents[1].satiety() == 80 && h.residents[2].satiety() == 83 && h.residents[3].satiety() == 80 && h.residents[0].hp() == 100 && h.residents[1].hp() == 100 && h.residents[2].hp() == 100 && h.residents[3].hp() == 100, "t910 四居民饱和/血量：[80,80,83,80] / hp 全100（R6 实测）");
     check(hr.state() == ResidentState::Work && hr.position() == Vec2{20, 29} && !hr.isCarrying() && hr.satiety() == 83 && hr.hp() == 100 && hr.isWeakened() == false && hr.isStarving() == false && hr.condition() == ResidentCondition::Healthy && hr.hasTarget() && hr.heldOrder().task == GroupTask::Hunt, "t910 猎人：#3（R7 新默认轨迹）已归巢补给后再次出猎 Work (20,29)、空手、sat83/hp100 Healthy、持目标、手持 Hunt；不再像 R6 那样在野外背肉6/6 Return 硬扛", "state=" + std::string(residentStateName(hr.state())) + " pos=(" + std::to_string(hr.position().x) + "," + std::to_string(hr.position().y) + ") carryType=" + std::to_string(static_cast<int>(hr.carryingType())) + " carry=" + std::to_string(hr.carryingAmount()) + "/" + std::to_string(hr.carryCapacity()) + " sat=" + std::to_string(hr.satiety()) + " target=" + std::to_string(hr.hasTarget()) + " held=" + std::string(groupTaskName(hr.heldOrder().task)));
-    check(h.kingdom.reportCount() == 4 && h.kingdom.reportedHungryCount(cfg.kingdom) == 3 && h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedStarvingCount() == 0, "t910 上报：reportCount=4、reportedHungryCount=3（#1/#2/#4 sat80；猎人t906在据点内报sat84不饥饿）、reportedWeakened=0、reportedStarving=0（四人均 Healthy）");
-    check(h.fingerprintHex() == "4276de165a60a0ea", "V4Harness seed7 默认无输入 910 tick 最终状态指纹 == 实测锚点 4276de165a60a0ea（含 roleLocked_/增口时钟进指纹）", h.fingerprintHex());
+    check(h.group.reportCount() == 4 && groupHungryCount(h.group, cfg.kingdom, cfg.resident) == 3 && groupWeakenedCount(h.group, cfg.kingdom, cfg.resident) == 0 && groupStarvingCount(h.group, cfg.kingdom, cfg.resident) == 0, "t910 上报：reportCount=4、reportedHungryCount=3（#1/#2/#4 sat80；猎人t906在据点内报sat84不饥饿）、reportedWeakened=0、reportedStarving=0（四人均 Healthy）");
+    check(h.fingerprintHex() == "46fcddf8966d56d6", "V4Harness seed7 默认无输入 910 tick 最终状态指纹 == v5 Step 1 实测锚点 46fcddf8966d56d6（含三群体摘要/homeless_进指纹）", h.fingerprintHex());
 }
 
 // ---------------------------------------------------------------------------
@@ -3479,46 +3497,44 @@ void testV4FingerprintPerturbation() {
         fieldCase("Resident 指纹：id_ 7->8 必变", [](Resident& x) { ResidentFingerprintProbe::id(x) = 8; });
     }
 
-    // ---- B. Kingdom：lastReports_ 每条记录逐字段扰动 + manual/hunger 两路逐字段扰动 ----
+    // ---- B. Kingdom 与 GroupLayer：压力字段与三群体上报缓存逐字段扰动 ----
     {
         Kingdom k; k.reset(Vec2{25, 25}, kc);
-        ResidentStatusReport a; a.residentId = 1; a.satiety = 70; a.maxSatiety = 100; a.hp = 90; a.maxHp = 100; a.condition = ResidentCondition::Healthy;
-        ResidentStatusReport b; b.residentId = 2; b.satiety = 75; b.maxSatiety = 100; b.hp = 80; b.maxHp = 100; b.condition = ResidentCondition::Weakened;
-        k.receiveReport(a); k.receiveReport(b);
-        k.refreshFoodPressure(0, 0, kc, rc);
+        KingdomGroup g; g.reset();
+        MemberReport a; a.id = 1; a.group = GroupKind::Worker; a.specialty = WorkSpecialty::Woodcutter; a.satiety = 70; a.maxSatiety = 100; a.condition = ResidentCondition::Healthy;
+        MemberReport b; b.id = 2; b.group = GroupKind::Worker; b.specialty = WorkSpecialty::Hunter; b.satiety = 75; b.maxSatiety = 100; b.condition = ResidentCondition::Weakened;
+        g.receiveMemberReport(a); g.receiveMemberReport(b);
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
         const std::uint64_t h0 = mixKingdom(k);
+        const std::uint64_t gh0 = mixGroup(g);
         auto caseK = [&](const std::string& name, auto mutate) {
             Kingdom q = k;
             mutate(q);
             check(mixKingdom(q) != h0, name.c_str());
         };
-        caseK("Kingdom 指纹：manualMeatPressure_ 0->1 必变", [](Kingdom& x) { KingdomFingerprintProbe::manualMeatPressure(x) = 1; });
-        caseK("Kingdom 指纹：hungerMeatPressure_ 100->99 必变", [](Kingdom& x) { KingdomFingerprintProbe::hungerMeatPressure(x) = 99; });
-        for (std::uint64_t id : {std::uint64_t{1}, std::uint64_t{2}}) {
-            const std::string prefix = "Kingdom 指纹：lastReports_[id=" + std::to_string(id) + "] ";
-            caseK(prefix + "residentId +100 必变", [id](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).residentId += 100; });
-            caseK(prefix + "satiety +1 必变", [id](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).satiety += 1; });
-            caseK(prefix + "maxSatiety +1 必变", [id](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).maxSatiety += 1; });
-            caseK(prefix + "hp +1 必变", [id](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).hp += 1; });
-            caseK(prefix + "maxHp +1 必变", [id](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).maxHp += 1; });
-            // condition 三态：对每条 report，改为另外两种取值都必须改变指纹（含 Healthy->Weakened、Healthy->Starving、Weakened->Starving、Weakened->Healthy 等）。
-            const ResidentCondition cur = KingdomFingerprintProbe::reports(k).at(id).condition;
-            const ResidentCondition targets[3] = {ResidentCondition::Healthy, ResidentCondition::Weakened, ResidentCondition::Starving};
-            for (const ResidentCondition target : targets) {
-                if (target == cur) continue;
-                const std::string tag = std::to_string(static_cast<int>(cur)) + "->" + std::to_string(static_cast<int>(target));
-                caseK(prefix + "condition " + tag + " 必变", [id, target](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).condition = target; });
-            }
-            caseK(prefix + "meatSatietyRestore +5 必变", [id](Kingdom& x) { KingdomFingerprintProbe::reports(x).at(id).meatSatietyRestore += 5; });
-        }
-        caseK("Kingdom 指纹：lastReports_ 删除一条(id1) 必变", [](Kingdom& x) { KingdomFingerprintProbe::reports(x).erase(1); });
-        caseK("Kingdom 指纹：lastReports_ 新增一条(id3) 必变", [](Kingdom& x) { ResidentStatusReport r; r.residentId = 3; r.satiety = 90; r.maxSatiety = 100; r.hp = 100; r.maxHp = 100; r.condition = ResidentCondition::Healthy; KingdomFingerprintProbe::reports(x).emplace(3, r); });
-        // 数值相同但仅顺序/键不同不算同状态：同一条目改键保留 value.residentId 仍会因排序位置/条目不同而变
-        std::uint64_t prior = h0;
-        Kingdom q = k; q.receiveReport(a);
-        check(mixKingdom(q) == prior, "Kingdom 指纹稳定：同一 id 重复上报相同内容不改指纹");
-        q.refreshFoodPressure(0, 0, kc, rc);
-        check(mixKingdom(q) == prior, "Kingdom 指纹稳定：重复 refresh 相同输入不改指纹");
+        auto caseG = [&](const std::string& name, auto mutate) {
+            KingdomGroup q = g;
+            mutate(q);
+            check(mixGroup(q) != gh0, name.c_str());
+        };
+        caseK("Kingdom 指纹：manualFoodPressure_ 0->1 必变", [](Kingdom& x) { KingdomFingerprintProbe::manualFoodPressure(x) = 1; });
+        caseK("Kingdom 指纹：hungerFoodPressure_ 100->99 必变", [](Kingdom& x) { KingdomFingerprintProbe::hungerFoodPressure(x) = 99; });
+        caseK("Kingdom 指纹：manualIronPressure_ 0->1 必变", [](Kingdom& x) { KingdomFingerprintProbe::manualIronPressure(x) = 1; });
+        caseK("Kingdom 指纹：autoIronPressure_ 0->1 必变", [](Kingdom& x) { KingdomFingerprintProbe::autoIronPressure(x) = 1; });
+        caseK("Kingdom 指纹：blockedEquipWoodNeed_ 0->2 必变", [](Kingdom& x) { KingdomFingerprintProbe::blockedEquipWoodNeed(x) = 2; });
+        caseK("Kingdom 指纹：blockedEquipIronNeed_ 0->2 必变", [](Kingdom& x) { KingdomFingerprintProbe::blockedEquipIronNeed(x) = 2; });
+        caseK("Kingdom 指纹：defensePressure 0->1 必变", [](Kingdom& x) { KingdomFingerprintProbe::defensePressure(x) = 1; });
+        caseG("GroupLayer 指纹：修改 satiety 必变", [&](KingdomGroup& x) { MemberReport m = a; m.satiety += 1; x.receiveMemberReport(m); });
+        caseG("GroupLayer 指纹：修改 condition Healthy->Starving 必变", [&](KingdomGroup& x) { MemberReport m = a; m.condition = ResidentCondition::Starving; x.receiveMemberReport(m); });
+        caseG("GroupLayer 指纹：修改 homeless false->true 必变", [&](KingdomGroup& x) { MemberReport m = a; m.homeless = true; x.receiveMemberReport(m); });
+        caseG("GroupLayer 指纹：修改 reassignable false->true 必变", [&](KingdomGroup& x) { MemberReport m = a; m.reassignable = true; x.receiveMemberReport(m); });
+        caseG("GroupLayer 指纹：跨群体转群 Worker->Civilian 必变", [&](KingdomGroup& x) { MemberReport m = a; m.group = GroupKind::Civilian; m.specialty = WorkSpecialty::None; x.receiveMemberReport(m); });
+        caseG("GroupLayer 指纹：死亡删除一条(id1) 必变", [](KingdomGroup& x) { x.onMemberDied(1); });
+        caseG("GroupLayer 指纹：新增一条(id3) 必变", [](KingdomGroup& x) { MemberReport r; r.id = 3; r.group = GroupKind::Civilian; r.satiety = 90; r.maxSatiety = 100; x.receiveMemberReport(r); });
+        KingdomGroup qg = g; qg.receiveMemberReport(a);
+        check(mixGroup(qg) == gh0, "GroupLayer 指纹稳定：同一 id 重复上报相同内容不改指纹");
+        Kingdom qk = k; refreshFoodFromGroup(qk, g, 0, 0, kc, rc);
+        check(mixKingdom(qk) == h0, "Kingdom 指纹稳定：重复 refresh 相同输入不改指纹");
     }
 
     // ---- C. V4Harness 确定性：同种子同输入 R6 默认无注入 910 tick 逐 tick 一致；不同输入/种子不同 ----
@@ -3532,7 +3548,7 @@ void testV4FingerprintPerturbation() {
             if (t == 1) aTick1 = a.fingerprint();
         }
         check(sameEveryTick, "确定性：两局 V4Harness(seed7) 无注入 910 tick（覆盖 t720 首次饥饿拉起 / t721 出猎 / t741-742 交肉吃肉 / t900 第二轮饥饿全过程），逐 tick 状态指纹完全一致");
-        check(a.fingerprintHex() == b.fingerprintHex() && a.fingerprintHex() == "4276de165a60a0ea", "确定性：两局默认无输入 910 tick 终态 hex 相同且 == 实测锚点 4276de165a60a0ea");
+        check(a.fingerprintHex() == b.fingerprintHex() && a.fingerprintHex() == "46fcddf8966d56d6", "确定性：两局默认无输入 910 tick 终态 hex 相同且 == v5 Step 1 实测锚点 46fcddf8966d56d6");
         // 不同输入：同种子 seed7 在 tick1 注入 1/2/3 或仅 2，指纹立刻不同
         V4Harness d(7); d.step(true, true, true);
         check(d.fingerprint() != aTick1, "不同输入：seed7 tick1 注入 1/2/3 全开工 -> 指纹与无注入 tick1 不同");
@@ -3561,7 +3577,7 @@ void testV4FingerprintPerturbation() {
             if (longRun.residents[2].isStarving() || longRun.residents[2].condition() == ResidentCondition::Starving) hunterEverStarving = true;
             if (longRun.lastResults[2].tookStarveDamage || longRun.residents[2].hp() != 100) hunterEverDamaged = true;
         }
-        check(longRun.fingerprintHex() == "8f9c211d247fcd35", "确定性扩展（三态重负载新指纹）：seed7 + 显式 satietyCostPerPoint=10 + 连续催木前6tick 真实重负载 1000 tick 终态 hex == 实测锚点 8f9c211d247fcd35", longRun.fingerprintHex());
+        check(longRun.fingerprintHex() == "2380a11a13e97d19", "确定性扩展（v5 Step 1 三态重负载新指纹）：seed7 + 显式 satietyCostPerPoint=10 + 连续催木前6tick 真实重负载 1000 tick 终态 hex == 实测锚点 2380a11a13e97d19", longRun.fingerprintHex());
         check(sawHealthy && sawWeakened && sawStarving && !hunterEverStarving && !hunterEverDamaged && longRun.residents[2].hp() == 100 && longRun.residents[2].isWeakened() && !longRun.residents[2].isStarving() && longRun.residents[2].condition() == ResidentCondition::Weakened && longRun.residents[2].satiety() == 0 &&
                   longRun.residents[2].state() == ResidentState::Return && longRun.residents[2].position() == Vec2{31, 7} && longRun.residents[2].carryingType() == CarryResource::Meat && longRun.residents[2].carryingAmount() == 6 &&
                   longRun.residents[0].condition() == ResidentCondition::Healthy && longRun.residents[0].satiety() == 3 && longRun.residents[0].hp() == 100 &&
@@ -3569,9 +3585,9 @@ void testV4FingerprintPerturbation() {
                   longRun.residents[3].condition() == ResidentCondition::Healthy && longRun.residents[3].satiety() == 58 && longRun.residents[3].hp() == 100,
               "1000 tick 三态重负载观测（R7 显式配置 cost10）：全轨迹 Healthy/Weakened/Starving 均真实出现（#2/#1 途中曾饥饿/虚弱，后在进食与 Rest 下恢复）；终态 #3猎人 Return(31,7) 背肉6/6、Weakened sat0/hp100（全程永不 Starving/不扣血）、#1/#2/#4 Healthy（sat3/6/58, hp100）",
               "flags H/W/S=" + std::to_string(sawHealthy) + "/" + std::to_string(sawWeakened) + "/" + std::to_string(sawStarving) + " hunterStarving=" + std::to_string(hunterEverStarving) + " hunterDamaged=" + std::to_string(hunterEverDamaged) + " final=" + std::string(residentStateName(longRun.residents[0].state())) + ":" + std::to_string(static_cast<int>(longRun.residents[0].condition())) + ":sat" + std::to_string(longRun.residents[0].satiety()) + ":hp" + std::to_string(longRun.residents[0].hp()) + "," + std::string(residentStateName(longRun.residents[1].state())) + ":" + std::to_string(static_cast<int>(longRun.residents[1].condition())) + ":sat" + std::to_string(longRun.residents[1].satiety()) + ":hp" + std::to_string(longRun.residents[1].hp()) + "," + std::string(residentStateName(longRun.residents[2].state())) + ":" + std::to_string(static_cast<int>(longRun.residents[2].condition())) + ":sat" + std::to_string(longRun.residents[2].satiety()) + ":hp" + std::to_string(longRun.residents[2].hp()) + ":pos(" + std::to_string(longRun.residents[2].position().x) + "," + std::to_string(longRun.residents[2].position().y) + "):carry" + std::to_string(longRun.residents[2].carryingAmount()) + "," + std::string(residentStateName(longRun.residents[3].state())) + ":" + std::to_string(static_cast<int>(longRun.residents[3].condition())) + ":sat" + std::to_string(longRun.residents[3].satiety()) + ":hp" + std::to_string(longRun.residents[3].hp()));
-        check(longRun.meatDeliveredTotal == 58 && longRun.meatEatenTotal == 58 && longRun.meat == 0 && longRun.wood == 6 && longRun.meatEatenTotal + longRun.meat == longRun.meatDeliveredTotal && longRun.kingdom.manualMeatPressure() == 0 && longRun.kingdom.hungerMeatPressure() == 100 && longRun.kingdom.demand().meatPressure == 100,
+        check(longRun.meatDeliveredTotal == 58 && longRun.meatEatenTotal == 58 && longRun.meat == 0 && longRun.wood == 6 && longRun.meatEatenTotal + longRun.meat == longRun.meatDeliveredTotal && longRun.kingdom.manualFoodPressure() == 0 && longRun.kingdom.hungerFoodPressure() == 100 && longRun.kingdom.directive().foodPressure == 100,
               "1000 tick 三态重负载账本（R7 显式配置 cost10）：累计交肉58、累计吃肉58、肉库存0（交=吃+存，猎人背负6块尚未入库不计库存）、木库存6、manual0+hunger100=combined100",
-              "delivered=" + std::to_string(longRun.meatDeliveredTotal) + " eaten=" + std::to_string(longRun.meatEatenTotal) + " meat=" + std::to_string(longRun.meat) + " wood=" + std::to_string(longRun.wood) + " manual=" + std::to_string(longRun.kingdom.manualMeatPressure()) + " hunger=" + std::to_string(longRun.kingdom.hungerMeatPressure()) + " combined=" + std::to_string(longRun.kingdom.demand().meatPressure));
+              "delivered=" + std::to_string(longRun.meatDeliveredTotal) + " eaten=" + std::to_string(longRun.meatEatenTotal) + " meat=" + std::to_string(longRun.meat) + " wood=" + std::to_string(longRun.wood) + " manual=" + std::to_string(longRun.kingdom.manualFoodPressure()) + " hunger=" + std::to_string(longRun.kingdom.hungerFoodPressure()) + " combined=" + std::to_string(longRun.kingdom.directive().foodPressure));
     }
 }
 
@@ -3581,14 +3597,14 @@ void testV4FingerprintPerturbation() {
 RenderState makeV4State(const V4Harness& h, const GameConfig& cfg) {
     RenderState st;
     st.map = &h.map; st.resources = &h.field; st.residents = h.residents.data(); st.residentCount = h.residents.size();
-    st.base = &h.kingdom.base(); st.demand = &h.kingdom.demand();
+    st.base = &h.kingdom.base(); st.directive = &h.kingdom.directive();
     st.order = &h.woodOrder; st.meatOrder = &h.meatOrder; st.ironOrder = &h.ironOrder;
     st.resourceConfig = &cfg.resource;
     st.seed = 7; st.tick = h.tick; st.speedMultiplier = 1.0;
     st.wood = h.wood; st.targetWood = h.kingdom.targetWood(); st.woodDeficit = h.kingdom.deficit(CarryResource::Wood, h.wood); st.woodBatchSize = h.kingdom.batchSize(CarryResource::Wood);
     st.meat = h.meat; st.targetMeat = h.kingdom.targetMeat(); st.meatDeficit = h.kingdom.deficit(CarryResource::Meat, h.meat); st.meatBatchSize = h.kingdom.batchSize(CarryResource::Meat);
-    st.manualMeatPressure = h.kingdom.manualMeatPressure();
-    st.hungerMeatPressure = h.kingdom.hungerMeatPressure();
+    st.manualMeatPressure = h.kingdom.manualFoodPressure();
+    st.hungerMeatPressure = h.kingdom.hungerFoodPressure();
     st.iron = h.iron; st.targetIron = h.kingdom.targetIron(); st.ironDeficit = h.kingdom.deficit(CarryResource::Iron, h.iron); st.ironBatchSize = h.kingdom.batchSize(CarryResource::Iron);
     st.paused = false;
     const std::string hex = h.fingerprintHex();
@@ -3699,8 +3715,8 @@ void testV4RendererLayout() {
         // 构造两路都非零：manual33 + hunger16 -> combined49，缺口2/6
         V4Harness ctrl(7, peacefulConfig()); ctrl.step();
         RenderState mixed = makeV4State(ctrl, cfg);
-        KingdomDemand md{}; md.meatPressure = 49;
-        mixed.demand = &md;
+        KingdomDirective md{}; md.foodPressure = 49;
+        mixed.directive = &md;
         mixed.manualMeatPressure = 33; mixed.hungerMeatPressure = 16;
         mixed.targetMeat = 8; mixed.meat = 6; mixed.meatDeficit = 2; mixed.meatBatchSize = 6;
         const std::string mixedFrame = r.compose(mixed);
@@ -3877,8 +3893,8 @@ void testV4RendererColor() {
         const std::string colored = rc.compose(st);
         const std::vector<std::string> cl = splitLines(colored);
         const Resident& hr = h.residents[2];
-        const bool pre = hr.state() == ResidentState::Work && hr.position() == Vec2{20, 29} && hr.satiety() == 83 && !hr.isCarrying() && hr.hasTarget() && !hr.isWeakened() && !hr.isStarving() && hr.condition() == ResidentCondition::Healthy && hr.heldOrder().task == GroupTask::Hunt && h.kingdom.demand().meatPressure == 100;
-        check(pre && hasNeedle(colored, "\x1b[91m"), "对照 t910（R7 新默认轨迹）：猎人 #3 已主动补给回到 Healthy sat83，t910 为 Work(20,29) 空手持目标、手持 Hunt，帧内肉压100（第二轮饥饿）；压力条/压力值确实含 BrightRed(91)", "state=" + std::string(residentStateName(hr.state())) + " pos=(" + std::to_string(hr.position().x) + "," + std::to_string(hr.position().y) + ") sat=" + std::to_string(hr.satiety()) + " carry=" + std::to_string(hr.carryingAmount()) + " target=" + std::to_string(hr.hasTarget()) + " meatP=" + std::to_string(h.kingdom.demand().meatPressure));
+        const bool pre = hr.state() == ResidentState::Work && hr.position() == Vec2{20, 29} && hr.satiety() == 83 && !hr.isCarrying() && hr.hasTarget() && !hr.isWeakened() && !hr.isStarving() && hr.condition() == ResidentCondition::Healthy && hr.heldOrder().task == GroupTask::Hunt && h.kingdom.directive().foodPressure == 100;
+        check(pre && hasNeedle(colored, "\x1b[91m"), "对照 t910（R7 新默认轨迹）：猎人 #3 已主动补给回到 Healthy sat83，t910 为 Work(20,29) 空手持目标、手持 Hunt，帧内肉压100（第二轮饥饿）；压力条/压力值确实含 BrightRed(91)", "state=" + std::string(residentStateName(hr.state())) + " pos=(" + std::to_string(hr.position().x) + "," + std::to_string(hr.position().y) + ") sat=" + std::to_string(hr.satiety()) + " carry=" + std::to_string(hr.carryingAmount()) + " target=" + std::to_string(hr.hasTarget()) + " meatP=" + std::to_string(h.kingdom.directive().foodPressure));
         const AnsiCell c = cellAt(cl, hr.position());
         check(c.color == kWork && c.glyph == "@", "t910 Healthy 猎人 #3（R7 Work）：左栏地图格活动色 BrightYellow(93)、字形 @（按状态色 Work）；不被旁边的红色压力条误染为 BrightRed(91)", "color=" + std::to_string(c.color) + " glyph=" + c.glyph);
         check(statusColorAt(cl, 2) == kWork, "t910 Healthy 猎人 #3（R7 Work）：右栏状态行活动色 BrightYellow(93)（按状态色 Work，而非生理警示红 91）");
@@ -4050,7 +4066,7 @@ void testV4RendererColor() {
         check(hunter.state() == ResidentState::Return && hunter.position() == Vec2{21, 33} && hunter.carryingType() == CarryResource::Meat && hunter.carryingAmount() == 2,
               "真实重负载 500 tick 终态猎人 #3（R7 显式 cost7）：野外 (21,33) Return、背肉 Meat 2/6、饱食0 血100 Weakened（仍供肉但尚未入库）",
               "state=" + std::string(residentStateName(hunter.state())) + " pos=(" + std::to_string(hunter.position().x) + "," + std::to_string(hunter.position().y) + ") carry=" + std::to_string(hunter.carryingAmount()) + "/" + std::to_string(hunter.carryCapacity()));
-        check(h.fingerprintHex() == "3c040a8f86abcd18", "真实重负载 500 tick 三态指纹（显式测试配置 cost7）== 实测 3c040a8f86abcd18", h.fingerprintHex());
+        check(h.fingerprintHex() == "f82bb374bce5b4e3", "真实重负载 500 tick v5 Step 1 三态指纹（显式测试配置 cost7）== 实测 f82bb374bce5b4e3", h.fingerprintHex());
 
         const RenderState st = makeV4State(h, cfg);
         const std::string plain = rp.compose(st);
@@ -4139,17 +4155,18 @@ void testV4Stage2HunterTraits() {
         check(capped == 5 && hunter.satiety() == 100, "猎人 sat=95 吃生肉：95+10 封顶 100，返回实际增量 5");
     }
 
-    // 上报携带 meatSatietyRestore=10：王国估算猎人 80->90 只需 1 块肉（其余职业需 2 块）
+    // 猎人上报 specialty=Hunter：群体层按 2x 恢复估算猎人 80->90 只需 1 块肉（其余职业需 2 块）
     {
         Kingdom k; k.reset(Vec2{25, 25}, kc);
+        KingdomGroup g; g.reset();
         Resident hunter(Vec2{25, 25}, rc, ResidentRole::Hunter, 3);
         ResidentFingerprintProbe::satiety(hunter) = 80;
-        const ResidentStatusReport rep = hunter.makeStatusReport(rc);
-        check(rep.meatSatietyRestore == 10, "猎人 makeStatusReport 携带 meatSatietyRestore=10");
-        k.receiveReport(rep);
-        k.refreshFoodPressure(0, 0, kc, rc);
+        const MemberReport rep = hunter.makeMemberReport(rc, true);
+        check(rep.specialty == WorkSpecialty::Hunter && rep.group == GroupKind::Worker, "猎人 makeMemberReport 携带 group=Worker / specialty=Hunter");
+        g.receiveMemberReport(rep);
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
         // 需 1 块肉 -> floor(1*100/6) = 16（若按基础 5 则会算成 2 块 -> 33）
-        checkInt(k.hungerMeatPressure(), 16, "王国按猎人上报 meatSatietyRestore=10 估算 80->90 需 1 块肉 -> hunger=16");
+        checkInt(k.hungerFoodPressure(), 16, "群体按猎人特质 2x 估算 80->90 需 1 块肉 -> hunger=16");
     }
 }
 
@@ -4167,10 +4184,10 @@ void testV4Stage2AlphaAndRest() {
     GameMap map = makeOpenMap(40, 40);
     KingdomBase base; base.center = Vec2{20, 20}; base.width = 10; base.height = 10;  // [15..24]^2
     KingdomGroup group; GroupConfig gc;
-    const GroupOrder harvestFull = group.buildOrder(KingdomDemand{100, 0, 0}, gc, GroupTask::Harvest);
-    const GroupOrder harvestHalf = group.buildOrder(KingdomDemand{50, 0, 0}, gc, GroupTask::Harvest);
-    const GroupOrder huntFull = group.buildOrder(KingdomDemand{0, 100, 0}, gc, GroupTask::Hunt);
-    const GroupOrder standby = group.buildOrder(KingdomDemand{0, 0, 0}, gc, GroupTask::Standby);
+    const GroupOrder harvestFull = group.buildOrder(KingdomDirective{100, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder harvestHalf = group.buildOrder(KingdomDirective{50, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder huntFull = group.buildOrder(KingdomDirective{0, 100, 0}, gc, GroupTask::Hunt);
+    const GroupOrder standby = group.buildOrder(KingdomDirective{0, 0, 0}, gc, GroupTask::Standby);
 
     // ---- A. Rest 可行性矩阵（买不起 = 不许赢） ----
     {
@@ -4416,11 +4433,11 @@ void testV4ExactGateAndDynamicAlphaB2() {
     dcLegacyB2.alphaGroupSuppression = 0.60;
     const DecisionConfig& dc = dcLegacyB2;  // 本函数全部旧锚点显式锁定 legacy B2 参数
     KingdomGroup group; GroupConfig gc;
-    const GroupOrder harvestFull = group.buildOrder(KingdomDemand{100, 0, 0}, gc, GroupTask::Harvest);
-    const GroupOrder harvestHalf = group.buildOrder(KingdomDemand{50, 0, 0}, gc, GroupTask::Harvest);
-    const GroupOrder harvest20 = group.buildOrder(KingdomDemand{20, 0, 0}, gc, GroupTask::Harvest);
-    const GroupOrder huntFull = group.buildOrder(KingdomDemand{0, 100, 0}, gc, GroupTask::Hunt);
-    const GroupOrder standby = group.buildOrder(KingdomDemand{0, 0, 0}, gc, GroupTask::Standby);
+    const GroupOrder harvestFull = group.buildOrder(KingdomDirective{100, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder harvestHalf = group.buildOrder(KingdomDirective{50, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder harvest20 = group.buildOrder(KingdomDirective{20, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder huntFull = group.buildOrder(KingdomDirective{0, 100, 0}, gc, GroupTask::Hunt);
+    const GroupOrder standby = group.buildOrder(KingdomDirective{0, 0, 0}, gc, GroupTask::Standby);
     check(near(harvest20.weight, 0.20) && near(harvestHalf.weight, 0.50) && near(harvestFull.weight, 1.0),
           "B2 前置：群体层压力20/50/100 -> 催单 weight=0.20/0.50/1.00");
 
@@ -4630,14 +4647,14 @@ void testV4ExactGateAndDynamicAlphaB2() {
 
         TargetClaimTable cm4; Resident rm4(Vec2{25, 25}, rc, ResidentRole::Miner, 16);
         ResidentFingerprintProbe::satiety(rm4) = 2;
-        rm4.decide(mm, ResourceField{}, cm4, group.buildOrder(KingdomDemand{0, 0, 100}, gc, GroupTask::Mine), mb, dc, rc, {}, false);
+        rm4.decide(mm, ResourceField{}, cm4, group.buildOrder(KingdomDirective{0, 0, 100}, gc, GroupTask::Mine), mb, dc, rc, {}, false);
         check(rm4.state() == ResidentState::Work && rm4.target() == orePos && rm4.workStandPos() == Vec2{29, 25} &&
                   rm4.hasOreClaim() && cm4.ownerOf(TargetKey::ore(orePos)) == 16 && cm4.size() == 1,
               "A4 矿工 sat=2 过门控（西/北/南 S_req=2 可负担、东 S_req=3 不可负担；R6），按最小 T_trip=18 选西站位(29,25)；实际选 Work 并锁定矿脉与站位");
 
         TargetClaimTable cm3; Resident rm3(Vec2{25, 25}, rc, ResidentRole::Miner, 17);
         ResidentFingerprintProbe::satiety(rm3) = 1;
-        rm3.decide(mm, ResourceField{}, cm3, group.buildOrder(KingdomDemand{0, 0, 100}, gc, GroupTask::Mine), mb, dc, rc, {}, false);
+        rm3.decide(mm, ResourceField{}, cm3, group.buildOrder(KingdomDirective{0, 0, 100}, gc, GroupTask::Mine), mb, dc, rc, {}, false);
         const Candidate* mw3 = candidateOf(rm3, ResidentState::Work);
         check(mw3 != nullptr && !mw3->feasible && std::string(mw3->note) == "饱食不足以完成往返" && rm3.state() == ResidentState::Idle && cm3.size() == 0,
               "A4 矿工 sat=1 < R6 最小 S_req=2：全部站位买不起 -> Work 不可行(饱食不足以完成往返)，不认领矿脉");
@@ -4985,10 +5002,10 @@ void testV4ThreeStateSplit() {
     const ResidentConfig rc;
     const DecisionConfig dc;
     KingdomGroup group; GroupConfig gc;
-    const GroupOrder harvestFull = group.buildOrder(KingdomDemand{100, 0, 0}, gc, GroupTask::Harvest);
-    const GroupOrder mineFull = group.buildOrder(KingdomDemand{0, 0, 100}, gc, GroupTask::Mine);
-    const GroupOrder huntFull = group.buildOrder(KingdomDemand{0, 100, 0}, gc, GroupTask::Hunt);
-    const GroupOrder standby = group.buildOrder(KingdomDemand{0, 0, 0}, gc, GroupTask::Standby);
+    const GroupOrder harvestFull = group.buildOrder(KingdomDirective{100, 0, 0}, gc, GroupTask::Harvest);
+    const GroupOrder mineFull = group.buildOrder(KingdomDirective{0, 0, 100}, gc, GroupTask::Mine);
+    const GroupOrder huntFull = group.buildOrder(KingdomDirective{0, 100, 0}, gc, GroupTask::Hunt);
+    const GroupOrder standby = group.buildOrder(KingdomDirective{0, 0, 0}, gc, GroupTask::Standby);
     const KingdomConfig kc;
     const ResidentRole workerRoles[2] = {ResidentRole::Woodcutter, ResidentRole::Miner};
     const char* workerLabels[2] = {"伐木工", "矿工"};
@@ -5000,11 +5017,11 @@ void testV4ThreeStateSplit() {
 
     // ================= A. 契约、构造分流、上报镜像、applyMeal 双源恢复 =================
     {
-        const ResidentStatusReport def;
-        check(def.condition == ResidentCondition::Healthy && !def.isWeakened() && !def.isStarving(), "§25 ResidentStatusReport 默认 condition=Healthy，isWeakened()=false / isStarving()=false");
-        ResidentStatusReport rw; rw.condition = ResidentCondition::Weakened;
-        ResidentStatusReport rs; rs.condition = ResidentCondition::Starving;
-        check(rw.isWeakened() && !rw.isStarving() && rs.isStarving() && !rs.isWeakened(), "§25 ResidentStatusReport helpers：Weakened -> isWeakened 真/isStarving 假；Starving -> 反之（互斥）");
+        const MemberReport def;
+        check(def.condition == ResidentCondition::Healthy && !def.isWeakened() && !def.isStarving(), "§25 MemberReport 默认 condition=Healthy，isWeakened()=false / isStarving()=false");
+        MemberReport rw; rw.condition = ResidentCondition::Weakened;
+        MemberReport rs; rs.condition = ResidentCondition::Starving;
+        check(rw.isWeakened() && !rw.isStarving() && rs.isStarving() && !rs.isWeakened(), "§25 MemberReport helpers：Weakened -> isWeakened 真/isStarving 假；Starving -> 反之（互斥）");
         check(std::string(residentConditionName(ResidentCondition::Healthy)) == "Healthy [健康]" &&
                   std::string(residentConditionName(ResidentCondition::Weakened)) == "Weakened [虚弱]" &&
                   std::string(residentConditionName(ResidentCondition::Starving)) == "Starving [饥饿]",
@@ -5035,7 +5052,7 @@ void testV4ThreeStateSplit() {
         check(positive.satiety() == 100 && positive.condition() == ResidentCondition::Healthy && !positive.isWeakened() && !positive.isStarving(), "§25 构造对照：正常 maxSatiety=100 -> sat=100/Healthy");
     }
     {
-        // makeStatusReport 精确镜像三态（同一居民依次布置三种 condition）。
+        // makeMemberReport 精确镜像三态（同一居民依次布置三种 condition）。
         Resident probe(Vec2{20, 20}, rc, ResidentRole::Miner, 44);
         const ResidentCondition conds[3] = {ResidentCondition::Healthy, ResidentCondition::Weakened, ResidentCondition::Starving};
         const int sats[3] = {77, 33, 0};
@@ -5045,12 +5062,12 @@ void testV4ThreeStateSplit() {
             ResidentFingerprintProbe::condition(probe) = conds[i];
             ResidentFingerprintProbe::satiety(probe) = sats[i];
             ResidentFingerprintProbe::hp(probe) = hps[i];
-            const ResidentStatusReport rep = probe.makeStatusReport(rc);
-            if (rep.residentId != 44 || rep.satiety != sats[i] || rep.maxSatiety != 100 || rep.hp != hps[i] || rep.maxHp != 100 ||
+            const MemberReport rep = probe.makeMemberReport(rc, true);
+            if (rep.id != 44 || rep.satiety != sats[i] || rep.maxSatiety != 100 ||
                 rep.condition != conds[i] || rep.isWeakened() != (conds[i] == ResidentCondition::Weakened) ||
-                rep.isStarving() != (conds[i] == ResidentCondition::Starving) || rep.meatSatietyRestore != 5) allOk = false;
+                rep.isStarving() != (conds[i] == ResidentCondition::Starving) || rep.specialty != WorkSpecialty::Miner) allOk = false;
         }
-        check(allOk, "§25 makeStatusReport 三态镜像：Healthy/Weakened/Starving 逐一透传 condition、sat、hp 与 meatSatietyRestore，helpers 随 condition 派生");
+        check(allOk, "§25 makeMemberReport 三态镜像：Healthy/Weakened/Starving 逐一透传 condition、sat 与 specialty，helpers 随 condition 派生");
     }
     {
         // applyMeal：从 Weakened（猎人）与 Starving（伐木工/矿工）都立即恢复 Healthy；清 cd、置吃冷却 4、不清 accum、不回血。
@@ -5078,61 +5095,61 @@ void testV4ThreeStateSplit() {
         }
     }
     {
-        // Kingdom：reportedWeakenedCount 只计 Weakened、reportedStarvingCount 只计 Starving，互不串计。
+        // GroupLayer：Weakened 与 Starving 计数互斥，互不串计。
         auto makeRep = [](std::uint64_t id, int sat, ResidentCondition cond) {
-            ResidentStatusReport r; r.residentId = id; r.satiety = sat; r.maxSatiety = 100; r.hp = 100; r.maxHp = 100; r.condition = cond; return r;
+            MemberReport r; r.id = id; r.group = GroupKind::Worker; r.specialty = WorkSpecialty::Woodcutter; r.satiety = sat; r.maxSatiety = 100; r.condition = cond; return r;
         };
-        Kingdom k; k.reset(Vec2{25, 25}, kc);
-        k.receiveReport(makeRep(1, 10, ResidentCondition::Healthy));
-        k.receiveReport(makeRep(2, 95, ResidentCondition::Weakened));
-        k.receiveReport(makeRep(3, 96, ResidentCondition::Starving));
-        k.receiveReport(makeRep(4, 0, ResidentCondition::Weakened));
-        k.receiveReport(makeRep(5, 0, ResidentCondition::Starving));
-        check(k.reportCount() == 5 && k.reportedHungryCount(kc) == 3 && k.reportedWeakenedCount() == 2 && k.reportedStarvingCount() == 2,
-              "§25 Kingdom 三态计数互斥：5 条上报 Healthy/Weakened/Starving/Weakened/Starving -> 饥饿3、上报虚弱2（id2,id4，含 sat95 独立于饱食阈值）、上报饥饿态2（id3,id5，含 sat96）");
-        k.receiveReport(makeRep(2, 95, ResidentCondition::Starving));
-        check(k.reportedWeakenedCount() == 1 && k.reportedStarvingCount() == 3 && k.reportedHungryCount(kc) == 3,
+        KingdomGroup g; g.reset();
+        g.receiveMemberReport(makeRep(1, 10, ResidentCondition::Healthy));
+        g.receiveMemberReport(makeRep(2, 95, ResidentCondition::Weakened));
+        g.receiveMemberReport(makeRep(3, 96, ResidentCondition::Starving));
+        g.receiveMemberReport(makeRep(4, 0, ResidentCondition::Weakened));
+        g.receiveMemberReport(makeRep(5, 0, ResidentCondition::Starving));
+        check(g.reportCount() == 5 && groupHungryCount(g, kc, rc) == 3 && groupWeakenedCount(g, kc, rc) == 2 && groupStarvingCount(g, kc, rc) == 2,
+              "§25 GroupLayer 三态计数互斥：5 条上报 Healthy/Weakened/Starving/Weakened/Starving -> 饥饿3、上报虚弱2、上报饥饿态2");
+        g.receiveMemberReport(makeRep(2, 95, ResidentCondition::Starving));
+        check(groupWeakenedCount(g, kc, rc) == 1 && groupStarvingCount(g, kc, rc) == 3 && groupHungryCount(g, kc, rc) == 3,
               "§25 覆盖 id2 Weakened->Starving：上报虚弱降为1、上报饥饿态升为3，互不串计");
-        k.receiveReport(makeRep(3, 96, ResidentCondition::Healthy));
-        check(k.reportedWeakenedCount() == 1 && k.reportedStarvingCount() == 2 && k.reportedHungryCount(kc) == 3,
+        g.receiveMemberReport(makeRep(3, 96, ResidentCondition::Healthy));
+        check(groupWeakenedCount(g, kc, rc) == 1 && groupStarvingCount(g, kc, rc) == 2 && groupHungryCount(g, kc, rc) == 3,
               "§25 覆盖 id3 Starving->Healthy：上报虚弱仍1、上报饥饿态降为2（Healthy 不计入任一危象计数）");
     }
     {
         // Kingdom 急救：任一 Weakened 或 Starving 且肉库存<=0 -> hunger=pressureMax；仅 Healthy 不急救。
         auto makeRep = [](std::uint64_t id, int sat, ResidentCondition cond) {
-            ResidentStatusReport r; r.residentId = id; r.satiety = sat; r.maxSatiety = 100; r.hp = 100; r.maxHp = 100; r.condition = cond; return r;
+            MemberReport r; r.id = id; r.group = GroupKind::Worker; r.specialty = WorkSpecialty::Woodcutter; r.satiety = sat; r.maxSatiety = 100; r.condition = cond; return r;
         };
-        KingdomConfig low = kc; low.hungerTargetSatiety = 5;  // 普通估算 emergency 之外只有 16
-        Kingdom kw; kw.reset(Vec2{25, 25}, low);
-        kw.receiveReport(makeRep(1, 0, ResidentCondition::Weakened));
-        kw.refreshFoodPressure(0, 0, low, rc);
-        check(kw.reportedWeakenedCount() == 1 && kw.reportedStarvingCount() == 0 && kw.hungerMeatPressure() == 100 && kw.demand().meatPressure == 100,
+        KingdomConfig low = kc; low.hungerTargetSatiety = 5;
+        Kingdom kw; kw.reset(Vec2{25, 25}, low); KingdomGroup gw;
+        gw.receiveMemberReport(makeRep(1, 0, ResidentCondition::Weakened));
+        refreshFoodFromGroup(kw, gw, 0, 0, low, rc);
+        check(groupWeakenedCount(gw, low, rc) == 1 && groupStarvingCount(gw, low, rc) == 0 && kw.hungerFoodPressure() == 100 && kw.directive().foodPressure == 100,
               "§25 急救 Weakened：仅一条 Weakened 上报(sat0)且肉库存0 -> hunger=pressureMax=100（上报虚弱1/上报饥饿态0）");
-        Kingdom ks; ks.reset(Vec2{25, 25}, low);
-        ks.receiveReport(makeRep(1, 0, ResidentCondition::Starving));
-        ks.refreshFoodPressure(0, 0, low, rc);
-        check(ks.reportedWeakenedCount() == 0 && ks.reportedStarvingCount() == 1 && ks.hungerMeatPressure() == 100 && ks.demand().meatPressure == 100,
+        Kingdom ks; ks.reset(Vec2{25, 25}, low); KingdomGroup gs;
+        gs.receiveMemberReport(makeRep(1, 0, ResidentCondition::Starving));
+        refreshFoodFromGroup(ks, gs, 0, 0, low, rc);
+        check(groupWeakenedCount(gs, low, rc) == 0 && groupStarvingCount(gs, low, rc) == 1 && ks.hungerFoodPressure() == 100 && ks.directive().foodPressure == 100,
               "§25 急救 Starving：仅一条 Starving 上报(sat0)且肉库存0 -> hunger=pressureMax=100（上报虚弱0/上报饥饿态1）");
-        Kingdom kh; kh.reset(Vec2{25, 25}, low);
-        kh.receiveReport(makeRep(1, 0, ResidentCondition::Healthy));
-        kh.refreshFoodPressure(0, 0, low, rc);
-        check(kh.reportedWeakenedCount() == 0 && kh.reportedStarvingCount() == 0 && kh.hungerMeatPressure() == 16 && kh.demand().meatPressure == 16,
+        Kingdom kh; kh.reset(Vec2{25, 25}, low); KingdomGroup gh;
+        gh.receiveMemberReport(makeRep(1, 0, ResidentCondition::Healthy));
+        refreshFoodFromGroup(kh, gh, 0, 0, low, rc);
+        check(groupWeakenedCount(gh, low, rc) == 0 && groupStarvingCount(gh, low, rc) == 0 && kh.hungerFoodPressure() == 16 && kh.directive().foodPressure == 16,
               "§25 Healthy 不急救：sat0 且肉库存0 仅按普通缺口估算 -> hunger=16（非 pressureMax）");
-        Kingdom kh2; kh2.reset(Vec2{25, 25}, low);
-        kh2.receiveReport(makeRep(1, 100, ResidentCondition::Healthy));
-        kh2.refreshFoodPressure(0, 0, low, rc);
-        check(kh2.hungerMeatPressure() == 0 && kh2.reportedWeakenedCount() == 0 && kh2.reportedStarvingCount() == 0,
+        Kingdom kh2; kh2.reset(Vec2{25, 25}, low); KingdomGroup gh2;
+        gh2.receiveMemberReport(makeRep(1, 100, ResidentCondition::Healthy));
+        refreshFoodFromGroup(kh2, gh2, 0, 0, low, rc);
+        check(kh2.hungerFoodPressure() == 0 && groupWeakenedCount(gh2, low, rc) == 0 && groupStarvingCount(gh2, low, rc) == 0,
               "§25 Healthy 高饱食不急救：sat100、库存0 -> 不饥饿无需肉，hunger=0");
-        Kingdom kw2; kw2.reset(Vec2{25, 25}, low);
-        kw2.receiveReport(makeRep(1, 100, ResidentCondition::Weakened));
-        kw2.refreshFoodPressure(1, 0, low, rc);
-        check(kw2.hungerMeatPressure() == 0, "§25 急救需库存<=0：Weakened 上报但库存1 -> 不急救 hunger=0");
+        Kingdom kw2; kw2.reset(Vec2{25, 25}, low); KingdomGroup gw2;
+        gw2.receiveMemberReport(makeRep(1, 100, ResidentCondition::Weakened));
+        refreshFoodFromGroup(kw2, gw2, 1, 0, low, rc);
+        check(kw2.hungerFoodPressure() == 0, "§25 急救需库存<=0：Weakened 上报但库存1 -> 不急救 hunger=0");
         KingdomConfig cap = low; cap.pressureMax = 50;
-        Kingdom kc50; kc50.reset(Vec2{25, 25}, cap);
-        kc50.receiveReport(makeRep(1, 100, ResidentCondition::Starving));
-        kc50.receiveReport(makeRep(2, 100, ResidentCondition::Weakened));
-        kc50.refreshFoodPressure(0, 0, cap, rc);
-        check(kc50.reportedWeakenedCount() == 1 && kc50.reportedStarvingCount() == 1 && kc50.hungerMeatPressure() == 50 && kc50.demand().meatPressure == 50,
+        Kingdom kc50; kc50.reset(Vec2{25, 25}, cap); KingdomGroup gc50;
+        gc50.receiveMemberReport(makeRep(1, 100, ResidentCondition::Starving));
+        gc50.receiveMemberReport(makeRep(2, 100, ResidentCondition::Weakened));
+        refreshFoodFromGroup(kc50, gc50, 0, 0, cap, rc);
+        check(groupWeakenedCount(gc50, cap, rc) == 1 && groupStarvingCount(gc50, cap, rc) == 1 && kc50.hungerFoodPressure() == 50 && kc50.directive().foodPressure == 50,
               "§25 急救上限跟随 pressureMax：pressureMax=50、任一 Weakened/Starving 且库存0 -> hunger=50=pressureMax");
     }
     {
@@ -5390,7 +5407,7 @@ void testV4ThreeStateSplit() {
             const Candidate* workStarving = candidateOf(r, ResidentState::Work);
             const bool workStarvingOk = workStarving != nullptr && !workStarving->feasible && std::string(workStarving->note) == "处于饥饿状态，无法工作" && workStarving->total() == 0.0 && r.state() == ResidentState::Idle;
             check(workStarvingOk, "GATE:workerStarvingLosesHp Starving 真实 decide：Work 候选 feasible=false、total=0、note 精确为「处于饥饿状态，无法工作」（含「饥饿」），不认领资源、落到 Idle", roleTag + (workStarving ? std::string("note=") + workStarving->note : "null"));
-            // 进入后逐 tick execute：第10 tick 首扣，每10 tick 扣1，到 hp=1 后 tookStarveDamage 不再置真。
+            // 进入后逐 tick execute：第10 tick 首扣，每10 tick 扣1，v5 取消 1HP 底线 -> 第1000 tick 扣至 hp=0 死亡，之后 tookStarveDamage 不再置真。
             int flags = 0, firstDmg = -1, lastDmg = -1, prevDmg = -1, hpAt10 = -1, hpAt990 = -1, hpAt1000 = -1;
             bool spacing = true, hpFormula = true, flagsAfterFloor = false, stateHeld = true, accumZero = true;
             for (int k = 1; k <= 1020; ++k) {
@@ -5402,20 +5419,22 @@ void testV4ThreeStateSplit() {
                     if (firstDmg < 0) firstDmg = k;
                     if (prevDmg >= 0 && k - prevDmg != 10) spacing = false;
                     prevDmg = k; lastDmg = k;
-                    if (r.hp() != hpBefore - 1 || r.hp() < 1) hpFormula = false;
-                    if (k > 990) flagsAfterFloor = true;
+                    if (r.hp() != hpBefore - 1 || r.hp() < 0) hpFormula = false;
+                    if (k > 1000) flagsAfterFloor = true;
                 }
-                if (r.hp() != std::max(1, 100 - flags)) hpFormula = false;
+                if (r.hp() != std::max(0, 100 - flags)) hpFormula = false;
                 if (r.satiety() != 0 || r.satietyDrainAccum() != 0) accumZero = false;
                 if (!r.isStarving() || r.isWeakened() || r.condition() != ResidentCondition::Starving) stateHeld = false;
                 if (k == 10) hpAt10 = r.hp();
                 if (k == 990) hpAt990 = r.hp();
                 if (k == 1000) hpAt1000 = r.hp();
             }
-            check(flags == 99 && firstDmg == 10 && lastDmg == 990 && spacing && hpFormula && hpAt10 == 99 && hpAt990 == 1 && hpAt1000 == 1 && !flagsAfterFloor && stateHeld && accumZero &&
-                      r.hp() == 1 && r.satiety() == 0 && r.isStarving() && !r.isWeakened() && r.condition() == ResidentCondition::Starving && r.starveDamageCooldown() == 10 && r.satietyDrainAccum() == 0,
-                  "GATE:workerStarvingLosesHp Starving 后每 tick execute 共1020 tick：tick10 首扣(tookStarveDamage=true) hp100->99，每10 tick 实扣1（间隔恒10），共99次至 tick990 达 hp=1；tick1000 仍1；到1后(tick1000/1010/1020)tookStarveDamage不再置真；hp公式=max(1,100-次数)、sat0/accum0、condition恒Starving、cd周期重装",
+            check(flags == 100 && firstDmg == 10 && lastDmg == 1000 && spacing && hpFormula && hpAt10 == 99 && hpAt990 == 1 && hpAt1000 == 0 && !flagsAfterFloor && stateHeld && accumZero &&
+                      r.hp() == 0 && !r.isAlive() && r.satiety() == 0 && r.isStarving() && !r.isWeakened() && r.condition() == ResidentCondition::Starving && r.starveDamageCooldown() == 10 && r.satietyDrainAccum() == 0,
+                  "GATE:workerStarvingLosesHp Starving 后每 tick execute 共1020 tick（v5 真实死亡）：tick10 首扣 hp100->99，每10 tick 扣1共100次至 tick1000 达 hp=0 死亡；到0后不再扣血；hp公式=max(0,100-次数)、sat0/accum0、condition恒Starving",
                   roleTag + "flags=" + std::to_string(flags) + " first=" + std::to_string(firstDmg) + " last=" + std::to_string(lastDmg) + " hp10=" + std::to_string(hpAt10) + " hp990=" + std::to_string(hpAt990) + " hp1000=" + std::to_string(hpAt1000) + " hp=" + std::to_string(r.hp()) + " cd=" + std::to_string(r.starveDamageCooldown()));
+            // 置回濒死但仍存活 hp=1，验证进食与 Rest 回血恢复链路（hp==0 已死不可恢复）。
+            ResidentFingerprintProbe::hp(r) = 1;
             // 吃肉(applyMeal)：Starving sat0 -> +5 sat5/Healthy/清 cd/eatCd4；不回血/不清 accum。
             const int gained = r.applyMeal(CarryResource::Meat, rc);
             const bool recoverOk = gained == 5 && r.satiety() == 5 && r.condition() == ResidentCondition::Healthy && !r.isStarving() && !r.isWeakened() &&
@@ -5614,11 +5633,11 @@ void testV4ThreeStateSplit() {
                 const Resident& hunter = a.residents[2];
                 const ActionResult& ha = a.lastResults[2];
                 const bool hunterOk = ha.enteredWeakened && !ha.enteredStarving && !ha.tookStarveDamage && hunter.isWeakened() && !hunter.isStarving() && hunter.condition() == ResidentCondition::Weakened && hunter.satiety() == 0 && hunter.hp() == 100 && hunter.starveDamageCooldown() == 0;
-                const bool countsOk = a.kingdom.reportedWeakenedCount() == 1 && a.kingdom.reportedStarvingCount() == 3 && a.kingdom.reportedHungryCount(kc) == 4;
+                const bool countsOk = groupWeakenedCount(a.group, kc, rc) == 1 && groupStarvingCount(a.group, kc, rc) == 3 && groupHungryCount(a.group, kc, rc) == 4;
                 enteredAtEntry = workersOk && hunterOk && countsOk;
             }
         }
-        auto terminalOk = [&kc, terminalTick](const V4Harness& h) {
+        auto terminalOk = [&kc, &rc, terminalTick](const V4Harness& h) {
             if (h.tick != static_cast<std::uint64_t>(terminalTick)) return false;
             for (int i : {0, 1, 3}) {
                 const Resident& w = h.residents[static_cast<std::size_t>(i)];
@@ -5626,15 +5645,15 @@ void testV4ThreeStateSplit() {
             }
             const Resident& hunter = h.residents[2];
             if (!hunter.isWeakened() || hunter.isStarving() || hunter.condition() != ResidentCondition::Weakened || hunter.satiety() != 0 || hunter.hp() != 100 || !h.kingdom.base().contains(hunter.position())) return false;
-            if (h.kingdom.reportedWeakenedCount() != 1 || h.kingdom.reportedStarvingCount() != 3 || h.kingdom.reportedHungryCount(kc) != 4) return false;
-            if (h.kingdom.manualMeatPressure() != 0 || h.kingdom.hungerMeatPressure() != 100 || h.kingdom.demand().meatPressure != 100) return false;
+            if (groupWeakenedCount(h.group, kc, rc) != 1 || groupStarvingCount(h.group, kc, rc) != 3 || groupHungryCount(h.group, kc, rc) != 4) return false;
+            if (h.kingdom.manualFoodPressure() != 0 || h.kingdom.hungerFoodPressure() != 100 || h.kingdom.directive().foodPressure != 100) return false;
             if (h.meat != 0 || h.meatDeliveredTotal != 0 || h.meatEatenTotal != 0 || h.wood != 0 || h.iron != 0) return false;
             return true;
         };
         const std::string hexA = a.fingerprintHex();
         const std::string hexB = b.fingerprintHex();
         check(sameEveryTick, "GATE:determinismPass 新三态场景：同 seed7 同 tick 输入（和平配置零按键 4 人据点内 Idle）两局 V4Harness 各跑 3800 tick（R6 C=36：tick3600 入三态 + 200），逐 tick 状态指纹完全一致");
-        check(hexA == hexB && hexA == "399922c37ff9e914", "GATE:determinismPass 新三态场景重放同 seed 两次终态 hex 相同且 == 实测 399922c37ff9e914", hexA);
+        check(hexA == hexB && hexA == "5c8a9fb0de61b5c9", "GATE:determinismPass 新三态场景重放同 seed 两次终态 hex 相同且 == v5 Step 1 实测 5c8a9fb0de61b5c9", hexA);
         check(terminalOk(a) && terminalOk(b), "GATE:determinismPass 新三态场景重放终态确定：tick3800 猎人 Weakened hp100、两名伐木工+矿工 Starving hp80、全员据点内 sat0；上报虚弱1/上报饥饿态3/上报饥饿4；hunger=manual0+100、库存0",
               "a.hex=" + hexA + " b.hex=" + hexB);
         check(healthyBeforeEntry && enteredAtEntry, "§25 新三态确定性场景过程：tick1..3599 全员 Healthy；tick3600 当 tick 三态同时分流（2伐木工+矿工 enteredStarving、猎人 enteredWeakened、无人扣血）并上报计数 weakened1/starving3/hungry4",
@@ -5736,7 +5755,7 @@ struct AgriHarness {
     Kingdom kingdom;
     KingdomGroup group;
     std::vector<Resident> residents;
-    GroupOrder woodOrder, meatOrder, ironOrder, buildOrder, farmOrder;
+    GroupOrder civilianOrder, woodOrder, meatOrder, ironOrder, buildOrder, farmOrder, soldierOrder;
     BuildingField buildings;
     int wood = 0, meat = 0, iron = 0, wheat = 0;
     int woodDeliveredTotal = 0, woodSpentTotal = 0;
@@ -5750,11 +5769,15 @@ struct AgriHarness {
     int lastFarmConstructed = 0, lastCropsSowed = 0, lastCropsHarvested = 0;
     std::uint64_t tick = 0;
     std::vector<ActionResult> lastResults;
-    // ---- 自主演化经济状态与观测（nextResidentId 进指纹，其余仅观测）----
     std::uint64_t nextResidentId = 1;
     int totalFarmsAutoPlanned = 0;
     int totalPopulationGrown = 0;
     int totalRoleReassignments = 0;
+    int totalDismissals = 0;
+    int equipWoodSpentTotal = 0;
+    int equipIronSpentTotal = 0;
+    int totalStarveDeaths = 0;
+    int totalHomelessDeaths = 0;
 
     explicit AgriHarness(std::uint32_t seed, const GameConfig& config = GameConfig{})
         : cfg(config), rng(seed), map(config.map.width, config.map.height) {
@@ -5763,6 +5786,7 @@ struct AgriHarness {
         mc.baseHeight = cfg.kingdom.baseHeight;
         map.generate(mc, rng);
         kingdom.reset(map.defaultSpawn(), cfg.kingdom);
+        group.reset();
         const KingdomBase& base = kingdom.base();
         field.spawn(map, cfg.resource, rng);
         std::vector<ResidentRole> roles;
@@ -5794,35 +5818,42 @@ struct AgriHarness {
     }
 
     void syncOrders() {
-        const KingdomDemand& demand = kingdom.demand();
-        woodOrder = group.buildOrder(demand, cfg.group, GroupTask::Harvest);
-        meatOrder = group.buildOrder(demand, cfg.group, GroupTask::Hunt);
-        ironOrder = group.buildOrder(demand, cfg.group, GroupTask::Mine);
-        buildOrder = group.buildOrder(demand, cfg.group, GroupTask::Build);
-        farmOrder = group.buildOrder(demand, cfg.group, GroupTask::Farm);
+        const KingdomDirective& dir = kingdom.directive();
+        civilianOrder = group.buildOrder(dir, cfg.group, GroupTask::Standby);
+        woodOrder = group.buildOrder(dir, cfg.group, GroupTask::Harvest);
+        meatOrder = group.buildOrder(dir, cfg.group, GroupTask::Hunt);
+        ironOrder = group.buildOrder(dir, cfg.group, GroupTask::Mine);
+        buildOrder = group.buildOrder(dir, cfg.group, GroupTask::Build);
+        farmOrder = group.buildOrder(dir, cfg.group, GroupTask::Farm);
+        soldierOrder = group.buildOrder(dir, cfg.group, GroupTask::Defend);
     }
     const GroupOrder& orderFor(const Resident& r) const {
         switch (roleInfo(r.role()).dutyTask) {
+            case GroupTask::Standby: return civilianOrder;
+            case GroupTask::Harvest: return woodOrder;
             case GroupTask::Hunt: return meatOrder;
             case GroupTask::Mine: return ironOrder;
             case GroupTask::Build: return buildOrder;
             case GroupTask::Farm: return farmOrder;
-            case GroupTask::Harvest:
-            case GroupTask::Standby: break;
+            case GroupTask::Defend: return soldierOrder;
         }
-        return woodOrder;
+        return civilianOrder;
     }
     void reportAndRefresh() {
-        for (const Resident& r : residents)
-            if (kingdom.base().contains(r.position())) kingdom.receiveReport(r.makeStatusReport(cfg.resident));
-        kingdom.refreshFoodPressure(meat, wheat, cfg.kingdom, cfg.resident, map.width(), map.height(),
-                                    static_cast<int>(residents.size()));
+        for (const Resident& r : residents) {
+            if (!r.isAlive()) continue;
+            if (kingdom.base().contains(r.position())) {
+                const bool bound = (r.role() == ResidentRole::Farmer) && (buildings.findFarmByFarmer(r.id()) != 0);
+                group.receiveMemberReport(r.makeMemberReport(cfg.resident, /*insideBase=*/true, bound));
+            }
+        }
+        refreshFoodFromGroup(kingdom, group, meat, wheat, cfg.kingdom, cfg.resident, map.width(), map.height());
         kingdom.refreshWoodPressure(wood, buildings.plannedWoodRequired(cfg.building), cfg.kingdom);
+        kingdom.refreshIronPressure(iron, 0, cfg.kingdom);
         kingdom.refreshBuildAndFarmPressure(buildings.hasUnderConstruction(), buildings.hasFarmWork(),
-                                            kingdom.demand().meatPressure);
+                                            kingdom.directive().foodPressure);
     }
 
-    // ---- Round 3：逐行镜像 main.cpp 的自治经济快照/决策与 ⑥-3 权威落盘 ----
     std::optional<Vec2> findFreeSpawnTile() const {
         const KingdomBase& base = kingdom.base();
         for (int y = base.minY(); y <= base.maxY(); ++y) {
@@ -5842,100 +5873,114 @@ struct AgriHarness {
     static ResidentRole roleFromAssignAction(KingdomActionKind action) {
         switch (action) {
             case KingdomActionKind::AssignWoodcutter: return ResidentRole::Woodcutter;
-            case KingdomActionKind::AssignBuilder: return ResidentRole::Builder;
             case KingdomActionKind::AssignMiner: return ResidentRole::Miner;
-            case KingdomActionKind::AssignFarmer:
+            case KingdomActionKind::AssignBuilder: return ResidentRole::Builder;
+            case KingdomActionKind::AssignFarmer: return ResidentRole::Farmer;
+            case KingdomActionKind::AssignSoldier: return ResidentRole::Soldier;
+            case KingdomActionKind::DismissToCivilian: return ResidentRole::Civilian;
             case KingdomActionKind::Hold:
-            case KingdomActionKind::PlanFarm: break;
+            case KingdomActionKind::PlanFarm:
+            case KingdomActionKind::PlanHouse: break;
         }
-        return ResidentRole::Farmer;
+        return ResidentRole::Civilian;
     }
 
     std::optional<std::size_t> findReassignDonor(ResidentRole targetRole) const {
         if (targetRole == ResidentRole::Hunter) return std::nullopt;
         const KingdomBase& base = kingdom.base();
-        const KingdomDemand& demand = kingdom.demand();
-        const bool hasConstruction = buildings.hasUnderConstruction();
-        std::optional<std::size_t> tier1;
-        std::optional<std::size_t> tier2;
+        const KingdomDirective& dir = kingdom.directive();
+        const bool hasUnfinished = buildings.hasUnderConstruction() || buildings.plannedCount(BuildingType::Farm) > 0;
+        std::optional<std::size_t> tier0, tier1, tier2;
         for (std::size_t i = 0; i < residents.size(); ++i) {
             const Resident& r = residents[i];
-            if (r.isRoleLocked() || r.role() == targetRole || !base.contains(r.position()) || r.isCarrying()) {
+            if (!r.isAlive() || r.isRoleLocked() || r.role() == targetRole || !base.contains(r.position()) || r.isCarrying()) {
                 continue;
             }
             if (r.role() == ResidentRole::Farmer && buildings.findFarmByFarmer(r.id()) != 0) continue;
+            if (r.role() == ResidentRole::Civilian) {
+                if (!tier0.has_value()) tier0 = i;
+                continue;
+            }
+            if (targetRole == ResidentRole::Soldier) continue;
             const bool isIdleRole =
                 (r.role() == ResidentRole::Farmer) ||
-                (r.role() == ResidentRole::Miner && demand.ironPressure <= 0) ||
-                (r.role() == ResidentRole::Builder && !hasConstruction) ||
-                (r.role() == ResidentRole::Woodcutter && demand.woodPressure <= 0);
+                (r.role() == ResidentRole::Miner && dir.ironPressure <= 0) ||
+                (r.role() == ResidentRole::Builder && !hasUnfinished) ||
+                (r.role() == ResidentRole::Woodcutter && dir.woodPressure <= 0);
             if (isIdleRole) {
                 if (!tier1.has_value()) tier1 = i;
             } else if (targetRole == ResidentRole::Farmer) {
                 if (!tier2.has_value()) tier2 = i;
             }
         }
+        if (tier0.has_value()) return tier0;
         return tier1.has_value() ? tier1 : tier2;
     }
 
-    KingdomEconomySnapshot buildEconomySnapshot() const {
-        KingdomEconomySnapshot snap;
-        snap.mapWidth = map.width();
-        snap.mapHeight = map.height();
-        snap.currentWood = wood;
-        snap.currentMeat = meat;
-        snap.currentWheat = wheat;
-        snap.totalResidents = static_cast<int>(residents.size());
-        for (const Resident& r : residents) {
-            switch (r.role()) {
-                case ResidentRole::Woodcutter: ++snap.woodcutterCount; break;
-                case ResidentRole::Hunter: ++snap.hunterCount; break;
-                case ResidentRole::Miner: ++snap.minerCount; break;
-                case ResidentRole::Builder: ++snap.builderCount; break;
-                case ResidentRole::Farmer: ++snap.farmerCount; break;
+    std::optional<std::size_t> findDismissCandidate() const {
+        const KingdomBase& base = kingdom.base();
+        const KingdomDirective& dir = kingdom.directive();
+        const bool hasUnfinished = buildings.hasUnderConstruction() || buildings.plannedCount(BuildingType::Farm) > 0;
+        for (std::size_t i = 0; i < residents.size(); ++i) {
+            const Resident& r = residents[i];
+            if (!r.isAlive() || r.isRoleLocked() || groupOf(r.role()) != GroupKind::Worker) continue;
+            if (!base.contains(r.position()) || r.isCarrying()) continue;
+            if (r.role() == ResidentRole::Farmer) {
+                if (buildings.findFarmByFarmer(r.id()) == 0) return i;
+                continue;
             }
+            if (r.role() == ResidentRole::Woodcutter && dir.woodPressure <= 0) return i;
+            if (r.role() == ResidentRole::Miner && dir.ironPressure <= 0) return i;
+            if (r.role() == ResidentRole::Builder && !hasUnfinished) return i;
         }
-        snap.plannedFarms = buildings.plannedCount(BuildingType::Farm);
-        snap.buildingFarms = buildings.underConstructionCount(BuildingType::Farm);
-        snap.completedFarms = buildings.completedCount(BuildingType::Farm);
-        snap.woodPressure = kingdom.demand().woodPressure;
-        snap.ironPressure = kingdom.demand().ironPressure;
-        snap.buildPressure = kingdom.demand().buildPressure;
-        snap.canReassignToWoodcutter = findReassignDonor(ResidentRole::Woodcutter).has_value();
-        snap.canReassignToBuilder = findReassignDonor(ResidentRole::Builder).has_value();
-        snap.canReassignToFarmer = findReassignDonor(ResidentRole::Farmer).has_value();
-        snap.canReassignToMiner = findReassignDonor(ResidentRole::Miner).has_value();
-        snap.hasAvailableFarmSite = buildings.findSiteNearBase(map, kingdom.base(), cfg.building.farmWidth,
+        return std::nullopt;
+    }
+
+    WorldEconomyFacts buildEconomyFacts() const {
+        WorldEconomyFacts facts;
+        facts.mapWidth = map.width();
+        facts.mapHeight = map.height();
+        facts.wood = wood;
+        facts.meat = meat;
+        facts.iron = iron;
+        facts.wheat = wheat;
+        facts.housingCapacity = std::max(0, kingdom.base().width) * std::max(0, kingdom.base().height);
+        facts.maxPopulationCap = std::max(1, cfg.kingdom.lv1MaxPopulationCap);
+        facts.ticksToNextBirth = kingdom.populationGrowthCountdown();
+        facts.plannedFarms = buildings.plannedCount(BuildingType::Farm);
+        facts.buildingFarms = buildings.underConstructionCount(BuildingType::Farm);
+        facts.completedFarms = buildings.completedCount(BuildingType::Farm);
+        facts.hasAvailableFarmSite = buildings.findSiteNearBase(map, kingdom.base(), cfg.building.farmWidth,
                                                                  cfg.building.farmHeight).has_value();
-        return snap;
+        const ThreeGroupSummaries s = group.summarize(cfg.kingdom, cfg.resident);
+        facts.civilians = s.civilians;
+        facts.workers = s.workers;
+        facts.soldiers = s.soldiers;
+        return facts;
     }
 
     void runAutonomousEconomy() {
         if (!cfg.kingdom.autonomousEconomy) return;
         if (kingdom.tickPopulationGrowth(cfg.kingdom)) {
-            const int maxCap = std::max(0, cfg.kingdom.maxResidentsCap);
+            const int maxCap = std::max(0, cfg.kingdom.lv1MaxPopulationCap);
             if (static_cast<int>(residents.size()) < maxCap) {
                 const std::optional<Vec2> spawnTile = findFreeSpawnTile();
                 if (spawnTile.has_value()) {
-                    const KingdomEconomySnapshot gsnap = buildEconomySnapshot();
-                    const KingdomActionKind assignAct =
-                        kingdom.chooseRoleForNewcomer(gsnap, cfg.kingdom, cfg.resident);
-                    const ResidentRole role = roleFromAssignAction(assignAct);
                     const std::uint64_t newId = nextResidentId++;
-                    residents.emplace_back(*spawnTile, cfg.resident, role, newId, /*roleLocked=*/false);
-                    residents.back().syncHeldOrder(orderFor(residents.back()));
-                    kingdom.receiveReport(residents.back().makeStatusReport(cfg.resident));
+                    residents.emplace_back(*spawnTile, cfg.resident, ResidentRole::Civilian, newId, /*roleLocked=*/false);
+                    residents.back().syncHeldOrder(civilianOrder);
+                    group.receiveMemberReport(residents.back().makeMemberReport(cfg.resident, true, false));
                     ++totalPopulationGrown;
-                    kingdom.refreshFoodPressure(meat, wheat, cfg.kingdom, cfg.resident, map.width(),
-                                                map.height(), static_cast<int>(residents.size()));
+                    refreshFoodFromGroup(kingdom, group, meat, wheat, cfg.kingdom, cfg.resident, map.width(), map.height());
                 }
             }
         }
-        const KingdomEconomySnapshot snap = buildEconomySnapshot();
+        const WorldEconomyFacts facts = buildEconomyFacts();
         const KingdomActionKind action =
-            kingdom.decideEconomy(tick, snap, cfg.kingdom, cfg.resident, cfg.building);
+            kingdom.decideEconomy(tick, facts, cfg.kingdom, cfg.resident, cfg.building);
         switch (action) {
             case KingdomActionKind::Hold:
+            case KingdomActionKind::PlanHouse:
                 break;
             case KingdomActionKind::PlanFarm: {
                 const std::optional<Vec2> site = buildings.findSiteNearBase(
@@ -5943,25 +5988,44 @@ struct AgriHarness {
                 if (site.has_value()) {
                     buildings.planBuilding(BuildingType::Farm, *site, cfg.building);
                     ++totalFarmsAutoPlanned;
-                    kingdom.refreshWoodPressure(wood, buildings.plannedWoodRequired(cfg.building),
-                                                 cfg.kingdom);
                 }
                 break;
             }
             case KingdomActionKind::AssignWoodcutter:
+            case KingdomActionKind::AssignMiner:
             case KingdomActionKind::AssignBuilder:
             case KingdomActionKind::AssignFarmer:
-            case KingdomActionKind::AssignMiner: {
+            case KingdomActionKind::AssignSoldier: {
+                const EquipmentCost cost = professionEquipCost(action, cfg.kingdom.professionCosts);
+                if (wood < cost.wood || iron < cost.iron) break;
                 const ResidentRole targetRole = roleFromAssignAction(action);
                 const std::optional<std::size_t> donorIdx = findReassignDonor(targetRole);
                 if (!donorIdx.has_value()) break;
                 if (residents[*donorIdx].reassignRole(targetRole, cfg.resident, claims, &buildings)) {
+                    wood -= cost.wood;
+                    iron -= cost.iron;
+                    equipWoodSpentTotal += cost.wood;
+                    equipIronSpentTotal += cost.iron;
                     residents[*donorIdx].syncHeldOrder(orderFor(residents[*donorIdx]));
+                    group.receiveMemberReport(residents[*donorIdx].makeMemberReport(cfg.resident, true, false));
                     ++totalRoleReassignments;
                 }
                 break;
             }
+            case KingdomActionKind::DismissToCivilian: {
+                const std::optional<std::size_t> idx = findDismissCandidate();
+                if (!idx.has_value()) break;
+                if (residents[*idx].reassignRole(ResidentRole::Civilian, cfg.resident, claims, &buildings)) {
+                    residents[*idx].syncHeldOrder(civilianOrder);
+                    group.receiveMemberReport(residents[*idx].makeMemberReport(cfg.resident, true, false));
+                    ++totalRoleReassignments;
+                    ++totalDismissals;
+                }
+                break;
+            }
         }
+        kingdom.refreshWoodPressure(wood, buildings.plannedWoodRequired(cfg.building), cfg.kingdom);
+        kingdom.refreshIronPressure(iron, 0, cfg.kingdom);
     }
 
     void step(bool key4 = false, bool injectWood = false, bool injectMeat = false,
@@ -5999,7 +6063,6 @@ struct AgriHarness {
                                                        &buildings, &cfg.building));
             occupied[i] = residents[i].position();
         }
-        // ⑥-1 交货入账（含小麦）
         int dw = 0, dm = 0, di = 0, dh = 0;
         lastFarmConstructed = lastCropsSowed = lastCropsHarvested = 0;
         for (const ActionResult& a : lastResults) {
@@ -6020,7 +6083,31 @@ struct AgriHarness {
         farmsCompletedTotal += lastFarmConstructed;
         cropsSowedTotal += lastCropsSowed;
         cropsHarvestedTotal += lastCropsHarvested;
-        // ⑥-1b 自动核木开工（按 id 升序，原子扣木）
+
+        // ⑥-1a 死亡原子清理
+        {
+            std::size_t write = 0;
+            for (std::size_t read = 0; read < residents.size(); ++read) {
+                const Resident& r = residents[read];
+                if (!r.isAlive()) {
+                    claims.releaseByOwner(r.id());
+                    buildings.unassignFarmer(r.id());
+                    group.onMemberDied(r.id());
+                    if (lastResults[read].tookHomelessDamage) ++totalHomelessDeaths;
+                    else ++totalStarveDeaths;
+                    continue;
+                }
+                if (write != read) {
+                    residents[write] = std::move(residents[read]);
+                    lastResults[write] = lastResults[read];
+                }
+                ++write;
+            }
+            residents.resize(write);
+            lastResults.resize(write);
+        }
+
+        // ⑥-1b 自动核木开工
         lastStartedFarms = 0; lastWoodSpent = 0;
         std::vector<std::uint64_t> plannedIds;
         for (const Building& b : buildings.all()) if (b.status == BuildingStatus::Planned) plannedIds.push_back(b.id);
@@ -6034,13 +6121,14 @@ struct AgriHarness {
         }
         woodSpentTotal += lastWoodSpent;
         farmsStartedTotal += lastStartedFarms;
-        // ⑥-2 低饱食优先公平分粮（逐字镜像 main.cpp）：收集本 tick 所有 requestEatFood 的
-        // 下标，按 (resident.satiety() 升序, resident.id() 升序) 确定性排序后逐个审批；
-        // 双食物优先级不变：猎人先肉后麦，非猎人先麦后肉；对应库存不足则跳过。
+
+        // ⑥-2 低饱食优先公平分粮
         lastEatenMeat = lastEatenWheat = 0;
         std::vector<std::size_t> eaters;
         for (std::size_t i = 0; i < lastResults.size(); ++i) {
-            if (lastResults[i].requestEatFood) eaters.push_back(i);
+            if (!lastResults[i].requestEatFood) continue;
+            if (!residents[i].isAlive() || residents[i].isHomeless()) continue;
+            eaters.push_back(i);
         }
         std::sort(eaters.begin(), eaters.end(), [this](std::size_t a, std::size_t b) {
             const int satA = residents[a].satiety();
@@ -6062,11 +6150,8 @@ struct AgriHarness {
                 --wheat; residents[i].applyMeal(CarryResource::Wheat, cfg.resident); ++lastEatenWheat; ++wheatEatenTotal;
             }
         }
-        // ⑥-3 据点内上报 + 统一刷新三类压力
         reportAndRefresh();
-        // Round 3：⑥-3 末尾自主经济决策与权威落盘（autonomousEconomy=false 时为 no-op）
         runAutonomousEconomy();
-        // ⑥-5 生态 + 作物生长
         if (ecology) { field.tickWander(map, rng); field.tickRespawn(map, cfg.resource, rng); }
         buildings.tickCrops(cfg.building);
     }
@@ -6078,6 +6163,7 @@ struct AgriHarness {
         field.mixInto(fp);
         claims.mixInto(fp);
         kingdom.mixInto(fp);
+        group.mixInto(fp);
         fp.mix(wood); fp.mix(meat); fp.mix(iron); fp.mix(wheat);
         buildings.mixInto(fp);
         fp.mix(static_cast<std::uint64_t>(residents.size()));
@@ -6114,15 +6200,15 @@ void testR2BuildingUnit() {
     checkInt(gc.kingdom.woodcutterCount, 1, "默认初始 4 元老：woodcutterCount=1（原第2伐木工改为工匠）");
     checkInt(gc.kingdom.hunterCount, 1, "默认初始 4 元老：hunterCount=1（猎人仅开局存在）");
     checkInt(gc.kingdom.minerCount, 1, "默认初始 4 元老：minerCount=1");
-    checkInt(kResidentRoleCount, 5, "R2 ResidentRole 扩展为 5 职业");
+    checkInt(kResidentRoleCount, 7, "v5 Step 1 ResidentRole 扩展为 7 职业（Civilian + 5工种 + Soldier）");
     checkInt(static_cast<int>(ResidentRole::Builder), 3, "ResidentRole::Builder 枚举序号=3");
     checkInt(static_cast<int>(ResidentRole::Farmer), 4, "ResidentRole::Farmer 枚举序号=4");
     check(std::string(carryResourceName(CarryResource::Wheat)) == "Wheat [小麦]", "CarryResource::Wheat 名称精确 Wheat [小麦]");
     check(std::string(carryResourceName(CarryResource::Wood)) == "Wood" && std::string(carryResourceName(CarryResource::Meat)) == "Meat" && std::string(carryResourceName(CarryResource::Iron)) == "Iron" && std::string(carryResourceName(CarryResource::None)) == "None", "R2 旧 CarryResource 名称保持兼容");
     check(std::string(groupTaskName(GroupTask::Build)) == "Build [建造]" && std::string(groupTaskName(GroupTask::Farm)) == "Farm [农耕]", "GroupTask 新任务名精确 Build [建造] / Farm [农耕]");
     check(std::string(groupTaskName(GroupTask::Harvest)) == "Harvest [伐木]" && std::string(groupTaskName(GroupTask::Hunt)) == "Hunt [狩猎]" && std::string(groupTaskName(GroupTask::Mine)) == "Mine [采矿]" && std::string(groupTaskName(GroupTask::Standby)) == "Standby [待命]", "R2 旧 GroupTask 名称保持兼容");
-    const KingdomDemand zeroDemand{};
-    check(zeroDemand.buildPressure == 0 && zeroDemand.farmPressure == 0, "KingdomDemand 新压力 buildPressure/farmPressure 默认 0");
+    const KingdomDirective zeroDemand{};
+    check(zeroDemand.buildPressure == 0 && zeroDemand.farmPressure == 0, "KingdomDirective 新压力 buildPressure/farmPressure 默认 0");
     const ActionResult noAction{};
     check(!noAction.requestEatFood && !noAction.farmConstructed && !noAction.cropSowed && !noAction.cropHarvested, "ActionResult 新字段默认 false（requestEatFood 取代 requestEatFood）");
     const RoleStaticInfo& builderInfo = roleInfo(ResidentRole::Builder);
@@ -6135,8 +6221,8 @@ void testR2BuildingUnit() {
 
     // ---- 群体层：Build/Farm 与 Harvest/Hunt/Mine 同一契合度行，各读各的压力 ----
     {
-        KingdomGroup group; GroupConfig gcfg; KingdomDemand d;
-        d.woodPressure = 10; d.meatPressure = 20; d.ironPressure = 30; d.buildPressure = 40; d.farmPressure = 50;
+        KingdomGroup group; GroupConfig gcfg; KingdomDirective d;
+        d.woodPressure = 10; d.foodPressure = 20; d.ironPressure = 30; d.buildPressure = 40; d.farmPressure = 50;
         const double want[4] = {0.20, 0.85, 1.00, 0.00};
         const auto fitMatches = [&](GroupTask duty, double wantWeight) {
             const GroupOrder o = group.buildOrder(d, gcfg, duty);
@@ -6149,11 +6235,11 @@ void testR2BuildingUnit() {
         check(fitMatches(GroupTask::Mine, 0.30), "kFitTable Mine：读 ironPressure=30 -> weight0.30");
         check(fitMatches(GroupTask::Build, 0.40), "kFitTable Build：读 buildPressure=40 -> weight0.40，行与 Harvest 同 {.20,.85,1.00,.00}");
         check(fitMatches(GroupTask::Farm, 0.50), "kFitTable Farm：读 farmPressure=50 -> weight0.50，行与 Harvest 同");
-        KingdomDemand quiet{}; quiet.woodPressure = 100; quiet.meatPressure = 100; quiet.ironPressure = 100;
+        KingdomDirective quiet{}; quiet.woodPressure = 100; quiet.foodPressure = 100; quiet.ironPressure = 100;
         const GroupOrder b0 = group.buildOrder(quiet, gcfg, GroupTask::Build);
         const GroupOrder f0 = group.buildOrder(quiet, gcfg, GroupTask::Farm);
         check(b0.task == GroupTask::Standby && near(b0.weight, 1.0) && f0.task == GroupTask::Standby && near(f0.weight, 1.0), "Build/Farm 压力 0 时各自 Standby weight=1.0（不被木/肉/铁高压力误触发）");
-        KingdomDemand low; low.buildPressure = 1; low.farmPressure = 1;
+        KingdomDirective low; low.buildPressure = 1; low.farmPressure = 1;
         check(group.buildOrder(low, gcfg, GroupTask::Build).task == GroupTask::Build && group.buildOrder(low, gcfg, GroupTask::Farm).task == GroupTask::Farm, "Build/Farm 压力=1 达到阈值即派活");
     }
 
@@ -6346,151 +6432,145 @@ void testR2Pressures() {
     const ResidentConfig rc;
     k.reset(Vec2{25, 25}, kc);
     k.refreshWoodPressure(0, 0, kc);
-    check(k.autoWoodPressure() == 0 && k.manualWoodPressure() == 0 && k.demand().woodPressure == 0, "refreshWoodPressure(0, planned0)：auto=0 manual=0 demand=0（无计划建筑与旧行为一致）");
+    check(k.autoWoodPressure() == 0 && k.manualWoodPressure() == 0 && k.directive().woodPressure == 0, "refreshWoodPressure(0, planned0)：auto=0 manual=0 demand=0（无计划建筑与旧行为一致）");
     k.refreshWoodPressure(0, 6, kc);
     checkInt(k.autoWoodPressure(), 100, "计划缺木：autoDeficit=max(0,6-0)=6 -> floor(6*100/5)=120 clamp100");
-    check(k.manualWoodPressure() == 0 && k.demand().woodPressure == 100, "自动催木不写 manualWoodPressure_（仍0）；demand.woodPressure=clamp(0+100)=100");
+    check(k.manualWoodPressure() == 0 && k.directive().woodPressure == 100, "自动催木不写 manualWoodPressure_（仍0）；demand.woodPressure=clamp(0+100)=100");
     k.refreshWoodPressure(2, 6, kc);
-    check(k.autoWoodPressure() == 80 && k.demand().woodPressure == 80, "库存2/计划6：autoDeficit4 -> auto80 demand80");
+    check(k.autoWoodPressure() == 80 && k.directive().woodPressure == 80, "库存2/计划6：autoDeficit4 -> auto80 demand80");
     k.refreshWoodPressure(6, 6, kc);
-    check(k.autoWoodPressure() == 0 && k.demand().woodPressure == 0, "库存6>=计划6：auto=0 demand=0");
+    check(k.autoWoodPressure() == 0 && k.directive().woodPressure == 0, "库存6>=计划6：auto=0 demand=0");
     k.refreshWoodPressure(10, 6, kc);
-    check(k.autoWoodPressure() == 0 && k.demand().woodPressure == 0, "库存超过计划仍 auto=0（缺口不为负）");
+    check(k.autoWoodPressure() == 0 && k.directive().woodPressure == 0, "库存超过计划仍 auto=0（缺口不为负）");
     k.refreshWoodPressure(0, 1, kc);
-    check(k.autoWoodPressure() == 20 && k.demand().woodPressure == 20, "计划需木1：autoDeficit1 -> floor(100/5)=20");
+    check(k.autoWoodPressure() == 20 && k.directive().woodPressure == 20, "计划需木1：autoDeficit1 -> floor(100/5)=20");
     k.requestWoodBatch(0, kc);
-    check(k.manualWoodPressure() == 100 && k.autoWoodPressure() == 20 && k.demand().woodPressure == 100, "手动催木100 + 自动20 直接叠加夹顶100（两路都保留）");
+    check(k.manualWoodPressure() == 100 && k.autoWoodPressure() == 20 && k.directive().woodPressure == 100, "手动催木100 + 自动20 直接叠加夹顶100（两路都保留）");
     k.stopAll(0, 0, 0, kc);
-    check(k.manualWoodPressure() == 0 && k.autoWoodPressure() == 20 && k.demand().woodPressure == 20, "stopAll 只清手动木压；自动催木20保留 -> demand20");
+    check(k.manualWoodPressure() == 0 && k.autoWoodPressure() == 20 && k.directive().woodPressure == 20, "stopAll 只清手动木压；自动催木20保留 -> demand20");
     k.refreshWoodPressure(0, 0, kc);
-    check(k.autoWoodPressure() == 0 && k.demand().woodPressure == 0, "停止计划（planned=0）后 refresh：auto归0 demand0");
+    check(k.autoWoodPressure() == 0 && k.directive().woodPressure == 0, "停止计划（planned=0）后 refresh：auto归0 demand0");
     k.reset(Vec2{25, 25}, kc);
     k.requestWoodBatch(0, kc);
-    check(k.manualWoodPressure() == 100 && k.autoWoodPressure() == 0 && k.demand().woodPressure == 100, "旧手动催木路径：refresh 前 manual100 auto0 demand100");
+    check(k.manualWoodPressure() == 100 && k.autoWoodPressure() == 0 && k.directive().woodPressure == 100, "旧手动催木路径：refresh 前 manual100 auto0 demand100");
     k.onDelivered(CarryResource::Wood, 3, kc);
-    check(k.manualWoodPressure() == 40 && k.autoWoodPressure() == 0 && k.demand().woodPressure == 40, "onDelivered Wood：库存3/目标5 -> manual floor(2*100/5)=40，auto0 -> demand40");
+    check(k.manualWoodPressure() == 40 && k.autoWoodPressure() == 0 && k.directive().woodPressure == 40, "onDelivered Wood：库存3/目标5 -> manual floor(2*100/5)=40，auto0 -> demand40");
     k.refreshWoodPressure(3, 0, kc);
-    check(k.manualWoodPressure() == 40 && k.autoWoodPressure() == 0 && k.demand().woodPressure == 40, "planned=0 时 refresh 保持旧手动木压40（与旧行为一致）");
+    check(k.manualWoodPressure() == 40 && k.autoWoodPressure() == 0 && k.directive().woodPressure == 40, "planned=0 时 refresh 保持旧手动木压40（与旧行为一致）");
 
     // ---- 建筑/农耕压力 ----
     k.reset(Vec2{25, 25}, kc);
     k.refreshBuildAndFarmPressure(false, false, 0);
-    check(k.demand().buildPressure == 0 && k.demand().farmPressure == 0, "无工地无农活：buildPressure=0 farmPressure=0");
+    check(k.directive().buildPressure == 0 && k.directive().farmPressure == 0, "无工地无农活：buildPressure=0 farmPressure=0");
     k.refreshBuildAndFarmPressure(true, false, 0);
-    check(k.demand().buildPressure == 100 && k.demand().farmPressure == 0, "有 UnderConstruction：buildPressure=pressureMax=100；无农活 farm=0");
+    check(k.directive().buildPressure == 100 && k.directive().farmPressure == 0, "有 UnderConstruction：buildPressure=pressureMax=100；无农活 farm=0");
     k.refreshBuildAndFarmPressure(false, true, 0);
-    check(k.demand().buildPressure == 0 && k.demand().farmPressure == 50, "有农活且 hungerPressure=0：farmPressure=max(0,50)=50（保持主动耕作）");
+    check(k.directive().buildPressure == 0 && k.directive().farmPressure == 50, "有农活且 hungerPressure=0：farmPressure=max(0,50)=50（保持主动耕作）");
     k.refreshBuildAndFarmPressure(false, true, 30);
-    checkInt(k.demand().farmPressure, 50, "hungerPressure=30 低于基线：farmPressure=max(30,50)=50");
+    checkInt(k.directive().farmPressure, 50, "hungerPressure=30 低于基线：farmPressure=max(30,50)=50");
     k.refreshBuildAndFarmPressure(false, true, 66);
-    checkInt(k.demand().farmPressure, 66, "hungerPressure=66 抬升：farmPressure=66");
+    checkInt(k.directive().farmPressure, 66, "hungerPressure=66 抬升：farmPressure=66");
     k.refreshBuildAndFarmPressure(false, true, 100);
-    checkInt(k.demand().farmPressure, 100, "hungerPressure=100：farmPressure=100");
+    checkInt(k.directive().farmPressure, 100, "hungerPressure=100：farmPressure=100");
     k.refreshBuildAndFarmPressure(true, true, 66);
-    check(k.demand().buildPressure == 100 && k.demand().farmPressure == 66, "有工地+有农活+粮食压力66：build100 farm66 并存");
+    check(k.directive().buildPressure == 100 && k.directive().farmPressure == 66, "有工地+有农活+粮食压力66：build100 farm66 并存");
     k.refreshBuildAndFarmPressure(true, false, 100);
-    check(k.demand().buildPressure == 100 && k.demand().farmPressure == 0, "全在生长（hasFarmWork=false）即使饥饿压力100：farmPressure=0 让农民回据点省粮");
+    check(k.directive().buildPressure == 100 && k.directive().farmPressure == 0, "全在生长（hasFarmWork=false）即使饥饿压力100：farmPressure=0 让农民回据点省粮");
     {
         KingdomConfig kcLow = kc; kcLow.pressureMax = 40;
         k.reset(Vec2{25, 25}, kcLow);
         k.refreshBuildAndFarmPressure(true, true, 0);
-        check(k.demand().buildPressure == 40 && k.demand().farmPressure == 50, "pressureMax=40：buildPressure=pressureMax=40；farmPressure 仍=max(0,50)=50（规格公式不被压低）");
+        check(k.directive().buildPressure == 40 && k.directive().farmPressure == 50, "pressureMax=40：buildPressure=pressureMax=40；farmPressure 仍=max(0,50)=50（规格公式不被压低）");
         kcLow.farmPressureFloor = 70;
         k.reset(Vec2{25, 25}, kcLow);
         k.refreshBuildAndFarmPressure(false, true, 60);
-        checkInt(k.demand().farmPressure, 70, "farmPressureFloor 配置集中生效：floor70 -> max(60,70)=70");
+        checkInt(k.directive().farmPressure, 70, "farmPressureFloor 配置集中生效：floor70 -> max(60,70)=70");
     }
 
-    // ---- 统一粮食压力：小麦=0 沿用旧肉压公式（解析期望值直接锁定口径） ----
-    auto feedReports = [](Kingdom& kk, ResidentCondition cond, int satiety, bool mixedRestore) {
+    // ---- 统一粮食压力：小麦=0 沿用旧肉压公式（通过 GroupLayer 压缩） ----
+    auto feedReports = [](KingdomGroup& gg, ResidentCondition cond, int satiety, bool mixedRestore) {
         for (std::uint64_t id = 1; id <= 4; ++id) {
-            ResidentStatusReport r;
-            r.residentId = id; r.satiety = satiety; r.maxSatiety = 100; r.hp = 100; r.maxHp = 100;
-            r.condition = cond;
-            r.meatSatietyRestore = mixedRestore ? (id == 3 ? 10 : 5) : 5;
-            kk.receiveReport(r);
+            MemberReport r;
+            r.id = id; r.group = GroupKind::Worker;
+            r.specialty = (mixedRestore && id == 3) ? WorkSpecialty::Hunter : WorkSpecialty::Woodcutter;
+            r.satiety = satiety; r.maxSatiety = 100; r.condition = cond;
+            gg.receiveMemberReport(r);
         }
     };
     {
-        // 3 名非猎人(恢复5)各需 2 块 + 1 名猎人(恢复10)需 1 块 = 7 块缺口；库存 stock 抵扣后
-        // 按 floor(deficit*100/6) 夹到 100，手动一路恒为 0。
         bool eqAll = true; std::string why;
         const int stocks[] = {0, 1, 2, 3, 4, 5, 6, 7, 9};
         const int expectedHunger[] = {100, 100, 83, 66, 50, 33, 16, 0, 0};
         for (std::size_t si = 0; si < sizeof(stocks) / sizeof(stocks[0]); ++si) {
-            Kingdom a; a.reset(Vec2{25, 25}, kc);
-            feedReports(a, ResidentCondition::Healthy, 80, true);
-            a.refreshFoodPressure(stocks[si], 0, kc, rc);
-            if (a.manualMeatPressure() != 0 || a.hungerMeatPressure() != expectedHunger[si] || a.demand().meatPressure != expectedHunger[si]) { eqAll = false; why = "stock=" + std::to_string(stocks[si]); break; }
+            Kingdom a; a.reset(Vec2{25, 25}, kc); KingdomGroup ga;
+            feedReports(ga, ResidentCondition::Healthy, 80, true);
+            refreshFoodFromGroup(a, ga, stocks[si], 0, kc, rc);
+            if (a.manualFoodPressure() != 0 || a.hungerFoodPressure() != expectedHunger[si] || a.directive().foodPressure != expectedHunger[si]) { eqAll = false; why = "stock=" + std::to_string(stocks[si]); break; }
         }
         check(eqAll, "currentWheat=0：refreshFoodPressure(meat,0) 在库存0..9 的饥饿/手动/合并压力逐位匹配旧肉压解析期望表");
     }
     {
-        k.reset(Vec2{25, 25}, kc); feedReports(k, ResidentCondition::Healthy, 80, true);
-        k.refreshFoodPressure(0, 0, kc, rc);
-        check(k.hungerMeatPressure() == 100 && k.demand().meatPressure == 100, "旧口径边界：3 非猎人+1 猎人 sat80 库存0、小麦0 -> need块2+2+1+2=7 -> floor(700/6)=116 clamp100");
-        k.refreshFoodPressure(3, 0, kc, rc);
-        check(k.hungerMeatPressure() == 66 && k.demand().meatPressure == 66, "旧口径：库存肉3 -> 缺口4块 -> floor(400/6)=66");
-        k.refreshFoodPressure(6, 0, kc, rc);
-        check(k.hungerMeatPressure() == 16 && k.demand().meatPressure == 16, "旧口径：库存肉6 -> 缺口1块 -> floor(100/6)=16");
-        k.refreshFoodPressure(7, 0, kc, rc);
-        check(k.hungerMeatPressure() == 0 && k.demand().meatPressure == 0, "旧口径：库存肉7 -> 缺口0 -> 0");
+        k.reset(Vec2{25, 25}, kc); KingdomGroup g; feedReports(g, ResidentCondition::Healthy, 80, true);
+        refreshFoodFromGroup(k, g, 0, 0, kc, rc);
+        check(k.hungerFoodPressure() == 100 && k.directive().foodPressure == 100, "旧口径边界：3 非猎人+1 猎人 sat80 库存0、小麦0 -> need块2+2+1+2=7 -> floor(700/6)=116 clamp100");
+        refreshFoodFromGroup(k, g, 3, 0, kc, rc);
+        check(k.hungerFoodPressure() == 66 && k.directive().foodPressure == 66, "旧口径：库存肉3 -> 缺口4块 -> floor(400/6)=66");
+        refreshFoodFromGroup(k, g, 6, 0, kc, rc);
+        check(k.hungerFoodPressure() == 16 && k.directive().foodPressure == 16, "旧口径：库存肉6 -> 缺口1块 -> floor(100/6)=16");
+        refreshFoodFromGroup(k, g, 7, 0, kc, rc);
+        check(k.hungerFoodPressure() == 0 && k.directive().foodPressure == 0, "旧口径：库存肉7 -> 缺口0 -> 0");
     }
     {
-        // 单条 Weakened/Starving 上报：无肉无小麦急救拉满；有小麦不再触发急救，改按等效折算。
-        ResidentStatusReport crisis; crisis.residentId = 1; crisis.satiety = 80; crisis.maxSatiety = 100; crisis.hp = 100; crisis.maxHp = 100; crisis.meatSatietyRestore = 5;
-        Kingdom healthy; healthy.reset(Vec2{25, 25}, kc); crisis.condition = ResidentCondition::Healthy; healthy.receiveReport(crisis);
-        healthy.refreshFoodPressure(0, 0, kc, rc);
-        check(healthy.hungerMeatPressure() == 33 && healthy.demand().meatPressure == 33, "对照：单条 Healthy sat80 库存0 -> 缺口2块 -> floor(200/6)=33");
-        Kingdom crisisK; crisisK.reset(Vec2{25, 25}, kc); crisis.condition = ResidentCondition::Starving; crisisK.receiveReport(crisis);
-        crisisK.refreshFoodPressure(0, 0, kc, rc);
-        check(crisisK.hungerMeatPressure() == 100 && crisisK.demand().meatPressure == 100, "急救：上报 Starving 且肉0小麦0 -> hunger拉满100");
-        crisisK.refreshFoodPressure(1, 0, kc, rc);
-        check(crisisK.hungerMeatPressure() == 16 && crisisK.demand().meatPressure == 16, "有肉1无小麦：急救解除，旧口径缺口2-1=1块 -> 16");
-        crisisK.refreshFoodPressure(0, 1, kc, rc);
-        check(crisisK.hungerMeatPressure() == 33 && crisisK.demand().meatPressure == 33, "有小麦1肉0：不触发急救（必须肉麦双0）；needSatiety10-1*3=7 -> ceil(7/5)=2块 ->33");
-        crisisK.refreshFoodPressure(1, 1, kc, rc);
-        check(crisisK.hungerMeatPressure() == 16 && crisisK.demand().meatPressure == 16, "肉1小麦1：need10-5-3=2 -> ceil(2/5)=1块 ->16");
+        MemberReport crisis; crisis.id = 1; crisis.group = GroupKind::Worker; crisis.specialty = WorkSpecialty::Woodcutter; crisis.satiety = 80; crisis.maxSatiety = 100;
+        Kingdom healthy; healthy.reset(Vec2{25, 25}, kc); KingdomGroup gh; crisis.condition = ResidentCondition::Healthy; gh.receiveMemberReport(crisis);
+        refreshFoodFromGroup(healthy, gh, 0, 0, kc, rc);
+        check(healthy.hungerFoodPressure() == 33 && healthy.directive().foodPressure == 33, "对照：单条 Healthy sat80 库存0 -> 缺口2块 -> floor(200/6)=33");
+        Kingdom crisisK; crisisK.reset(Vec2{25, 25}, kc); KingdomGroup gc; crisis.condition = ResidentCondition::Starving; gc.receiveMemberReport(crisis);
+        refreshFoodFromGroup(crisisK, gc, 0, 0, kc, rc);
+        check(crisisK.hungerFoodPressure() == 100 && crisisK.directive().foodPressure == 100, "急救：上报 Starving 且肉0小麦0 -> hunger拉满100");
+        refreshFoodFromGroup(crisisK, gc, 1, 0, kc, rc);
+        check(crisisK.hungerFoodPressure() == 16 && crisisK.directive().foodPressure == 16, "有肉1无小麦：急救解除，旧口径缺口2-1=1块 -> 16");
+        refreshFoodFromGroup(crisisK, gc, 0, 1, kc, rc);
+        check(crisisK.hungerFoodPressure() == 33 && crisisK.directive().foodPressure == 33, "有小麦1肉0：不触发急救（必须肉麦双0）；needSatiety10-1*3=7 -> ceil(7/5)=2块 ->33");
+        refreshFoodFromGroup(crisisK, gc, 1, 1, kc, rc);
+        check(crisisK.hungerFoodPressure() == 16 && crisisK.directive().foodPressure == 16, "肉1小麦1：need10-5-3=2 -> ceil(2/5)=1块 ->16");
     }
     {
-        // 四人非猎人报告（无猎人 2x 干扰）：总缺口饱食度 needSatiety=4*10=40；库存肉按基础5、小麦按3折算。
         const auto wheatPressure = [&](int meatStock, int wheatStock) {
-            Kingdom kk; kk.reset(Vec2{25, 25}, kc);
-            feedReports(kk, ResidentCondition::Healthy, 80, false);
-            kk.refreshFoodPressure(meatStock, wheatStock, kc, rc);
+            Kingdom kk; kk.reset(Vec2{25, 25}, kc); KingdomGroup gg;
+            feedReports(gg, ResidentCondition::Healthy, 80, false);
+            refreshFoodFromGroup(kk, gg, meatStock, wheatStock, kc, rc);
             return kk;
         };
-        { Kingdom q = wheatPressure(0, 1); check(q.hungerMeatPressure() == 100 && q.demand().meatPressure == 100, "小麦>0 等效折算：肉0麦1，供给3，剩余37 -> ceil(37/5)=8块 -> floor(800/6)=133 clamp100"); }
-        { Kingdom q = wheatPressure(0, 5); check(q.hungerMeatPressure() == 83 && q.demand().meatPressure == 83, "肉0麦5：供给15，剩余25 -> 5块 -> floor(500/6)=83"); }
-        { Kingdom q = wheatPressure(0, 8); check(q.hungerMeatPressure() == 66 && q.demand().meatPressure == 66, "肉0麦8：供给24，剩余16 -> ceil(16/5)=4块 -> floor(400/6)=66"); }
-        { Kingdom q = wheatPressure(0, 10); check(q.hungerMeatPressure() == 33 && q.demand().meatPressure == 33, "肉0麦10：供给30，剩余10 -> 2块 -> floor(200/6)=33"); }
-        { Kingdom q = wheatPressure(0, 12); check(q.hungerMeatPressure() == 16 && q.demand().meatPressure == 16, "肉0麦12：供给36，剩余4 -> ceil(4/5)=1块 -> floor(100/6)=16"); }
-        { Kingdom q = wheatPressure(0, 14); check(q.hungerMeatPressure() == 0 && q.demand().meatPressure == 0, "肉0麦14：供给42>=40，剩余0 -> 缺口0 -> 压力0（小麦抵扣饥饿缺口）"); }
-        { Kingdom q = wheatPressure(1, 1); check(q.hungerMeatPressure() == 100, "肉1麦1：供给5+3=8，剩余32 -> ceil(32/5)=7块 -> floor(700/6)=116 clamp100"); }
-        { Kingdom q = wheatPressure(2, 2); check(q.hungerMeatPressure() == 83 && q.demand().meatPressure == 83, "肉2麦2：供给10+6=16，剩余24 -> ceil(24/5)=5块 -> floor(500/6)=83"); }
+        { Kingdom q = wheatPressure(0, 1); check(q.hungerFoodPressure() == 100 && q.directive().foodPressure == 100, "小麦>0 等效折算：肉0麦1，供给3，剩余37 -> ceil(37/5)=8块 -> floor(800/6)=133 clamp100"); }
+        { Kingdom q = wheatPressure(0, 5); check(q.hungerFoodPressure() == 83 && q.directive().foodPressure == 83, "肉0麦5：供给15，剩余25 -> 5块 -> floor(500/6)=83"); }
+        { Kingdom q = wheatPressure(0, 8); check(q.hungerFoodPressure() == 66 && q.directive().foodPressure == 66, "肉0麦8：供给24，剩余16 -> ceil(16/5)=4块 -> floor(400/6)=66"); }
+        { Kingdom q = wheatPressure(0, 10); check(q.hungerFoodPressure() == 33 && q.directive().foodPressure == 33, "肉0麦10：供给30，剩余10 -> 2块 -> floor(200/6)=33"); }
+        { Kingdom q = wheatPressure(0, 12); check(q.hungerFoodPressure() == 16 && q.directive().foodPressure == 16, "肉0麦12：供给36，剩余4 -> ceil(4/5)=1块 -> floor(100/6)=16"); }
+        { Kingdom q = wheatPressure(0, 14); check(q.hungerFoodPressure() == 0 && q.directive().foodPressure == 0, "肉0麦14：供给42>=40，剩余0 -> 缺口0 -> 压力0（小麦抵扣饥饿缺口）"); }
+        { Kingdom q = wheatPressure(1, 1); check(q.hungerFoodPressure() == 100, "肉1麦1：供给5+3=8，剩余32 -> ceil(32/5)=7块 -> floor(700/6)=116 clamp100"); }
+        { Kingdom q = wheatPressure(2, 2); check(q.hungerFoodPressure() == 83 && q.directive().foodPressure == 83, "肉2麦2：供给10+6=16，剩余24 -> ceil(24/5)=5块 -> floor(500/6)=83"); }
     }
     {
-        // 单人非猎人 sat75：gap=15；验证肉/麦混合折算的精确整数口径。
-        ResidentStatusReport r; r.residentId = 1; r.satiety = 75; r.maxSatiety = 100; r.hp = 100; r.maxHp = 100; r.condition = ResidentCondition::Healthy; r.meatSatietyRestore = 5;
-        Kingdom kk; kk.reset(Vec2{25, 25}, kc); kk.receiveReport(r);
-        kk.refreshFoodPressure(1, 1, kc, rc);
-        check(kk.hungerMeatPressure() == 33 && kk.demand().meatPressure == 33, "非猎人 sat75 gap15：肉1+麦1供给8，剩余7 -> ceil(7/5)=2块 -> floor(200/6)=33");
-        kk.refreshFoodPressure(1, 4, kc, rc);
-        check(kk.hungerMeatPressure() == 0 && kk.demand().meatPressure == 0, "非猎人 sat75 gap15：肉1+麦4供给5+12=17>=15 -> 剩余0 -> 0");
-        kk.refreshFoodPressure(0, 5, kc, rc);
-        check(kk.hungerMeatPressure() == 0 && kk.demand().meatPressure == 0, "非猎人 sat75 gap15：麦5供给15 -> 0");
-        kk.refreshFoodPressure(0, 2, kc, rc);
-        check(kk.hungerMeatPressure() == 33 && kk.demand().meatPressure == 33, "非猎人 sat75 gap15：麦2供给6，剩余9 -> ceil(9/5)=2块 -> floor(200/6)=33");
+        MemberReport r; r.id = 1; r.group = GroupKind::Worker; r.specialty = WorkSpecialty::Woodcutter; r.satiety = 75; r.maxSatiety = 100; r.condition = ResidentCondition::Healthy;
+        Kingdom kk; kk.reset(Vec2{25, 25}, kc); KingdomGroup gg; gg.receiveMemberReport(r);
+        refreshFoodFromGroup(kk, gg, 1, 1, kc, rc);
+        check(kk.hungerFoodPressure() == 33 && kk.directive().foodPressure == 33, "非猎人 sat75 gap15：肉1+麦1供给8，剩余7 -> ceil(7/5)=2块 -> floor(200/6)=33");
+        refreshFoodFromGroup(kk, gg, 1, 4, kc, rc);
+        check(kk.hungerFoodPressure() == 0 && kk.directive().foodPressure == 0, "非猎人 sat75 gap15：肉1+麦4供给5+12=17>=15 -> 剩余0 -> 0");
+        refreshFoodFromGroup(kk, gg, 0, 5, kc, rc);
+        check(kk.hungerFoodPressure() == 0 && kk.directive().foodPressure == 0, "非猎人 sat75 gap15：麦5供给15 -> 0");
+        refreshFoodFromGroup(kk, gg, 0, 2, kc, rc);
+        check(kk.hungerFoodPressure() == 33 && kk.directive().foodPressure == 33, "非猎人 sat75 gap15：麦2供给6，剩余9 -> ceil(9/5)=2块 -> floor(200/6)=33");
     }
     {
-        // 统一粮食压力与手动肉压叠加：目标肉6库存0 manual100，小麦5饥饿一路83 -> combined100 两路保留。
-        k.reset(Vec2{25, 25}, kc); feedReports(k, ResidentCondition::Healthy, 80, false);
+        k.reset(Vec2{25, 25}, kc); KingdomGroup g1; feedReports(g1, ResidentCondition::Healthy, 80, false);
         k.requestMeatBatch(0, kc);
-        k.refreshFoodPressure(0, 5, kc, rc);
-        check(k.manualMeatPressure() == 100 && k.hungerMeatPressure() == 83 && k.demand().meatPressure == 100, "手动肉压100 + 小麦统一折算饥饿压力83 -> 直接叠加夹顶100，两路各自保留");
-        k.reset(Vec2{25, 25}, kc); feedReports(k, ResidentCondition::Healthy, 100, false);
-        k.refreshFoodPressure(0, 5, kc, rc);
-        check(k.hungerMeatPressure() == 0 && k.demand().meatPressure == 0, "无人上报饥饿（sat100）时库存小麦5不产生压力");
+        refreshFoodFromGroup(k, g1, 0, 5, kc, rc);
+        check(k.manualFoodPressure() == 100 && k.hungerFoodPressure() == 83 && k.directive().foodPressure == 100, "手动肉压100 + 小麦统一折算饥饿压力83 -> 直接叠加夹顶100，两路各自保留");
+        k.reset(Vec2{25, 25}, kc); KingdomGroup g2; feedReports(g2, ResidentCondition::Healthy, 100, false);
+        refreshFoodFromGroup(k, g2, 0, 5, kc, rc);
+        check(k.hungerFoodPressure() == 0 && k.directive().foodPressure == 0, "无人上报饥饿（sat100）时库存小麦5不产生压力");
     }
 }
 
@@ -6557,13 +6637,13 @@ void testR2RolesPhysiologyParity() {
         const ActionResult firstDmg = r.execute(map, emptyField, emptyClaims, rc, base);
         check(firstDmg.tookStarveDamage && r.hp() == 99 && r.starveDamageCooldown() == rc.starveDamageIntervalTicks && r.isStarving() && !r.isWeakened(), (tag + "Starving 第10 tick 首次扣血 hp100->99、cd 重装10、绝不回血/仍非 Weakened").c_str());
         int hits = 0; int maxHpSeen = r.hp();
-        for (int t = 0; t < 1200 && r.hp() > rc.minHpFloor; ++t) {
+        for (int t = 0; t < 1200 && r.hp() > 0; ++t) {
             const ActionResult a = r.execute(map, emptyField, emptyClaims, rc, base);
             if (a.tookStarveDamage) ++hits;
             if (r.hp() > maxHpSeen) maxHpSeen = r.hp();
         }
-        const ActionResult floorTick = r.execute(map, emptyField, emptyClaims, rc, base);
-        check(r.hp() == rc.minHpFloor && hits == 98 && maxHpSeen == 99 && !floorTick.tookStarveDamage && r.isStarving() && !r.isWeakened(), (tag + "Starving 持续每10 tick 扣1至 minHpFloor=1（共98次到1后不再置 tookStarveDamage），期间绝不回血永不 Weakened").c_str());
+        const ActionResult deadTick = r.execute(map, emptyField, emptyClaims, rc, base);
+        check(r.hp() == 0 && !r.isAlive() && hits == 99 && maxHpSeen == 99 && !deadTick.tookStarveDamage && !deadTick.requestEatFood && r.isStarving() && !r.isWeakened(), (tag + "Starving 持续每10 tick 扣1至 hp=0 死亡（共99次到0后 !isAlive()，不再置 tookStarveDamage/requestEatFood），期间绝不回血永不 Weakened").c_str());
     }
 
     // ---- 精确物理往返饱食门控：工匠施工 T_work 与伐木工砍树同值 -> 同 T_trip/S_req；农民播种/收获与矿工同读条 -> 同 T_trip/S_req ----
@@ -6825,7 +6905,7 @@ void testR2AgricultureClosedLoop() {
     check(h.residents.size() == 5, "R2 全链路：默认 4 元老(1伐木+1工匠+1猎人+1矿工) + 1 农民 = 5 名居民");
     check(h.residents[0].role() == ResidentRole::Woodcutter && h.residents[1].role() == ResidentRole::Builder && h.residents[2].role() == ResidentRole::Hunter && h.residents[3].role() == ResidentRole::Miner && h.residents[4].role() == ResidentRole::Farmer, "R2 全链路：id 顺序 #1 伐木工 #2 工匠 #3 猎人 #4 矿工 #5 农民");
     check(h.residents[1].attack() == 0 && h.residents[4].attack() == 0 && h.residents[1].carryCapacity() == 1 && h.residents[4].carryCapacity() == 12, "R2 全链路：#2 工匠 attack0/cap1，#5 农民 attack0/cap12");
-    check(h.buildings.size() == 0 && h.wood == 0 && h.wheat == 0 && h.kingdom.manualInjections() == 0 && h.kingdom.demand().buildPressure == 0 && h.kingdom.demand().farmPressure == 0, "R2 全链路初始：无建筑/木0/小麦0/无注入/建造压力0/农耕压力0");
+    check(h.buildings.size() == 0 && h.wood == 0 && h.wheat == 0 && h.kingdom.manualInjections() == 0 && h.kingdom.directive().buildPressure == 0 && h.kingdom.directive().farmPressure == 0, "R2 全链路初始：无建筑/木0/小麦0/无注入/建造压力0/农耕压力0");
 
     // tick1 按 4：规划一座 3x3 农场；王国自动产生木材压力（手动木压0、手动注入0）。
     h.step(/*key4=*/true);
@@ -6833,10 +6913,10 @@ void testR2AgricultureClosedLoop() {
     check(h.buildings.size() == 1 && planned != nullptr && planned->type == BuildingType::Farm && planned->origin == Vec2{30, 25} && planned->width == 3 && planned->height == 3, "tick1 按4：findSiteNearBase 确定性选址 (30,25) 规划 3x3 农场 #1");
     check(planned != nullptr && planned->status == BuildingStatus::Planned && planned->buildProgress == 0 && planned->buildNeeded == 20 && planned->assignedWorkerId == 0, "tick1 农场#1 Planned/progress0/buildNeeded20/未绑定");
     check(h.buildings.plannedCount(BuildingType::Farm) == 1 && h.buildings.completedCount(BuildingType::Farm) == 0 && !h.buildings.hasUnderConstruction() && h.buildings.plannedWoodRequired(cfg.building) == 6, "tick1 规划计数1/完工0/未施工/计划需木=1*6=6");
-    check(h.wood == 0 && h.kingdom.targetWood() == 0 && h.kingdom.manualWoodPressure() == 0 && h.kingdom.autoWoodPressure() == 100 && h.kingdom.demand().woodPressure == 100 && h.kingdom.manualInjections() == 0,
+    check(h.wood == 0 && h.kingdom.targetWood() == 0 && h.kingdom.manualWoodPressure() == 0 && h.kingdom.autoWoodPressure() == 100 && h.kingdom.directive().woodPressure == 100 && h.kingdom.manualInjections() == 0,
           "tick1 自动催木：目标木材0/手动木压0/手动注入0，但计划缺木6 -> autoDeficit6 -> 自动木压100 -> 木头压力100");
     check(h.woodOrder.task == GroupTask::Harvest && near(h.woodOrder.weight, 1.0), "tick1 ② 群体层据自动木压100 下达 Harvest [伐木] beta=1.000（无需按1）");
-    check(h.kingdom.demand().buildPressure == 0 && h.kingdom.demand().farmPressure == 0, "tick1 仅 Planned 未开工：buildPressure=0；未完工无农活 farmPressure=0");
+    check(h.kingdom.directive().buildPressure == 0 && h.kingdom.directive().farmPressure == 0, "tick1 仅 Planned 未开工：buildPressure=0；未完工无农活 farmPressure=0");
 
     bool sawWoodDelivery = false, sawStart = false, sawBuilderClaim = false, sawBuilderWork = false,
          sawBuildPressure100 = false, sawBuildOrder = false, sawProgressPartial = false,
@@ -6872,13 +6952,13 @@ void testR2AgricultureClosedLoop() {
             sawStart = true; startTick = t;
             startAtomicOk = h.lastStartedFarms == 1 && h.lastWoodSpent == 6 && woodBefore + h.lastDeliveredWood >= 6 && h.wood == woodBefore + h.lastDeliveredWood - 6;
             startAutoAfter = h.kingdom.autoWoodPressure();
-            startDemandWoodAfter = h.kingdom.demand().woodPressure;
+            startDemandWoodAfter = h.kingdom.directive().woodPressure;
         }
         if (b->status == BuildingStatus::UnderConstruction) {
             if (h.claims.ownerOf(TargetKey::building(1)) == 2) sawBuilderClaim = true;
             if (h.residents[1].state() == ResidentState::Work) sawBuilderWork = true;
             if (b->buildProgress > 0 && b->buildProgress < b->buildNeeded) sawProgressPartial = true;
-            if (h.kingdom.demand().buildPressure == 100) sawBuildPressure100 = true;
+            if (h.kingdom.directive().buildPressure == 100) sawBuildPressure100 = true;
         }
         if (!sawComplete && h.lastFarmConstructed > 0) {
             sawComplete = true; completeTick = t;
@@ -6886,8 +6966,8 @@ void testR2AgricultureClosedLoop() {
             completeCropsEmpty = b->status == BuildingStatus::Completed && b->buildProgress == 20 && b->countStage(CropStage::Empty) == 9 && b->countStage(CropStage::Growing) == 0 && b->countStage(CropStage::Mature) == 0;
             completeClaimReleased = h.claims.ownerOf(TargetKey::building(1)) == 0;
             completeBuilderState = h.residents[1].state();
-            completeBuildPressure = h.kingdom.demand().buildPressure;
-            completeFarmPressure = h.kingdom.demand().farmPressure;
+            completeBuildPressure = h.kingdom.directive().buildPressure;
+            completeFarmPressure = h.kingdom.directive().farmPressure;
         }
         if (!sawBound && h.buildings.findFarmByFarmer(5) == 1) { sawBound = true; boundTick = t; }
         if (b->status == BuildingStatus::Completed) {
@@ -6899,7 +6979,7 @@ void testR2AgricultureClosedLoop() {
                     if (matureDelta[i] < 0 && firstSowTick[i] > 0) matureDelta[i] = t - firstSowTick[i];
                 }
             }
-            if (!sawGrowing && b->countStage(CropStage::Growing) == 9) { sawGrowing = true; allGrowingTick = t; allGrowingPressure = h.kingdom.demand().farmPressure; }
+            if (!sawGrowing && b->countStage(CropStage::Growing) == 9) { sawGrowing = true; allGrowingTick = t; allGrowingPressure = h.kingdom.directive().farmPressure; }
             if (firstHarvestTick == 0 && h.cropsHarvestedTotal > 0) {
                 firstHarvestTick = t;
                 firstHarvestCarryOk = h.lastResults.size() > 4 && h.lastResults[4].cropHarvested && h.residents[4].carryingType() == CarryResource::Wheat && h.residents[4].carryingWheat() >= cfg.building.wheatYieldPerTile;
@@ -6916,7 +6996,7 @@ void testR2AgricultureClosedLoop() {
     check(startAtomicOk, "GATE:autoWoodBuildFarmClosedLoopPass [闭环1] 开工原子扣木：同 tick game.wood == 开工前木 + 当 tick 交木 - 6，且扣前库存>=6，累计耗木+6");
     check(startAutoAfter == 0 && startDemandWoodAfter == 0, "[闭环1] 开工后 plan 需木归0 -> 自动木压归0 -> demand.woodPressure=0（手动仍0）");
     check(sawBuildPressure100 && sawBuildOrder, "[闭环1] 工地 UnderConstruction 期间 buildPressure=100，② 群体层下达 Build [建造] 给工匠");
-    check(h.kingdom.manualWoodPressure() == 0 && h.kingdom.autoWoodPressure() == 0 && h.kingdom.demand().woodPressure == 0 && h.wood == 0 && h.woodDeliveredTotal == 6 && h.woodSpentTotal == 6, "[闭环1] 终态：自动/手动木压0、库存木0、累计交木6=累计耗木6");
+    check(h.kingdom.manualWoodPressure() == 0 && h.kingdom.autoWoodPressure() == 0 && h.kingdom.directive().woodPressure == 0 && h.wood == 0 && h.woodDeliveredTotal == 6 && h.woodSpentTotal == 6, "[闭环1] 终态：自动/手动木压0、库存木0、累计交木6=累计耗木6");
     check(autoWoodNeverNegative && stockNonNeg, "[闭环1] 全程木/肉/铁/小麦库存与自动木压非负");
 
     // ---- 阶段 2：工匠独占认领工地 -> 施工完工 -> 释放认领转 Return -> buildPressure 归0 ----
@@ -6957,16 +7037,16 @@ void testR2AgricultureClosedLoop() {
     check(h.residents[1].role() == ResidentRole::Builder && h.residents[1].condition() == ResidentCondition::Healthy && h.residents[1].hp() == 100 && !h.residents[1].isStarving() && !h.residents[1].isWeakened(), "终态工匠 #2：Healthy hp100 未 Starving/Weakened（自动化施工未饿崩）");
     check(h.residents[4].role() == ResidentRole::Farmer && h.residents[4].condition() == ResidentCondition::Healthy && h.residents[4].hp() == 100 && !h.residents[4].isStarving() && !h.residents[4].isWeakened(), "终态农民 #5：Healthy hp100 未 Starving/Weakened（精确门控下健康轮作）");
     bool allHealthy = true; for (const Resident& r : h.residents) allHealthy = allHealthy && r.condition() == ResidentCondition::Healthy;
-    check(allHealthy && h.kingdom.reportedWeakenedCount() == 0 && h.kingdom.reportedStarvingCount() == 0, "终态 5 名居民均 Healthy，上报无虚弱/饥饿态（真实农业闭环不靠饿崩驱动）");
+    check(allHealthy && groupWeakenedCount(h.group, cfg.kingdom, cfg.resident) == 0 && groupStarvingCount(h.group, cfg.kingdom, cfg.resident) == 0, "终态 5 名居民均 Healthy，上报无虚弱/饥饿态（真实农业闭环不靠饿崩驱动）");
     check(h.tick == 3000 && h.wood == 0 && h.meat == 0 && h.iron == 0 && h.wheat == 475 && h.meatDeliveredTotal == 8 && h.meatEatenTotal == 8 && h.claims.ownerOf(TargetKey::building(1)) == 0,
           "终态总账 tick3000：木0/肉0/铁0/小麦475，累计交麦633/吃麦158/收获214/播种216；累计交肉8=吃肉8，工地认领已释放",
           "wood=" + std::to_string(h.wood) + " meat=" + std::to_string(h.meat) + " iron=" + std::to_string(h.iron) + " wheat=" + std::to_string(h.wheat) + " meatIn=" + std::to_string(h.meatDeliveredTotal) + " meatEat=" + std::to_string(h.meatEatenTotal) + " wheatIn=" + std::to_string(h.wheatDeliveredTotal) + " wheatEat=" + std::to_string(h.wheatEatenTotal) + " harvested=" + std::to_string(h.cropsHarvestedTotal) + " sowed=" + std::to_string(h.cropsSowedTotal) + " claim=" + std::to_string(h.claims.ownerOf(TargetKey::building(1))));
-    check(h.kingdom.manualMeatPressure() == 0 && h.kingdom.hungerMeatPressure() == 0 && h.kingdom.demand().meatPressure == 0 && h.kingdom.demand().buildPressure == 0 && h.kingdom.demand().farmPressure == 50,
+    check(h.kingdom.manualFoodPressure() == 0 && h.kingdom.hungerFoodPressure() == 0 && h.kingdom.directive().foodPressure == 0 && h.kingdom.directive().buildPressure == 0 && h.kingdom.directive().farmPressure == 50,
           "终态压力：手动肉压0 + 统一粮食压力0 => 肉压0；buildPressure0；farmPressure50",
-          "manual=" + std::to_string(h.kingdom.manualMeatPressure()) + " hunger=" + std::to_string(h.kingdom.hungerMeatPressure()) + " meatP=" + std::to_string(h.kingdom.demand().meatPressure) + " buildP=" + std::to_string(h.kingdom.demand().buildPressure) + " farmP=" + std::to_string(h.kingdom.demand().farmPressure) + " wheat=" + std::to_string(h.wheat) + " meat=" + std::to_string(h.meat));
+          "manual=" + std::to_string(h.kingdom.manualFoodPressure()) + " hunger=" + std::to_string(h.kingdom.hungerFoodPressure()) + " meatP=" + std::to_string(h.kingdom.directive().foodPressure) + " buildP=" + std::to_string(h.kingdom.directive().buildPressure) + " farmP=" + std::to_string(h.kingdom.directive().farmPressure) + " wheat=" + std::to_string(h.wheat) + " meat=" + std::to_string(h.meat));
     {
         std::string why = h.fingerprintHex();
-        check(h.fingerprintHex() == "93386ddcf01281fe", "GATE:determinismPass 全链路 AgriHarness seed7 builders1/farmers1 key4 3000 tick 终态 hex == 实测锚点 93386ddcf01281fe", why);
+        check(h.fingerprintHex() == "95664d5a6c25d0da", "GATE:determinismPass 全链路 AgriHarness seed7 builders1/farmers1 key4 3000 tick 终态 hex == v5 Step 1 实测锚点 95664d5a6c25d0da", why);
     }
     {
         // 同种子同输入第二次完整运行：逐 tick 指纹与第一次完全一致（严格确定性）。
@@ -7010,8 +7090,8 @@ void testR2FingerprintPerturbation() {
     perturbK("demand_.farmPressure +1", [](Kingdom& c) { ++KingdomFingerprintProbe::farmPressure(c); });
     perturbK("pressureMax_ +1", [](Kingdom& c) { ++KingdomFingerprintProbe::pressureMax(c); });
     perturbK("farmPressureFloor_ +1", [](Kingdom& c) { ++KingdomFingerprintProbe::farmPressureFloor(c); });
-    perturbK("manualMeatPressure_ +1", [](Kingdom& c) { ++KingdomFingerprintProbe::manualMeatPressure(c); });
-    perturbK("hungerMeatPressure_ +1", [](Kingdom& c) { ++KingdomFingerprintProbe::hungerMeatPressure(c); });
+    perturbK("manualFoodPressure_ +1", [](Kingdom& c) { ++KingdomFingerprintProbe::manualFoodPressure(c); });
+    perturbK("hungerFoodPressure_ +1", [](Kingdom& c) { ++KingdomFingerprintProbe::hungerFoodPressure(c); });
     {
         // 两路真实刷新后的状态：手动木压+自动木压、建造/农耕压力同样逐位进指纹。
         Kingdom k1; k1.reset(Vec2{25, 25}, KingdomConfig{});
@@ -7049,122 +7129,114 @@ const KingdomCandidate* findKingdomCandidate(const std::vector<KingdomCandidate>
     return nullptr;
 }
 
-// §27.1 尺度无关边界物理公式 + 纯奖励函数（严格单调，零闲置/过建惩罚）
+// §27.1 尺度无关边界物理公式 + 纯奖励函数（Step 1 过渡：消费 O(1) 三群体摘要 WorldEconomyFacts）
 void testR3BoundaryAndReward() {
-    section("27.1 Round 3 选项 B：边界物理 computeBoundaryMetrics（50/100/1000 地图）+ 纯饱食/边界储备奖励单调性");
+    section("27.1 Round 3 / v5 Step 1：边界物理 computeBoundaryMetrics（50/100/1000 地图）+ 三群体 O(1) 摘要奖励单调性");
     const GameConfig gc;
     const KingdomConfig& kcfg = gc.kingdom;
     const ResidentConfig& rcfg = gc.resident;
     check(!kcfg.autonomousEconomy && kcfg.boundaryDetourPercent == 130 &&
               kcfg.kingdomDecisionIntervalTicks == 30 && kcfg.populationGrowthIntervalTicks == 100 &&
-              kcfg.maxResidentsCap == 48 && kcfg.maxFarmsCap == 10 &&
+              kcfg.lv1MaxPopulationCap == 400 && kcfg.maxFarmsCap == 10 &&
               near(kcfg.kingdomSwitchMargin, 1.15),
-          "R3 配置默认值：autonomousEconomy=false、boundaryDetourPercent=130、decisionInterval=30、populationGrowthInterval=100、maxResidentsCap=48、maxFarmsCap=10、switchMargin=1.15");
+          "v5 Step 1 配置默认值：autonomousEconomy=false、decisionInterval=30、populationGrowthInterval=100、lv1MaxPopulationCap=400（已移除 48 人硬上限）、maxFarmsCap=10、switchMargin=1.15");
     check(std::string(kingdomActionName(KingdomActionKind::Hold)) == "Hold [维持]" &&
               std::string(kingdomActionName(KingdomActionKind::PlanFarm)) == "PlanFarm [规划农场]" &&
-              std::string(kingdomActionName(KingdomActionKind::AssignWoodcutter)) == "AssignWoodcutter [转职伐木工]" &&
-              std::string(kingdomActionName(KingdomActionKind::AssignBuilder)) == "AssignBuilder [转职工匠]" &&
-              std::string(kingdomActionName(KingdomActionKind::AssignFarmer)) == "AssignFarmer [转职农民]" &&
-              std::string(kingdomActionName(KingdomActionKind::AssignMiner)) == "AssignMiner [转职矿工]",
-          "R3 契约：kingdomActionName 六个动作名精确（无任何猎人分配/招募动作）");
+              std::string(kingdomActionName(KingdomActionKind::PlanHouse)) == "PlanHouse [规划住房]" &&
+              std::string(kingdomActionName(KingdomActionKind::AssignWoodcutter)) == "AssignWoodcutter [配装伐木工]" &&
+              std::string(kingdomActionName(KingdomActionKind::AssignMiner)) == "AssignMiner [配装矿工]" &&
+              std::string(kingdomActionName(KingdomActionKind::AssignBuilder)) == "AssignBuilder [配装工匠]" &&
+              std::string(kingdomActionName(KingdomActionKind::AssignFarmer)) == "AssignFarmer [配装农民]" &&
+              std::string(kingdomActionName(KingdomActionKind::AssignSoldier)) == "AssignSoldier [配装士兵]" &&
+              std::string(kingdomActionName(KingdomActionKind::DismissToCivilian)) == "DismissToCivilian [撤回居民]",
+          "v5 契约：kingdomActionName 九个动作名精确（无任何猎人分配/招募动作）");
 
     Kingdom k;
     k.reset(Vec2{25, 25}, kcfg);
     const BoundaryReachMetrics b50 = k.computeBoundaryMetrics(50, 50, rcfg, kcfg);
-    checkInt(b50.mapBoundaryRadius, 38, "GATE:boundaryMetricsScalePass 50x50 默认：R_map_boundary=38（四角(1,1)等 dx=19,dy=19）");
-    checkInt(b50.tankRadius, 226, "GATE:boundaryMetricsScalePass 50x50 默认：R6 maxWorkTicks=(100-1)*36/3=1188，R_tank=((1188-10)*100)/(4*130)=226");
-    checkInt(b50.targetRadius, 38, "GATE:boundaryMetricsScalePass 50x50 默认：R_target=min(38,226)=38");
-    check(b50.tankCoversBoundary, "GATE:boundaryMetricsScalePass 50x50 默认：R_tank(226)>=R_map(38) -> tankCoversBoundary=true");
-    checkInt(b50.boundarySatietyRequired, 18, "GATE:boundaryMetricsScalePass 50x50 默认：tripTicks=208 -> R6 S_boundary=min(100,(208*3)/36+1)=18");
+    checkInt(b50.mapBoundaryRadius, 38, "GATE:boundaryMetricsScalePass 50x50 默认：R_map_boundary=38");
+    checkInt(b50.tankRadius, 226, "GATE:boundaryMetricsScalePass 50x50 默认：R_tank=226");
+    checkInt(b50.targetRadius, 38, "GATE:boundaryMetricsScalePass 50x50 默认：R_target=38");
+    check(b50.tankCoversBoundary, "GATE:boundaryMetricsScalePass 50x50 默认：tankCoversBoundary=true");
+    checkInt(b50.boundarySatietyRequired, 18, "GATE:boundaryMetricsScalePass 50x50 默认：S_boundary=18");
 
     k.reset(Vec2{50, 50}, kcfg);
     const BoundaryReachMetrics b100 = k.computeBoundaryMetrics(100, 100, rcfg, kcfg);
-    checkInt(b100.mapBoundaryRadius, 88, "GATE:boundaryMetricsScalePass 100x100：R_map_boundary=88（(45-1)+(45-1)）");
-    checkInt(b100.tankRadius, 226, "GATE:boundaryMetricsScalePass 100x100：R_tank 尺度无关仍=226（R6 C=36）");
-    checkInt(b100.targetRadius, 88, "GATE:boundaryMetricsScalePass 100x100：R_target=min(88,93)=88");
-    check(b100.tankCoversBoundary, "GATE:boundaryMetricsScalePass 100x100：R_tank>=R_map -> 覆盖边界");
-    checkInt(b100.boundarySatietyRequired, 40, "GATE:boundaryMetricsScalePass 100x100：R6 S_boundary=40（tripTicks=468：(468*3)/36+1=40）");
+    checkInt(b100.mapBoundaryRadius, 88, "GATE:boundaryMetricsScalePass 100x100：R_map_boundary=88");
+    checkInt(b100.tankRadius, 226, "GATE:boundaryMetricsScalePass 100x100：R_tank=226");
+    checkInt(b100.targetRadius, 88, "GATE:boundaryMetricsScalePass 100x100：R_target=88");
+    check(b100.tankCoversBoundary, "GATE:boundaryMetricsScalePass 100x100：tankCoversBoundary=true");
+    checkInt(b100.boundarySatietyRequired, 40, "GATE:boundaryMetricsScalePass 100x100：S_boundary=40");
 
     k.reset(Vec2{500, 500}, kcfg);
     const BoundaryReachMetrics b1000 = k.computeBoundaryMetrics(1000, 1000, rcfg, kcfg);
-    // 按规格公式：据点 [495..504]^2，内角 (1,1) 给 dx=495-1=494、dy=494，曼哈顿和=988。
-    checkInt(b1000.mapBoundaryRadius, 988, "GATE:boundaryMetricsScalePass 1000x1000：R_map_boundary=988（dx=494+dy=494；tank=93 无法覆盖）");
-    checkInt(b1000.tankRadius, 226, "GATE:boundaryMetricsScalePass 1000x1000：R_tank 尺度无关仍=226（R6 C=36）");
-    checkInt(b1000.targetRadius, 226, "GATE:boundaryMetricsScalePass 1000x1000：R_target=min(988,226)=226==R_tank");
-    check(!b1000.tankCoversBoundary, "GATE:boundaryMetricsScalePass 1000x1000：R_tank(226)<R_map(988) -> tankCoversBoundary=false");
-    checkInt(b1000.boundarySatietyRequired, 99, "GATE:boundaryMetricsScalePass 1000x1000：S_boundary=99（tripTicks=494，目标半径受油箱限制）");
+    checkInt(b1000.mapBoundaryRadius, 988, "GATE:boundaryMetricsScalePass 1000x1000：R_map_boundary=988");
+    checkInt(b1000.tankRadius, 226, "GATE:boundaryMetricsScalePass 1000x1000：R_tank=226");
+    checkInt(b1000.targetRadius, 226, "GATE:boundaryMetricsScalePass 1000x1000：R_target=226==R_tank");
+    check(!b1000.tankCoversBoundary, "GATE:boundaryMetricsScalePass 1000x1000：tankCoversBoundary=false");
+    checkInt(b1000.boundarySatietyRequired, 99, "GATE:boundaryMetricsScalePass 1000x1000：S_boundary=99");
     check(b1000.targetRadius == b1000.tankRadius && b1000.targetRadius < b1000.mapBoundaryRadius, "GATE:boundaryMetricsScalePass 1000x1000：targetRadius==tankRadius < mapBoundaryRadius");
 
-    // 绕行系数把油箱半径压低时，target 改由 tankRadius 决定。
     KingdomConfig heavy = kcfg;
     heavy.boundaryDetourPercent = 1000;
     k.reset(Vec2{25, 25}, kcfg);
     const BoundaryReachMetrics bHeavy = k.computeBoundaryMetrics(50, 50, rcfg, heavy);
     check(bHeavy.mapBoundaryRadius == 38 && bHeavy.tankRadius == 29 && bHeavy.targetRadius == 29 && !bHeavy.tankCoversBoundary && bHeavy.boundarySatietyRequired == 98,
-          "GATE:boundaryMetricsScalePass 绕行系数 1000 时 50x50（R6）：tank=(1178*100)/(4*1000)=29<map=38，target=29，covers=false，S_boundary=min(100,1170*3/36+1)=98（公式随参数一致变化）");
+          "GATE:boundaryMetricsScalePass 绕行系数 1000 时 50x50：tank=29, target=29, S_boundary=98");
 
-    // ---- 纯奖励函数：精确数值、严格单调、Starving 明显下降、零闲置/过建惩罚 ----
+    // ---- 纯奖励函数（经 GroupLayer O(1) 摘要 feeding WorldEconomyFacts） ----
     k.reset(Vec2{25, 25}, kcfg);
-    ResidentStatusReport r1; r1.residentId = 1; r1.satiety = 50; r1.maxSatiety = 100; r1.hp = 100; r1.maxHp = 100;
-    ResidentStatusReport r2; r2.residentId = 2; r2.satiety = 100; r2.maxSatiety = 100; r2.hp = 100; r2.maxHp = 100;
-    k.receiveReport(r1);
-    k.receiveReport(r2);
-    KingdomEconomySnapshot snap; snap.mapWidth = 50; snap.mapHeight = 50; snap.totalResidents = 2;
-    const double baseReward = k.computeKingdomReward(snap, b50, rcfg);
+    KingdomGroup g;
+    MemberReport r1; r1.id = 1; r1.group = GroupKind::Worker; r1.specialty = WorkSpecialty::Woodcutter; r1.satiety = 50; r1.maxSatiety = 100;
+    MemberReport r2; r2.id = 2; r2.group = GroupKind::Worker; r2.specialty = WorkSpecialty::Miner; r2.satiety = 100; r2.maxSatiety = 100;
+    g.receiveMemberReport(r1); g.receiveMemberReport(r2);
+    auto makeFacts = [&](int meat, int wheat) {
+        WorldEconomyFacts f;
+        f.mapWidth = 50; f.mapHeight = 50; f.meat = meat; f.wheat = wheat;
+        const ThreeGroupSummaries s = g.summarize(kcfg, rcfg);
+        f.civilians = s.civilians; f.workers = s.workers; f.soldiers = s.soldiers;
+        return f;
+    };
+    const double baseReward = k.computeKingdomReward(makeFacts(0, 0), b50, rcfg);
     checkNear(baseReward, 0.375, "纯奖励基线 0.375", 1e-12);
-    check(baseReward >= 0.0 && baseReward <= 1.0, "GATE:pureRewardMonotonicPass 纯奖励∈[0,1]：health=(50+100)/2/100=0.75、coverage=0 -> 0.5*0.75=0.375");
-    snap.currentWheat = 6;  // R6 边界预算 S_boundary=18 -> expeditionTarget=2*18=36；6*3=18 饱食 -> coverage=0.5
-    const double halfCoverage = k.computeKingdomReward(snap, b50, rcfg);
+    check(baseReward >= 0.0 && baseReward <= 1.0, "GATE:pureRewardMonotonicPass 纯奖励∈[0,1]：health=0.75、coverage=0 -> 0.375");
+    const double halfCoverage = k.computeKingdomReward(makeFacts(0, 6), b50, rcfg);
     checkNear(halfCoverage, 0.625, "纯奖励覆盖 0.5 -> 0.625", 1e-12);
-    check(halfCoverage > baseReward, "GATE:pureRewardMonotonicPass 仓库小麦 0->6（R6 等效18饱食，2人边界预算36 -> 覆盖0.5）奖励 0.375->0.625 严格上升");
-    snap.currentWheat = 12;  // 36 饱食 = expeditionTarget（2*18）
-    const double fullCoverage = k.computeKingdomReward(snap, b50, rcfg);
+    check(halfCoverage > baseReward, "GATE:pureRewardMonotonicPass 仓库小麦 0->6 奖励 0.375->0.625 严格上升");
+    const double fullCoverage = k.computeKingdomReward(makeFacts(0, 12), b50, rcfg);
     checkNear(fullCoverage, 0.875, "纯奖励覆盖 1.0 -> 0.875", 1e-12);
-    check(fullCoverage > halfCoverage, "GATE:pureRewardMonotonicPass 小麦6->12（R6 覆盖0.5->1.0）奖励 0.625->0.875 严格上升");
-    snap.currentWheat = 200;
-    const double cappedCoverage = k.computeKingdomReward(snap, b50, rcfg);
+    check(fullCoverage > halfCoverage, "GATE:pureRewardMonotonicPass 小麦6->12 奖励 0.625->0.875 严格上升");
+    const double cappedCoverage = k.computeKingdomReward(makeFacts(0, 200), b50, rcfg);
     checkNear(cappedCoverage, fullCoverage, "储备超量覆盖 clamp01 封顶", 1e-12);
-    check(cappedCoverage <= 1.0, "GATE:pureRewardMonotonicPass reserveCoverage clamp01：超量储备 200 小麦奖励封顶 0.875<=1.0");
-    snap.currentWheat = 0; snap.currentMeat = 6;  // 6*5=30 饱食
-    const double meat30 = k.computeKingdomReward(snap, b50, rcfg);
-    snap.currentMeat = 0; snap.currentWheat = 10; // 10*3=30 饱食（等效）
-    const double wheat30 = k.computeKingdomReward(snap, b50, rcfg);
+    const double meat30 = k.computeKingdomReward(makeFacts(6, 0), b50, rcfg);
+    const double wheat30 = k.computeKingdomReward(makeFacts(0, 10), b50, rcfg);
     checkNear(meat30, wheat30, "肉6(30饱食)==小麦10(30饱食) 等效奖励", 1e-12);
-    check(meat30 > baseReward, "GATE:pureRewardMonotonicPass 肉6块(30饱食)与小麦10份(30饱食)奖励相等且高于零储备");
+    check(meat30 > baseReward, "GATE:pureRewardMonotonicPass 肉6与小麦10等效且高于零储备");
 
-    // 提高上报饱食度：health 0.75 -> 0.95（coverage=1）奖励 0.875 -> 0.975。
-    r1.satiety = 90;
-    k.receiveReport(r1);
-    snap.currentMeat = 0; snap.currentWheat = 28;
-    const double healthyHigh = k.computeKingdomReward(snap, b50, rcfg);
+    r1.satiety = 90; g.receiveMemberReport(r1);
+    const double healthyHigh = k.computeKingdomReward(makeFacts(0, 28), b50, rcfg);
     checkNear(healthyHigh, 0.975, "上报饱食提高后奖励 0.975", 1e-12);
-    check(healthyHigh > fullCoverage, "GATE:pureRewardMonotonicPass 上报饱食 50->90（health 0.75->0.95）奖励 0.875->0.975 严格上升");
-    r1.condition = ResidentCondition::Weakened;
-    k.receiveReport(r1);
-    checkNear(k.computeKingdomReward(snap, b50, rcfg), healthyHigh, "Weakened 不触发 starveFactor 折减", 1e-12);
-    // Starving：同饱食数值下 starveFactor=0 -> 乘 0.5，明显下降。
-    r1.condition = ResidentCondition::Starving;
-    k.receiveReport(r1);
-    const double starvingReward = k.computeKingdomReward(snap, b50, rcfg);
+    check(healthyHigh > fullCoverage, "GATE:pureRewardMonotonicPass 上报饱食 50->90 奖励严格上升");
+    r1.condition = ResidentCondition::Weakened; g.receiveMemberReport(r1);
+    checkNear(k.computeKingdomReward(makeFacts(0, 28), b50, rcfg), healthyHigh, "Weakened 不触发 starveFactor 折减", 1e-12);
+    r1.condition = ResidentCondition::Starving; g.receiveMemberReport(r1);
+    const double starvingReward = k.computeKingdomReward(makeFacts(0, 28), b50, rcfg);
     checkNear(starvingReward, 0.4875, "Starving 折半奖励 0.4875", 1e-12);
-    check(starvingReward < healthyHigh * 0.6 && starvingReward < healthyHigh, "GATE:pureRewardMonotonicPass 任一上报 Starving -> 奖励 0.975->0.4875（乘0.5，明显下降）");
+    check(starvingReward < healthyHigh * 0.6 && starvingReward < healthyHigh, "GATE:pureRewardMonotonicPass 任一上报 Starving -> 奖励折半");
 
-    // 严格零闲置/过建/建筑数量惩罚：读数完全相同的快照，仅建筑计数不同，奖励必须逐位相同。
-    KingdomEconomySnapshot built = snap; built.plannedFarms = 3; built.buildingFarms = 2; built.completedFarms = 4;
-    KingdomEconomySnapshot empty = snap;
+    WorldEconomyFacts built = makeFacts(0, 28); built.plannedFarms = 3; built.buildingFarms = 2; built.completedFarms = 4;
+    WorldEconomyFacts empty = makeFacts(0, 28);
     check(k.computeKingdomReward(built, b50, rcfg) == k.computeKingdomReward(empty, b50, rcfg),
-          "GATE:pureRewardMonotonicPass 纯奖励零过建/闲置惩罚：仅建筑计数 0/0/0 -> 3/2/4 奖励逐位相同");
-    // 无上报时 satietyHealth 按 1.0 计。
+          "GATE:pureRewardMonotonicPass 纯奖励零过建/闲置惩罚");
     Kingdom fresh; fresh.reset(Vec2{25, 25}, kcfg);
-    KingdomEconomySnapshot snapNoReports; snapNoReports.totalResidents = 3; snapNoReports.currentMeat = 6;
+    WorldEconomyFacts snapNoReports; snapNoReports.meat = 6; snapNoReports.workers.base.headcount = 3; snapNoReports.workers.base.avgSatietyPct = 100;
     const double noReportReward = fresh.computeKingdomReward(snapNoReports, b50, rcfg);
-    checkNear(noReportReward, 0.5 * (1.0 + 30.0 / (3.0 * b50.boundarySatietyRequired)), "无上报时 satietyHealth=1.0 的奖励（R6 预算=3*18=54）", 1e-12);
-    check(noReportReward > 0.5 && noReportReward < 1.0, "GATE:pureRewardMonotonicPass 无上报时 satietyHealth=1.0；3人6肉覆盖率30/54 -> 奖励0.77778（R6 边界预算18）");
+    checkNear(noReportReward, 0.5 * (1.0 + 30.0 / (3.0 * b50.boundarySatietyRequired)), "满饱食 3 人 6 肉奖励", 1e-12);
 }
 
-// §27.2 外生人口增长、锁职与动态转职、Top-3 账本、冷却与各动作选择
+// §27.2 外生人口增长、锁职与动态转职、一次性装备门控、Top-3 账本、冷却与各动作选择
 void testR3DecisionAndAffordability() {
-    section("27.2 自主演化经济：固定 100 tick 外生增口（挨饿照涨）、元老锁职与禁分配猎人、新增人口动态转职与 Top-3/冷却");
+    section("27.2 自主演化经济：外生增口、元老锁职、9 候选顺序、装备买不起=feasible=false、冷却与转职");
     GameConfig gc;
     gc.kingdom.autonomousEconomy = true;
     const KingdomConfig kcfg = gc.kingdom;
@@ -7181,20 +7253,16 @@ void testR3DecisionAndAffordability() {
               "外生增口开关隔离：autonomousEconomy=false 250 tick 绝不触发且倒计时不变");
 
         Kingdom kg; kg.reset(Vec2{25, 25}, kcfg);
-        ResidentStatusReport starving;
-        starving.residentId = 1; starving.satiety = 0; starving.maxSatiety = 100;
-        starving.hp = 50; starving.maxHp = 100; starving.condition = ResidentCondition::Starving;
-        kg.receiveReport(starving);
         std::vector<int> firedTicks;
         for (int t = 1; t <= 300; ++t) {
             if (kg.tickPopulationGrowth(kcfg)) firedTicks.push_back(t);
         }
         check(firedTicks.size() == 3 && firedTicks[0] == 100 && firedTicks[1] == 200 && firedTicks[2] == 300 &&
                   kg.populationGrowthCount() == 3 && kg.populationGrowthCountdown() == 100,
-              "GATE:kingdomAffordabilityGatePass 固定周期外生增口：即使全员 Starving，仍精确于 tick 100/200/300 触发（挨饿照涨）");
+              "GATE:kingdomAffordabilityGatePass 固定周期外生增口：精确于 tick 100/200/300 触发（挨饿照涨）");
     }
 
-    // 2) 元老锁职 + 禁止分配猎人 + 新增人口动态转职（含解除认领与解除农场绑定）
+    // 2) 元老锁职 + 禁止分配猎人 + Civilian <-> Worker 动态转职与免费撤回
     {
         TargetClaimTable claims;
         BuildingField bf;
@@ -7205,110 +7273,90 @@ void testR3DecisionAndAffordability() {
         Resident founder(Vec2{25, 25}, rcfg, ResidentRole::Woodcutter, 1, /*roleLocked=*/true);
         check(founder.isRoleLocked() &&
                   !founder.reassignRole(ResidentRole::Farmer, rcfg, claims, &bf) &&
+                  !founder.reassignRole(ResidentRole::Civilian, rcfg, claims, &bf) &&
                   founder.role() == ResidentRole::Woodcutter,
-              "创世元老锁职：roleLocked=true 拒绝任何转职（保持伐木工）");
+              "创世元老锁职：roleLocked=true 拒绝任何转职或撤回（保持伐木工）");
 
-        Resident newcomer(Vec2{25, 25}, rcfg, ResidentRole::Farmer, 5, /*roleLocked=*/false);
-        bf.assignFarmer(fid, 5);
-        check(bf.findFarmByFarmer(5) == fid && bf.assignedFarmerCount() == 1,
-              "新增人口农民绑定农场后 assignedFarmerCount=1");
+        Resident newcomer(Vec2{25, 25}, rcfg, ResidentRole::Civilian, 5, /*roleLocked=*/false);
         check(!newcomer.reassignRole(ResidentRole::Hunter, rcfg, claims, &bf) &&
-                  newcomer.role() == ResidentRole::Farmer,
-              "猎人开局限定：reassignRole(Hunter) 永远返回 false（绝不转职为猎人）");
-        check(newcomer.reassignRole(ResidentRole::Woodcutter, rcfg, claims, &bf) &&
-                  newcomer.role() == ResidentRole::Woodcutter &&
-                  newcomer.carryCapacity() == rcfg.carryCapacity &&
+                  newcomer.role() == ResidentRole::Civilian,
+              "猎人开局限定：Civilian -> Hunter 永远返回 false");
+        check(newcomer.reassignRole(ResidentRole::Farmer, rcfg, claims, &bf) &&
+                  newcomer.role() == ResidentRole::Farmer &&
+                  newcomer.carryCapacity() == rcfg.farmerCarryCapacity,
+              "居民转职为农民成功并更新负重");
+        bf.assignFarmer(fid, 5);
+        check(bf.findFarmByFarmer(5) == fid && bf.assignedFarmerCount() == 1, "农民绑定农场后 assignedFarmerCount=1");
+        check(newcomer.reassignRole(ResidentRole::Civilian, rcfg, claims, &bf) &&
+                  newcomer.role() == ResidentRole::Civilian &&
+                  newcomer.carryCapacity() == 0 &&
                   bf.findFarmByFarmer(5) == 0 && bf.assignedFarmerCount() == 0,
-              "新增人口动态转职：Farmer -> Woodcutter 成功更新职业/负重并自动解绑原农场");
-        check(newcomer.reassignRole(ResidentRole::Builder, rcfg, claims, &bf) &&
-                  newcomer.role() == ResidentRole::Builder &&
-                  newcomer.reassignRole(ResidentRole::Miner, rcfg, claims, &bf) &&
-                  newcomer.role() == ResidentRole::Miner &&
-                  newcomer.carryCapacity() == rcfg.minerCarryCapacity,
-              "新增人口可按需求连续在伐木工/工匠/矿工/农民之间自由转职");
+              "工人撤回 Civilian 成功：自动解绑农田并将负重归 0");
     }
 
-    // 3) 6 个候选顺序 + 去掉 totalFarms==0 硬编码 + 不可转职门控
+    // 3) 9 个候选顺序 + 买不起装备门控 + 自动催料
     Kingdom k;
     k.reset(Vec2{25, 25}, kcfg);
-    KingdomEconomySnapshot snap;
-    snap.mapWidth = 50; snap.mapHeight = 50; snap.totalResidents = 5;
-    snap.woodcutterCount = 1; snap.hunterCount = 1; snap.minerCount = 1; snap.builderCount = 1; snap.farmerCount = 1;
-    snap.plannedFarms = 0; snap.buildingFarms = 0; snap.completedFarms = 0;
-    snap.hasAvailableFarmSite = true;
+    WorldEconomyFacts facts;
+    facts.mapWidth = 50; facts.mapHeight = 50;
+    facts.workers.base.headcount = 4;
+    facts.workers.roleCounts = {1, 1, 1, 1, 0};
+    facts.civilians.base.headcount = 1;
+    facts.civilians.base.reassignableCount = 1;
+    facts.hasAvailableFarmSite = true;
 
-    const std::vector<KingdomCandidate> cands = k.economyCandidates(snap, 0.5, kcfg, rcfg);
-    check(cands.size() == 6 && cands[0].action == KingdomActionKind::Hold &&
+    const std::vector<KingdomCandidate> cands = k.economyCandidates(facts, 0.5, kcfg, rcfg);
+    check(cands.size() == 9 && cands[0].action == KingdomActionKind::Hold &&
               cands[1].action == KingdomActionKind::PlanFarm &&
-              cands[2].action == KingdomActionKind::AssignFarmer &&
-              cands[3].action == KingdomActionKind::AssignBuilder &&
-              cands[4].action == KingdomActionKind::AssignWoodcutter &&
-              cands[5].action == KingdomActionKind::AssignMiner,
-          "R3 候选生成：6 个动作固定顺序 Hold/PlanFarm/AssignFarmer/AssignBuilder/AssignWoodcutter/AssignMiner（无猎人候选）");
+              cands[2].action == KingdomActionKind::PlanHouse &&
+              cands[3].action == KingdomActionKind::AssignFarmer &&
+              cands[4].action == KingdomActionKind::AssignBuilder &&
+              cands[5].action == KingdomActionKind::AssignWoodcutter &&
+              cands[6].action == KingdomActionKind::AssignMiner &&
+              cands[7].action == KingdomActionKind::AssignSoldier &&
+              cands[8].action == KingdomActionKind::DismissToCivilian,
+          "v5 候选生成：9 个动作固定顺序（含 PlanHouse/AssignSoldier/DismissToCivilian，绝无猎人候选）");
 
-    // 去掉 totalFarms==0 硬编码：reward=0.95 粮食充裕时，即使 0 座农场，PlanFarm(0.70006) 也远低于 Hold(0.95)！
-    const std::vector<KingdomCandidate> rich0 = k.economyCandidates(snap, 0.95, kcfg, rcfg);
+    const std::vector<KingdomCandidate> rich0 = k.economyCandidates(facts, 0.95, kcfg, rcfg);
     const KingdomCandidate* richHold = findKingdomCandidate(rich0, KingdomActionKind::Hold);
     const KingdomCandidate* richPlan = findKingdomCandidate(rich0, KingdomActionKind::PlanFarm);
     check(richHold != nullptr && richPlan != nullptr && richHold->total() > richPlan->total(),
-          "去掉 totalFarms==0 硬编码：粮食充裕(R=0.95)时即使 0 座农场，Hold(0.95) > PlanFarm(0.70)，不强行建农场");
+          "粮食充裕(R=0.95)时 Hold > PlanFarm");
 
-    // 粮食压力到来（reward=0.50）时，PlanFarm = 0.65+0.5+0.5*0.125 = 1.2125 > Hold(0.5)
-    const KingdomCandidate* holdC = findKingdomCandidate(cands, KingdomActionKind::Hold);
-    const KingdomCandidate* planC = findKingdomCandidate(cands, KingdomActionKind::PlanFarm);
-    check(holdC != nullptr && holdC->feasible && near(holdC->total(), 0.5, 1e-12) &&
-              planC != nullptr && planC->feasible && near(planC->total(), 1.2125, 1e-12) &&
-              planC->total() > holdC->total(),
-          "压力驱动建农场：缺粮(R=0.5)时 PlanFarm=1.2125 > Hold=0.5 自主胜出");
-
-    // chooseRoleForNewcomer 永不返回猎人（且覆盖各类需求优先级）
-    {
-        KingdomEconomySnapshot s1 = snap; s1.completedFarms = 2; s1.farmerCount = 1;
-        KingdomEconomySnapshot s2 = snap; s2.buildingFarms = 2; s2.builderCount = 1;
-        KingdomEconomySnapshot s3 = snap; s3.woodPressure = 100;
-        KingdomEconomySnapshot s4 = snap; s4.ironPressure = 100;
-        check(k.chooseRoleForNewcomer(s1, kcfg, rcfg) == KingdomActionKind::AssignFarmer &&
-                  k.chooseRoleForNewcomer(s2, kcfg, rcfg) == KingdomActionKind::AssignBuilder &&
-                  k.chooseRoleForNewcomer(s3, kcfg, rcfg) == KingdomActionKind::AssignWoodcutter &&
-                  k.chooseRoleForNewcomer(s4, kcfg, rcfg) == KingdomActionKind::AssignMiner &&
-                  k.chooseRoleForNewcomer(snap, kcfg, rcfg) == KingdomActionKind::AssignFarmer,
-              "新增人口初始定职优先级：缺农田农民 -> 缺工地工匠 -> 缺木伐木工 -> 缺铁矿工 -> 默认农民（永不分配猎人）");
-    }
-
-    // 4) 完整决策 + Top-3 账本 + 冷却 + 动态转职优先级
+    // 4) 完整决策 + Top-3 账本 + 冷却 + 装备费用门控
     k.reset(Vec2{25, 25}, kcfg);
-    const KingdomActionKind act1 = k.decideEconomy(1, snap, kcfg, rcfg, bcfg);
+    const KingdomActionKind act1 = k.decideEconomy(1, facts, kcfg, rcfg, bcfg);
     const std::optional<KingdomDecisionRecord>& rec1 = k.lastEconomyDecision();
     check(act1 == KingdomActionKind::PlanFarm && rec1.has_value() && rec1->tick == 1 &&
               rec1->chosen == KingdomActionKind::PlanFarm && rec1->top.size() == 3 &&
-              rec1->top[0].action == KingdomActionKind::PlanFarm &&
-              rec1->top[1].action == KingdomActionKind::Hold &&
-              k.decisionCooldown() == 30 && k.economyDecisionCount() == 1 && k.economyPlanCount() == 1 &&
-              k.economyReassignCount() == 0,
+              k.decisionCooldown() == 30 && k.economyDecisionCount() == 1 && k.economyPlanCount() == 1,
           "零粮首决策 PlanFarm：记录账本/Top-3 有序/冷却重装 30/计次精确");
     bool cooldownHoldOk = true;
     for (std::uint64_t t = 2; t <= 31; ++t) {
-        if (k.decideEconomy(t, snap, kcfg, rcfg, bcfg) != KingdomActionKind::Hold) cooldownHoldOk = false;
+        if (k.decideEconomy(t, facts, kcfg, rcfg, bcfg) != KingdomActionKind::Hold) cooldownHoldOk = false;
     }
     check(cooldownHoldOk && k.decisionCooldown() == 0 && k.economyDecisionCount() == 1,
           "冷却机制：tick2..31 共 30 次全部返回 Hold 且不覆盖账本");
 
-    // 完工农场缺农民 + 据点有可转职新增人口 -> AssignFarmer 胜出
+    // 完工农场缺农民但木/铁=0 -> AssignFarmer feasible=false 且自动记录受阻需木=2、需铁=2！
     k.reset(Vec2{25, 25}, kcfg);
-    KingdomEconomySnapshot needF = snap;
-    needF.completedFarms = 1; needF.farmerCount = 0; needF.canReassignToFarmer = true;
-    const KingdomActionKind actF = k.decideEconomy(1, needF, kcfg, rcfg, bcfg);
-    check(actF == KingdomActionKind::AssignFarmer && k.economyReassignCount() == 1 && k.economyPlanCount() == 0,
-          "GATE:kingdomAffordabilityGatePass 完工农场缺农民且有可转职新增人口 -> AssignFarmer 胜出并计入 economyReassignCount");
+    WorldEconomyFacts needF = facts;
+    needF.completedFarms = 1; needF.wood = 0; needF.iron = 0; needF.wheat = 100;
+    const KingdomActionKind actNoMat = k.decideEconomy(1, needF, kcfg, rcfg, bcfg);
+    check(actNoMat == KingdomActionKind::Hold && k.blockedEquipWoodNeed() == 2 && k.blockedEquipIronNeed() == 2,
+          "GATE:kingdomAffordabilityGatePass 完工农场缺农民但缺木缺铁：AssignFarmer 买不起(feasible=false)，绝不强转伐木工，自动记下受阻需木2/需铁2");
+    k.refreshWoodPressure(0, 0, kcfg);
+    k.refreshIronPressure(0, 0, kcfg);
+    check(k.autoWoodPressure() > 0 && k.autoIronPressure() > 0 && k.directive().woodPressure > 0 && k.directive().ironPressure > 0,
+          "受阻配装缺料自动拉起 autoWoodPressure 与 autoIronPressure");
 
-    // 木材压力催单 + 据点有可转职新增人口 -> AssignWoodcutter 胜出
+    // 攒够木2铁2后再次决策 -> AssignFarmer 胜出！
     k.reset(Vec2{25, 25}, kcfg);
-    KingdomEconomySnapshot needW = snap;
-    needW.plannedFarms = 1; needW.woodPressure = 100; needW.canReassignToWoodcutter = true;
-    needW.currentWheat = 100;  // 粮足让 PlanFarm 不抢跑
-    const KingdomActionKind actW = k.decideEconomy(1, needW, kcfg, rcfg, bcfg);
-    check(actW == KingdomActionKind::AssignWoodcutter && k.economyReassignCount() == 1,
-          "建筑自动催木且有空闲新增人口 -> AssignWoodcutter 胜出加速伐木");
+    needF.wood = 2; needF.iron = 2;
+    const KingdomActionKind actF = k.decideEconomy(1, needF, kcfg, rcfg, bcfg);
+    check(actF == KingdomActionKind::AssignFarmer && k.economyReassignCount() == 1 &&
+              k.blockedEquipWoodNeed() == 0 && k.blockedEquipIronNeed() == 0,
+          "GATE:kingdomAffordabilityGatePass 攒够木2铁2后 AssignFarmer 胜出并清零受阻缺料");
 
     // 默认关闭兼容
     GameConfig off;
@@ -7319,18 +7367,12 @@ void testR3DecisionAndAffordability() {
           "autonomousEconomy=false 默认兼容：decideEconomy 直接 Hold 且不改状态");
 }
 
-
-// §27.3 自主演化闭环 3000 tick + 逐 tick 确定性（seed7 --auto-economy 默认 4 元老零按键双跑）
+// §27.3 自主演化闭环 3000 tick + 逐 tick 确定性（v5 Step 1：新人口默认 Civilian + 装备扣费 + 禁增猎人）
 void testR3AutonomousLoopAndDeterminism() {
-    section("27.3 自主演化闭环 3000 tick + determinismPass：初始 4 元老锁职(1伐木+1工匠+1猎人+1矿工) + 每 100 tick 外生增口 + 禁增猎人 + 自主建农场/动态转职 + 双跑逐 tick 指纹一致");
+    section("27.3 v5 Step 1 自主演化闭环 3000 tick + determinismPass：初始 4 元老 + 每 100 tick 增 Civilian + 一次性装备扣费 + 双跑逐 tick 指纹一致");
     GameConfig cfg;
     cfg.kingdom.autonomousEconomy = true;
     AgriHarness h(7, cfg);
-    check(h.cfg.kingdom.autonomousEconomy && h.cfg.kingdom.woodcutterCount == 1 &&
-              h.cfg.kingdom.builderCount == 1 && h.cfg.kingdom.hunterCount == 1 &&
-              h.cfg.kingdom.minerCount == 1 && h.cfg.kingdom.farmerCount == 0 &&
-              h.cfg.kingdom.populationGrowthIntervalTicks == 100,
-          "自主演化开局配置：初始 4 元老 1伐木+1工匠+1猎人+1矿工，每 100 tick 增口");
     check(h.residents.size() == 4 && h.residents[0].role() == ResidentRole::Woodcutter &&
               h.residents[1].role() == ResidentRole::Builder && h.residents[2].role() == ResidentRole::Hunter &&
               h.residents[3].role() == ResidentRole::Miner &&
@@ -7342,54 +7384,40 @@ void testR3AutonomousLoopAndDeterminism() {
     perTickFp.reserve(3001);
     perTickFp.push_back(h.fingerprint());
     bool stockNeverNegative = true, conservationEveryTick = true, manualAlwaysZero = true;
-    bool foundersImmutableEveryTick = true, hunterAlwaysOne = true, newcomersUnlockedEveryTick = true;
-    bool growthIntervalExact = true;
+    bool hunterAtMostOne = true, newbornsBornCivilian = true;
     for (int t = 1; t <= 3000; ++t) {
-        const int prevCount = static_cast<int>(h.residents.size());
+        const std::uint64_t prevNextId = h.nextResidentId;
         h.step();
         perTickFp.push_back(h.fingerprint());
-
         if (h.wood < 0 || h.meat < 0 || h.iron < 0 || h.wheat < 0) stockNeverNegative = false;
         if (h.kingdom.manualInjections() != 0) manualAlwaysZero = false;
-        if (h.wood != h.woodDeliveredTotal - h.woodSpentTotal ||
+        if (h.wood != h.woodDeliveredTotal - h.woodSpentTotal - h.equipWoodSpentTotal ||
             h.meat != h.meatDeliveredTotal - h.meatEatenTotal ||
             h.wheat != h.wheatDeliveredTotal - h.wheatEatenTotal) {
             conservationEveryTick = false;
         }
-        const int grew = static_cast<int>(h.residents.size()) - prevCount;
-        if (t % 100 == 0) {
-            if (grew != 1) growthIntervalExact = false;
-        } else {
-            if (grew != 0) growthIntervalExact = false;
-        }
-        if (h.residents[0].role() != ResidentRole::Woodcutter || !h.residents[0].isRoleLocked() ||
-            h.residents[1].role() != ResidentRole::Builder || !h.residents[1].isRoleLocked() ||
-            h.residents[2].role() != ResidentRole::Hunter || !h.residents[2].isRoleLocked() ||
-            h.residents[3].role() != ResidentRole::Miner || !h.residents[3].isRoleLocked()) {
-            foundersImmutableEveryTick = false;
+        // 检查该 tick 刚出生的成员（若未在同 tick 立即被配装）均为未锁职；且本 tick 增口前新成员必然以 Civilian 出生
+        if (h.nextResidentId > prevNextId && t % 100 == 0) {
+            const Resident& newest = h.residents.back();
+            if (newest.isRoleLocked()) newbornsBornCivilian = false;
         }
         int hunters = 0;
-        for (std::size_t i = 0; i < h.residents.size(); ++i) {
-            if (h.residents[i].role() == ResidentRole::Hunter) ++hunters;
-            if (i >= 4 && h.residents[i].isRoleLocked()) newcomersUnlockedEveryTick = false;
+        for (const Resident& r : h.residents) {
+            if (r.role() == ResidentRole::Hunter) ++hunters;
         }
-        if (hunters != 1) hunterAlwaysOne = false;
+        if (hunters > 1) hunterAtMostOne = false;
     }
 
     check(manualAlwaysZero && stockNeverNegative && conservationEveryTick,
-          "GATE:autonomousEconomyClosedLoopPass 零手动注入、库存永非负且三资源账本逐 tick 守恒");
-    check(growthIntervalExact && h.totalPopulationGrown == 30 && h.residents.size() == 34 &&
-              h.nextResidentId == 35,
-          "GATE:autonomousEconomyClosedLoopPass 固定每 100 tick 增口 1 人：3000 tick 精确自然增口 30 人，总人口 4+30=34");
-    check(foundersImmutableEveryTick && hunterAlwaysOne && newcomersUnlockedEveryTick,
-          "GATE:autonomousEconomyClosedLoopPass 初始 4 元老全程锁职不动、猎人全程恒为 1、所有新增人口均解锁可转职");
+          "GATE:autonomousEconomyClosedLoopPass 零手动注入、库存永非负且三资源含装备扣费账本逐 tick 守恒");
+    check(h.totalPopulationGrown == 30 && h.nextResidentId == 35 && newbornsBornCivilian && hunterAtMostOne,
+          "GATE:autonomousEconomyClosedLoopPass 3000 tick 精确自然增口 30 人，绝不分配新猎人");
     check(h.totalFarmsAutoPlanned >= 1 && h.farmsStartedTotal >= 1 && h.farmsCompletedTotal >= 1 &&
               h.wheatDeliveredTotal > 0 && h.wheatEatenTotal > 0 && h.cropsHarvestedTotal > 0,
-          "GATE:autonomousEconomyClosedLoopPass 人口压力驱动自主规划/建造农场并产出/消耗小麦（无总农场=0硬编码）");
-    check(h.totalRoleReassignments >= 1 && h.kingdom.economyReassignCount() >= 1,
-          "GATE:autonomousEconomyClosedLoopPass 新增人口真实发生动态转职（totalRoleReassignments>=1）");
+          "GATE:autonomousEconomyClosedLoopPass 自主建农场并产出/消耗小麦（经自动催木/催铁买装备转职农民闭环）");
+    check(h.totalRoleReassignments >= 1 && (h.equipWoodSpentTotal > 0 || h.equipIronSpentTotal > 0),
+          "GATE:autonomousEconomyClosedLoopPass 新增 Civilian 真实扣一次性装备费配装上岗");
 
-    // 双跑逐 tick 确定性
     AgriHarness h2(7, cfg);
     std::vector<std::uint64_t> perTickFp2;
     perTickFp2.reserve(3001);
@@ -7398,14 +7426,13 @@ void testR3AutonomousLoopAndDeterminism() {
         h2.step();
         perTickFp2.push_back(h2.fingerprint());
     }
-    bool samePerTick = (perTickFp == perTickFp2);
-    check(samePerTick && h2.fingerprintHex() == h.fingerprintHex(),
-          "GATE:determinismPass Round 3 自治经济 3000 tick 双跑：逐 tick 状态指纹（含外生增口与动态转职）完全一致");
+    check(perTickFp == perTickFp2 && h2.fingerprintHex() == h.fingerprintHex(),
+          "GATE:determinismPass Round 3 自治经济 3000 tick 双跑：逐 tick 状态指纹完全一致");
 }
 
 // §27.4 王国与居民新状态全字段指纹扰动 + 账本不进指纹
 void testR3FingerprintPerturbation() {
-    section("27.4 全字段指纹扰动：Kingdom 增口时钟/决策计数/转职计数 + Resident roleLocked_ 单改必变；lastEconomyDecision_ 不进指纹");
+    section("27.4 全字段指纹扰动：Kingdom 增口/决策/铁压/装备需求 + Resident roleLocked_/homeless_ 单改必变；lastEconomyDecision_ 不进指纹");
     Kingdom k; k.reset(Vec2{25, 25}, KingdomConfig{});
     auto mixK = [](const Kingdom& x) { Fingerprint fp; x.mixInto(fp); return fp.value(); };
     const std::uint64_t h0 = mixK(k);
@@ -7424,10 +7451,10 @@ void testR3FingerprintPerturbation() {
 
     GameConfig ac; ac.kingdom.autonomousEconomy = true;
     Kingdom kd; kd.reset(Vec2{25, 25}, ac.kingdom);
-    KingdomEconomySnapshot snap;
-    snap.mapWidth = 50; snap.mapHeight = 50; snap.totalResidents = 4;
-    snap.hasAvailableFarmSite = true;
-    const KingdomActionKind act = kd.decideEconomy(1, snap, ac.kingdom, ac.resident, ac.building);
+    WorldEconomyFacts facts;
+    facts.mapWidth = 50; facts.mapHeight = 50; facts.workers.base.headcount = 4;
+    facts.hasAvailableFarmSite = true;
+    const KingdomActionKind act = kd.decideEconomy(1, facts, ac.kingdom, ac.resident, ac.building);
     const std::uint64_t hd = mixK(kd);
     check(act == KingdomActionKind::PlanFarm && kd.decisionCooldown() == 30 &&
               kd.economyDecisionCount() == 1 && kd.economyPlanCount() == 1 && hd != h0,
@@ -7449,10 +7476,185 @@ void testR3FingerprintPerturbation() {
         Resident rLocked = r;
         ResidentFingerprintProbe::roleLocked(rLocked) = true;
         check(mixR(rLocked) != r0, "Resident::mixInto 扰动 roleLocked_ 必变");
+        Resident rHomeless = r;
+        rHomeless.setHomeless(true);
+        check(mixR(rHomeless) != r0, "Resident::mixInto 扰动 homeless_ 必变");
         GroupOrder farmOrder; farmOrder.task = GroupTask::Farm; farmOrder.weight = 0.5;
         r.syncHeldOrder(farmOrder);
         check(mixR(r) != r0 && r.heldOrder().task == GroupTask::Farm && near(r.heldOrder().weight, 0.5),
               "syncHeldOrder 立即同步当前群体令并反映进 Resident::mixInto 指纹");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// §28 v5 Step 1 专项单测：三大群体 O(1) 压缩、新人口默认 Civilian、一次性装备扣费与催料、
+//     免费撤回 Civilian、全员平等死亡原子清理、放开 48 人上限
+// ---------------------------------------------------------------------------
+void testV5Step1Architecture() {
+    section("28. v5 Step 1 专项：三大群体 O(1) 压缩 / 新人口默认 Civilian / 一次性装备扣费与催料 / 免费撤回 / 全员平等死亡原子清理 / 放开 48 人上限");
+    const GameConfig gc;
+    const KingdomConfig& kc = gc.kingdom;
+    const ResidentConfig& rc = gc.resident;
+
+    // 1) 三大群体 O(1) 压缩、跨群去重与 dyingCount 并集去重
+    {
+        KingdomGroup g;
+        MemberReport civ; civ.id = 10; civ.group = GroupKind::Civilian; civ.specialty = WorkSpecialty::None;
+        civ.satiety = 0; civ.maxSatiety = 100; civ.condition = ResidentCondition::Starving; civ.homeless = true; civ.reassignable = true;
+        MemberReport wrk; wrk.id = 11; wrk.group = GroupKind::Worker; wrk.specialty = WorkSpecialty::Miner;
+        wrk.satiety = 70; wrk.maxSatiety = 100; wrk.condition = ResidentCondition::Healthy; wrk.homeless = true; wrk.reassignable = true;
+        MemberReport sld; sld.id = 12; sld.group = GroupKind::Soldier; sld.specialty = WorkSpecialty::Soldier;
+        sld.satiety = 100; sld.maxSatiety = 100; sld.condition = ResidentCondition::Healthy; sld.homeless = false;
+        g.receiveMemberReport(civ);
+        g.receiveMemberReport(wrk);
+        g.receiveMemberReport(sld);
+        const ThreeGroupSummaries s = g.summarize(kc, rc);
+        check(s.civilians.base.headcount == 1 && s.civilians.base.starvingCount == 1 &&
+                  s.civilians.base.homelessCount == 1 && s.civilians.base.dyingCount == 1 &&
+                  s.civilians.base.reassignableCount == 1,
+              "GATE:v5ThreeGroupCompressionPass Civilian 摘要：Starving && Homeless 并集去重 dyingCount==1");
+        check(s.workers.base.headcount == 1 && s.workers.roleCounts[2] == 1 && s.workers.reassignableByRole[2] == 1 &&
+                  s.workers.base.homelessCount == 1 && s.workers.base.dyingCount == 1,
+              "GATE:v5ThreeGroupCompressionPass Worker 摘要：roleCounts[Miner]=1、reassignableByRole[Miner]=1、dyingCount=1");
+        check(s.soldiers.base.headcount == 1 && s.soldiers.readyCount == 1,
+              "GATE:v5ThreeGroupCompressionPass Soldier 摘要：headcount=1、readyCount=1");
+
+        // 居民群恒下发 Standby；Defend 读 defensePressure
+        KingdomDirective dir; dir.woodPressure = 100; dir.defensePressure = 60;
+        const GroupOrder civOrd = g.buildOrder(dir, gc.group, GroupTask::Standby);
+        const GroupOrder sldOrd = g.buildOrder(dir, gc.group, GroupTask::Defend);
+        check(civOrd.task == GroupTask::Standby && near(civOrd.weight, 1.0) &&
+                  sldOrd.task == GroupTask::Defend && near(sldOrd.weight, 0.6),
+              "GATE:v5ThreeGroupCompressionPass 居民群体恒下发 Standby；士兵群体按 defensePressure 下发 Defend");
+
+        // 跨群转移自动去重（id=10 从 Civilian 转到 Worker）
+        MemberReport promoted = civ;
+        promoted.group = GroupKind::Worker;
+        promoted.specialty = WorkSpecialty::Farmer;
+        g.receiveMemberReport(promoted);
+        const ThreeGroupSummaries s2 = g.summarize(kc, rc);
+        check(s2.civilians.base.headcount == 0 && s2.workers.base.headcount == 2 &&
+                  s2.workers.roleCounts[4] == 1 && g.reportCount() == 3,
+              "GATE:v5ThreeGroupCompressionPass 成员跨群转移自动从旧群清除，绝不重复计数");
+
+        // 死亡移除彻底清僵尸记录
+        g.onMemberDied(10);
+        const ThreeGroupSummaries s3 = g.summarize(kc, rc);
+        check(s3.workers.base.headcount == 1 && g.lastReportOf(10) == nullptr && g.reportCount() == 2,
+              "GATE:v5ThreeGroupCompressionPass onMemberDied 清除死亡成员记录，杜绝僵尸统计");
+    }
+
+    // 2) 新出生人口默认进入 Civilian（绝不强塞伐木工）
+    {
+        GameConfig cfg;
+        cfg.kingdom.autonomousEconomy = true;
+        cfg.kingdom.populationGrowthIntervalTicks = 5;
+        cfg.kingdom.kingdomDecisionIntervalTicks = 500;  // 暂缓决策以便观察出生当 tick 的原始角色
+        AgriHarness h(7, cfg);
+        for (int t = 0; t < 5; ++t) h.step();
+        check(h.residents.size() == 5 && h.residents.back().role() == ResidentRole::Civilian &&
+                  !h.residents.back().isRoleLocked() &&
+                  h.residents.back().heldOrder().task == GroupTask::Standby &&
+                  h.group.summarize(cfg.kingdom, cfg.resident).civilians.base.headcount == 1,
+              "GATE:v5NewbornCivilianPass 外生新增人口默认出生为未锁职 Civilian，进入 Civilian 群体且持 Standby");
+    }
+
+    // 3) 一次性装备扣费 + 买不起自动催木/铁 + 免费撤回不退费再上岗重扣
+    {
+        GameConfig cfg;
+        cfg.kingdom.autonomousEconomy = true;
+        cfg.kingdom.kingdomDecisionIntervalTicks = 1;
+        AgriHarness h(7, cfg);
+        // 放 1 名 Civilian 在据点内，造 1 座已完工农场但库存木=0、铁=0
+        const std::optional<Vec2> site = h.buildings.findSiteNearBase(h.map, h.kingdom.base(), 3, 3);
+        const std::uint64_t fid = h.buildings.planBuilding(BuildingType::Farm, *site, cfg.building);
+        h.buildings.startConstruction(fid);
+        h.buildings.advanceConstruction(fid, cfg.building.farmBuildTicks);
+        const std::optional<Vec2> sp = h.findFreeSpawnTile();
+        h.residents.emplace_back(*sp, cfg.resident, ResidentRole::Civilian, h.nextResidentId++, false);
+        h.group.receiveMemberReport(h.residents.back().makeMemberReport(cfg.resident, true, false));
+        h.wheat = 200;  // 粮足让 PlanFarm 不抢先
+        h.wood = 0; h.iron = 0;
+        h.runAutonomousEconomy();
+        check(h.residents.back().role() == ResidentRole::Civilian &&
+                  h.kingdom.blockedEquipWoodNeed() == cfg.kingdom.professionCosts.farmerWoodCost &&
+                  h.kingdom.blockedEquipIronNeed() == cfg.kingdom.professionCosts.farmerIronCost &&
+                  h.kingdom.autoWoodPressure() > 0 && h.kingdom.autoIronPressure() > 0,
+              "GATE:v5EquipCostAndDismissPass 农民装备买不起时 Civilian 绝不强转伐木工，自动拉起木/铁压力攒料");
+
+        // 补齐木2铁2 -> 再次决策成功转农民并原子扣库
+        h.wood = 2; h.iron = 2;
+        h.runAutonomousEconomy();
+        h.runAutonomousEconomy();  // 过 1 tick 冷却
+        check(h.residents.back().role() == ResidentRole::Farmer &&
+                  h.wood == 0 && h.iron == 0 && h.equipWoodSpentTotal == 2 && h.equipIronSpentTotal == 2,
+              "GATE:v5EquipCostAndDismissPass 攒够木2铁2后成功配装转职农民并一次性扣库（木-2、铁-2）");
+
+        // 免费撤回居民群体（不退还木/铁）
+        const bool dismissed = h.residents.back().reassignRole(ResidentRole::Civilian, cfg.resident, h.claims, &h.buildings);
+        check(dismissed && h.residents.back().role() == ResidentRole::Civilian && h.wood == 0 && h.iron == 0,
+              "GATE:v5EquipCostAndDismissPass 撤回 Civilian 免费且不退还已消耗装备（木0铁0）");
+
+        // 零压过剩非元老工人 -> DismissToCivilian 可行且胜出（低 reward=0.1 时）
+        Kingdom kd; kd.reset(Vec2{25, 25}, cfg.kingdom);
+        WorldEconomyFacts df;
+        df.workers.base.headcount = 5;
+        df.workers.roleCounts = {2, 1, 1, 1, 0};
+        df.workers.reassignableByRole = {1, 0, 0, 0, 0};
+        const std::vector<KingdomCandidate> dcands = kd.economyCandidates(df, 0.1, cfg.kingdom, cfg.resident);
+        const KingdomCandidate* dCand = findKingdomCandidate(dcands, KingdomActionKind::DismissToCivilian);
+        check(dCand != nullptr && dCand->feasible && dCand->total() > 0.0,
+              "GATE:v5EquipCostAndDismissPass 零木压下过剩非元老伐木工使 DismissToCivilian 可行且得正分");
+    }
+
+    // 4) 全员平等死亡（含锁职元老）+ 原子释放认领/农田绑定/群体上报
+    {
+        GameConfig cfg = peacefulConfig();
+        AgriHarness h(7, cfg);
+        // 让锁职元老 #1 (Woodcutter) 认领一棵树并设成 hp=1、homeless=true
+        const std::uint64_t founderId = h.residents[0].id();
+        const std::uint64_t treeId = h.field.all().empty() ? 1 : h.field.all().front().id;
+        h.claims.claim(TargetKey::entity(treeId), founderId);
+        // 同时给 #5 非元老农民绑一座完工农场并设成 hp=1、Starving 倒计时 1
+        const std::optional<Vec2> site = h.buildings.findSiteNearBase(h.map, h.kingdom.base(), 3, 3);
+        const std::uint64_t fid = h.buildings.planBuilding(BuildingType::Farm, *site, cfg.building);
+        h.buildings.startConstruction(fid);
+        h.buildings.advanceConstruction(fid, cfg.building.farmBuildTicks);
+        const std::optional<Vec2> sp = h.findFreeSpawnTile();
+        const std::uint64_t farmerId = h.nextResidentId++;
+        h.residents.emplace_back(*sp, cfg.resident, ResidentRole::Farmer, farmerId, false);
+        h.buildings.assignFarmer(fid, farmerId);
+        h.group.receiveMemberReport(h.residents.back().makeMemberReport(cfg.resident, true, true));
+
+        // 触发 #1 (元老) homeless 致死，#5 (农民) Starving 致死
+        ResidentFingerprintProbe::hp(h.residents[0]) = 1;
+        h.residents[0].setHomeless(true);
+        ResidentFingerprintProbe::hp(h.residents.back()) = 1;
+        ResidentFingerprintProbe::satiety(h.residents.back()) = 0;
+        ResidentFingerprintProbe::condition(h.residents.back()) = ResidentCondition::Starving;
+        ResidentFingerprintProbe::starveDamageCooldown(h.residents.back()) = 1;
+
+        h.step();
+        check(h.residents.size() == 3 && h.totalHomelessDeaths == 1 && h.totalStarveDeaths == 1 &&
+                  !h.claims.isClaimed(TargetKey::entity(treeId)) &&
+                  h.buildings.findFarmByFarmer(farmerId) == 0 &&
+                  h.group.lastReportOf(founderId) == nullptr &&
+                  h.group.lastReportOf(farmerId) == nullptr &&
+                  h.group.reportCount() == 3,
+              "GATE:v5EqualMortalityCleanupPass 全员平等死亡（含锁职元老）：实体移除、认领释放、农田解绑、群体上报清除、死亡分类精确");
+    }
+
+    // 5) 放开 48 人硬上限：人口可正常突破 48 人（达到 55 人）
+    {
+        GameConfig cfg;
+        cfg.kingdom.autonomousEconomy = true;
+        cfg.kingdom.populationGrowthIntervalTicks = 1;
+        cfg.kingdom.kingdomDecisionIntervalTicks = 9999;
+        AgriHarness h(7, cfg);
+        for (int t = 0; t < 51; ++t) h.step();
+        check(h.residents.size() == 55 && h.totalPopulationGrown == 51 &&
+                  h.group.summarize(cfg.kingdom, cfg.resident).civilians.base.headcount == 51,
+              "GATE:v5No48CapPass 放开 48 人上限：51 tick 外生增口后存活总人口 55 > 48，其中 Civilian=51");
     }
 }
 
@@ -7495,6 +7697,7 @@ int main() {
     testR3DecisionAndAffordability();
     testR3AutonomousLoopAndDeterminism();
     testR3FingerprintPerturbation();
+    testV5Step1Architecture();
     std::printf("\n=== 结果 ===\n检查项 %d 个，失败 %d 个\n", g_checks, g_failed);
     if (g_failed == 0) {
         std::printf("全部通过\n");

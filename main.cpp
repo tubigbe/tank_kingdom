@@ -36,7 +36,7 @@ using Clock = std::chrono::steady_clock;
 
 // 共享无头模拟编排层（include/simulation.h）：main 与 sim_bench 的唯一真相源。
 using tk::sim::Game;
-using tk::sim::buildEconomySnapshot;
+using tk::sim::buildEconomyFacts;
 using tk::sim::fingerprintHex;
 using tk::sim::shortFingerprint;
 using tk::sim::startNewGame;
@@ -256,7 +256,7 @@ tk::RenderState makeRenderState(const Game& game, const UiState& ui, const tk::G
     state.buildings = &game.buildings;
     state.buildingConfig = &cfg.building;
     state.base = &game.kingdom.base();
-    state.demand = &game.kingdom.demand();
+    state.directive = &game.kingdom.directive();
     state.order = &game.woodOrder;
     state.meatOrder = &game.meatOrder;
     state.ironOrder = &game.ironOrder;
@@ -275,24 +275,30 @@ tk::RenderState makeRenderState(const Game& game, const UiState& ui, const tk::G
     state.targetMeat = game.kingdom.targetMeat();
     state.meatDeficit = game.kingdom.deficit(tk::CarryResource::Meat, game.meat);
     state.meatBatchSize = game.kingdom.batchSize(tk::CarryResource::Meat);
-    state.manualMeatPressure = game.kingdom.manualMeatPressure();
-    state.hungerMeatPressure = game.kingdom.hungerMeatPressure();
+    state.manualMeatPressure = game.kingdom.manualFoodPressure();
+    state.hungerMeatPressure = game.kingdom.hungerFoodPressure();
     state.iron = game.iron;
     state.targetIron = game.kingdom.targetIron();
     state.ironDeficit = game.kingdom.deficit(tk::CarryResource::Iron, game.iron);
     state.ironBatchSize = game.kingdom.batchSize(tk::CarryResource::Iron);
+    state.manualIronPressure = game.kingdom.manualIronPressure();
+    state.autoIronPressure = game.kingdom.autoIronPressure();
     state.wheat = game.wheat;
     state.manualWoodPressure = game.kingdom.manualWoodPressure();
     state.autoWoodPressure = game.kingdom.autoWoodPressure();
     state.wheatDeliveredTotal = game.wheatDeliveredTotal;
     state.wheatEatenTotal = game.wheatEatenTotal;
-    // Round 3：开启自主经济时附带纯奖励/边界可达/最新王国决策只读快照（默认关不改变旧面板）。
+    state.hasGroupSummaries = true;
+    state.groupSummaries = game.group.summarize(cfg.kingdom, cfg.resident);
+    state.totalStarveDeaths = game.totalStarveDeaths;
+    state.totalHomelessDeaths = game.totalHomelessDeaths;
+    // 开启自主经济时附带纯奖励/边界可达/最新王国决策只读快照（默认关不改变旧面板）。
     state.autonomousEconomy = cfg.kingdom.autonomousEconomy;
     if (cfg.kingdom.autonomousEconomy) {
         const tk::BoundaryReachMetrics boundary = game.kingdom.computeBoundaryMetrics(
             game.map.width(), game.map.height(), cfg.resident, cfg.kingdom);
-        const tk::KingdomEconomySnapshot snap = buildEconomySnapshot(game, cfg);
-        state.kingdomReward = game.kingdom.computeKingdomReward(snap, boundary, cfg.resident);
+        const tk::WorldEconomyFacts facts = buildEconomyFacts(game, cfg);
+        state.kingdomReward = game.kingdom.computeKingdomReward(facts, boundary, cfg.resident);
         state.boundaryMapRadius = boundary.mapBoundaryRadius;
         state.boundaryTankRadius = boundary.tankRadius;
         state.boundarySatietyRequired = boundary.boundarySatietyRequired;
@@ -340,6 +346,17 @@ std::string residentSummary(const Game& game, std::size_t i, const tk::GameConfi
 }
 
 void printSummary(const Game& game, const tk::GameConfig& cfg) {
+    const tk::ThreeGroupSummaries groups = game.group.summarize(cfg.kingdom, cfg.resident);
+    const int reportedHungry =
+        groups.civilians.base.hungryCount + groups.workers.base.hungryCount +
+        groups.soldiers.base.hungryCount;
+    const int reportedWeakened =
+        groups.civilians.base.weakenedCount + groups.workers.base.weakenedCount +
+        groups.soldiers.base.weakenedCount;
+    const int reportedStarving =
+        groups.civilians.base.starvingCount + groups.workers.base.starvingCount +
+        groups.soldiers.base.starvingCount;
+
     std::cout << "\n===== 这一局 =====\n";
     std::cout << "种子     : " << game.seed << "\n";
     std::cout << "地图     : " << game.map.width() << " x " << game.map.height() << "\n";
@@ -347,24 +364,27 @@ void printSummary(const Game& game, const tk::GameConfig& cfg) {
     std::cout << "木材     : " << game.wood << "\n";
     std::cout << "目标木材 : " << game.kingdom.targetWood() << "\n";
     std::cout << "木材缺口 : " << game.kingdom.deficit(tk::CarryResource::Wood, game.wood) << "\n";
-    std::cout << "木头压力 : " << game.kingdom.demand().woodPressure << "\n";
+    std::cout << "木头压力 : " << game.kingdom.directive().woodPressure << "\n";
     std::cout << "手动木压 : " << game.kingdom.manualWoodPressure() << "\n";
     std::cout << "自动木压 : " << game.kingdom.autoWoodPressure() << "\n";
     std::cout << "肉类     : " << game.meat << "\n";
     std::cout << "目标肉类 : " << game.kingdom.targetMeat() << "\n";
     std::cout << "肉类缺口 : " << game.kingdom.deficit(tk::CarryResource::Meat, game.meat) << "\n";
-    std::cout << "肉类压力 : " << game.kingdom.demand().meatPressure << "\n";
-    std::cout << "手动肉压 : " << game.kingdom.manualMeatPressure() << "\n";
-    std::cout << "饥饿肉压 : " << game.kingdom.hungerMeatPressure() << "\n";
-    std::cout << "上报饥饿 : " << game.kingdom.reportedHungryCount(cfg.kingdom) << "\n";
-    std::cout << "上报虚弱 : " << game.kingdom.reportedWeakenedCount() << "\n";
-    std::cout << "上报饥饿态 : " << game.kingdom.reportedStarvingCount() << "\n";
+    std::cout << "肉类压力 : " << game.kingdom.directive().foodPressure << "\n";
+    std::cout << "手动肉压 : " << game.kingdom.manualFoodPressure() << "\n";
+    std::cout << "饥饿肉压 : " << game.kingdom.hungerFoodPressure() << "\n";
+    std::cout << "上报饥饿 : " << reportedHungry << "\n";
+    std::cout << "上报虚弱 : " << reportedWeakened << "\n";
+    std::cout << "上报饥饿态 : " << reportedStarving << "\n";
+    std::cout << "三群体   : 居民" << groups.civilians.base.headcount << " 工作"
+              << groups.workers.base.headcount << " 士兵" << groups.soldiers.base.headcount
+              << " | 饿死" << game.totalStarveDeaths << " 无房死" << game.totalHomelessDeaths
+              << "\n";
     if (cfg.kingdom.autonomousEconomy) {
-        // 退出观测摘要（纯奖励/边界往返物理/自然增口与动态转职计数）。
         const tk::BoundaryReachMetrics boundary = game.kingdom.computeBoundaryMetrics(
             game.map.width(), game.map.height(), cfg.resident, cfg.kingdom);
-        const tk::KingdomEconomySnapshot snap = buildEconomySnapshot(game, cfg);
-        const double reward = game.kingdom.computeKingdomReward(snap, boundary, cfg.resident);
+        const tk::WorldEconomyFacts facts = buildEconomyFacts(game, cfg);
+        const double reward = game.kingdom.computeKingdomReward(facts, boundary, cfg.resident);
         char rewardText[32];
         std::snprintf(rewardText, sizeof(rewardText), "%.4f", reward);
         std::cout << "奖励分   : " << rewardText << "\n";
@@ -375,6 +395,9 @@ void printSummary(const Game& game, const tk::GameConfig& cfg) {
         std::cout << "自动建农场数 : " << game.totalFarmsAutoPlanned << "\n";
         std::cout << "自然增口 : " << game.totalPopulationGrown << "\n";
         std::cout << "动态转职 : " << game.totalRoleReassignments << "\n";
+        std::cout << "撤回居民 : " << game.totalDismissals << "\n";
+        std::cout << "装备耗木 : " << game.equipWoodSpentTotal << "\n";
+        std::cout << "装备耗铁 : " << game.equipIronSpentTotal << "\n";
         std::cout << "增长周期 : " << cfg.kingdom.populationGrowthIntervalTicks << "\n";
     }
     std::cout << "累计交肉 : " << game.meatDeliveredTotal << "\n";
@@ -385,9 +408,11 @@ void printSummary(const Game& game, const tk::GameConfig& cfg) {
     std::cout << "铁矿     : " << game.iron << "\n";
     std::cout << "目标铁矿 : " << game.kingdom.targetIron() << "\n";
     std::cout << "铁矿缺口 : " << game.kingdom.deficit(tk::CarryResource::Iron, game.iron) << "\n";
-    std::cout << "铁矿压力 : " << game.kingdom.demand().ironPressure << "\n";
-    std::cout << "建造压力 : " << game.kingdom.demand().buildPressure << "\n";
-    std::cout << "农耕压力 : " << game.kingdom.demand().farmPressure << "\n";
+    std::cout << "铁矿压力 : " << game.kingdom.directive().ironPressure << "\n";
+    std::cout << "手动铁压 : " << game.kingdom.manualIronPressure() << "\n";
+    std::cout << "自动铁压 : " << game.kingdom.autoIronPressure() << "\n";
+    std::cout << "建造压力 : " << game.kingdom.directive().buildPressure << "\n";
+    std::cout << "农耕压力 : " << game.kingdom.directive().farmPressure << "\n";
     std::cout << "农场规划 : " << game.buildings.plannedCount(tk::BuildingType::Farm) << "\n";
     std::cout << "农场施工 : " << game.buildings.underConstructionCount(tk::BuildingType::Farm) << "\n";
     std::cout << "农场完工 : " << game.buildings.completedCount(tk::BuildingType::Farm) << "\n";
@@ -526,12 +551,24 @@ int runGame(const Options& opt) {
 
         if (opt.traceEveryTicks > 0 &&
             game.tick % static_cast<std::uint64_t>(opt.traceEveryTicks) == 0) {
+            const tk::ThreeGroupSummaries tg =
+                game.group.summarize(opt.config.kingdom, opt.config.resident);
+            const int traceHungry =
+                tg.civilians.base.hungryCount + tg.workers.base.hungryCount +
+                tg.soldiers.base.hungryCount;
+            const int traceWeak =
+                tg.civilians.base.weakenedCount + tg.workers.base.weakenedCount +
+                tg.soldiers.base.weakenedCount;
+            const int traceStarving =
+                tg.civilians.base.starvingCount + tg.workers.base.starvingCount +
+                tg.soldiers.base.starvingCount;
             std::fprintf(stderr,
                          "# tick=%-6llu hash=%s wood=%-3d meat=%-3d iron=%-3d press=%d/%d/%d "
                          "trees=%-3d ore=%-3d residents=%zu",
                          static_cast<unsigned long long>(game.tick), fullFp.c_str(),
-                         game.wood, game.meat, game.iron, game.kingdom.demand().woodPressure,
-                         game.kingdom.demand().meatPressure, game.kingdom.demand().ironPressure,
+                         game.wood, game.meat, game.iron, game.kingdom.directive().woodPressure,
+                         game.kingdom.directive().foodPressure,
+                         game.kingdom.directive().ironPressure,
                          game.resources.countType(tk::ResourceType::Tree), game.map.oreTileCount(),
                          game.residents.size());
             for (std::size_t i = 0; i < game.residents.size(); ++i) {
@@ -541,15 +578,11 @@ int runGame(const Options& opt) {
                              r.position().x, r.position().y, tk::carryResourceName(r.carryingType()),
                              r.carryingAmount(), r.carryCapacity());
             }
-            // v4 观测扩展（追加在行尾，不改变既有字段/正则）：两路肉压、据点内上报统计、
-            // 观测累计交肉/吃肉、每名居民的饱食/血量/虚弱/饥饿/进食冷却。只读，不影响世界。
-            // 末尾追加新字段 starving（上报口径），保持既有字段顺序与前缀兼容。
             std::fprintf(stderr,
                          " | manualMeat=%d hungerMeat=%d hungry=%d weak=%d meatIn=%d meatOut=%d starving=%d",
-                         game.kingdom.manualMeatPressure(), game.kingdom.hungerMeatPressure(),
-                         game.kingdom.reportedHungryCount(opt.config.kingdom),
-                         game.kingdom.reportedWeakenedCount(), game.meatDeliveredTotal,
-                         game.meatEatenTotal, game.kingdom.reportedStarvingCount());
+                         game.kingdom.manualFoodPressure(), game.kingdom.hungerFoodPressure(),
+                         traceHungry, traceWeak, game.meatDeliveredTotal,
+                         game.meatEatenTotal, traceStarving);
             for (std::size_t i = 0; i < game.residents.size(); ++i) {
                 const tk::Resident& r = game.residents[i];
                 std::fprintf(stderr,

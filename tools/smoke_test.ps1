@@ -407,7 +407,7 @@ Check ($vr.StdOut -match "全部通过") "verify.exe 输出 全部通过"
 Check ($vTotal -ge 1450) "verify.exe 断言项数 >= 1450（含新增外生增口/锁职/动态转职全量门控）" "total=$vTotal"
 Check ($vFail -eq 0) "verify.exe 失败 0 项" "fail=$vFail"
 Check ($vr.StdOut -notmatch "(?m)^\s*FAIL\b") "verify.exe 输出没有 FAIL 行"
-$v4Keywords = @("v4 Stage 2", "三态", "Weakened", "Starving", "饥饿肉压", "虚弱", "饱食", "吃生肉", "闭环", "指纹", "无按键自发闭环", "全字段指纹", "上报", "上报饥饿态", "叠加", "饥饿阈值边界80/81", "BrightRed(91)", "BrightYellow(93)", "猎人特质", "动态注意力 B2", "精确加权往返饱食门控", "饱食不足以完成往返", "healFloor=0.25", "无承诺期", "399922c37ff9e914","R7 标定 DecisionConfig.alpha 精确为 3.20","R7 标定 DecisionConfig.alphaGroupSuppression 精确为 0.20","R7 标定 wheatYieldPerTile 默认 3","4276de165a60a0ea","8f9c211d247fcd35","3c040a8f86abcd18","93386ddcf01281fe")
+$v4Keywords = @("v4 Stage 2", "三态", "Weakened", "Starving", "饥饿肉压", "虚弱", "饱食", "吃生肉", "闭环", "指纹", "无按键自发闭环", "全字段指纹", "上报", "上报饥饿态", "叠加", "饥饿阈值边界80/81", "BrightRed(91)", "BrightYellow(93)", "猎人特质", "动态注意力 B2", "精确加权往返饱食门控", "饱食不足以完成往返", "healFloor=0.25", "无承诺期", "5c8a9fb0de61b5c9","R7 标定 DecisionConfig.alpha 精确为 3.20","R7 标定 DecisionConfig.alphaGroupSuppression 精确为 0.20","R7 标定 wheatYieldPerTile 默认 3","46fcddf8966d56d6","2380a11a13e97d19","f82bb374bce5b4e3","95664d5a6c25d0da","GATE:v5ThreeGroupCompressionPass","GATE:v5NewbornCivilianPass","GATE:v5EquipCostAndDismissPass","GATE:v5EqualMortalityCleanupPass","GATE:v5No48CapPass")
 $vMiss = @($v4Keywords | Where-Object { $vr.StdOut.IndexOf($_) -lt 0 })
 Check ($vMiss.Count -eq 0 -and $vr.StdOut -match "TANK KINGDOM 自检 v4 Stage 2") "verify.exe 输出覆盖 v4 Stage 2 生理三态、农业底座与自主演化关键断言" ($vMiss -join " , ")
 Write-Host "  [VERIFY-METRICS] title=TANK KINGDOM 自检 v4 Stage 2 total=$vTotal fail=$vFail exit=$($vr.ExitCode) v4Keywords=$($v4Keywords.Count - $vMiss.Count)/$($v4Keywords.Count)" -ForegroundColor Yellow
@@ -452,7 +452,7 @@ $long1 = Run-Game @("--seed","7","--script",$noInput900,"--frames","900","--spee
 $long10 = Run-Game @("--seed","7","--script",$noInput900,"--frames","90","--speed","10","--turbo","--plain","--view","10x6")
 $long10sleep = Run-Game @("--seed","7","--script",$noInput900,"--frames","90","--speed","10","--plain","--view","10x6")
 $lf05 = Get-Fingerprint $long05.StdOut; $lf1 = Get-Fingerprint $long1.StdOut; $lf10 = Get-Fingerprint $long10.StdOut; $lf10s = Get-Fingerprint $long10sleep.StdOut
-$longExpected = "e0704bc3e45a026e"
+$longExpected = "20b3fe8b9b1e0a1b"
 Check ($long05.ExitCode -eq 0 -and $long1.ExitCode -eq 0 -and $long10.ExitCode -eq 0 -and $long10sleep.ExitCode -eq 0) "v4 长程动态 900 tick 四种运行退出码均为 0"
 Check ($lf05 -eq $longExpected -and $lf1 -eq $longExpected -and $lf10 -eq $longExpected -and $lf10s -eq $longExpected) "v4 长程动态 seed7 900 tick 无输入：0.5x(turbo,900帧)/1x(turbo,900帧)/10x(turbo,90帧)/10x(带 sleep,90帧) 指纹均为 $longExpected" "$lf05 $lf1 $lf10 $lf10s"
 Check ((Get-SummaryInt $long05.StdOut "经过 tick") -eq 900 -and (Get-SummaryInt $long1.StdOut "经过 tick") -eq 900 -and (Get-SummaryInt $long10.StdOut "经过 tick") -eq 900 -and (Get-SummaryInt $long10sleep.StdOut "经过 tick") -eq 900) "长程动态四种倍速/帧数换算都恰好推进 900 tick"
@@ -528,7 +528,7 @@ $mWeak = @($nWeak | Where-Object { $rtWeak.IndexOf($_) -lt 0 })
 Check ($mWeak.Count -eq 0) "tick7000 100x50 重负载实测帧：右栏两路肉压完整；#1 伐木工 Work 饱8、#2 工匠 Idle 饱81、#3 猎人 Work 饱0 [虚弱]、#4 矿工 Work 饱20" ($mWeak -join " , ")
 Check (([regex]::Matches($rtWeak, "\[虚弱\]")).Count -eq 1 -and ([regex]::Matches($rtWeak, "\[饥饿\]")).Count -eq 0 -and $rtWeak -match "手持 Hunt \[狩猎\] beta=1\.000 饱0 血100 \[虚弱\]") "tick7000 重负载 '123'：右栏恰 1 处 [虚弱]（仅 #3 猎人 Weakened，不扣血、仍在 Work），0 处 [饥饿]"
 Check ($weakRun.StdOut -match "居民 #1 .*伐木工 #1 .*状态=Work .*饱食=8/100 血量=100/100 虚弱=否 生理=Healthy \[健康\]" -and $weakRun.StdOut -match "居民 #2 .*工匠 #2 .*状态=Idle 背负=None 0/1 .*饱食=81/100 血量=100/100 虚弱=否 生理=Healthy \[健康\]" -and $weakRun.StdOut -match "居民 #3 .*猎人 #3 .*状态=Work 背负=None 0/6 .*饱食=0/100 血量=100/100 虚弱=是 生理=Weakened \[虚弱\]" -and $weakRun.StdOut -match "居民 #4 .*矿工 #4 .*状态=Work 背负=None 0/3 .*饱食=20/100 血量=100/100 虚弱=否 生理=Healthy \[健康\]") "tick7000 摘要三态：#1 伐木工/#2 工匠/#4 矿工均 Healthy 血量100；猎人 #3 sat0 hp100 虚弱=是 生理=Weakened [虚弱]"
-Check ((Get-Fingerprint $weakRun.StdOut) -eq "0ebf3490389b1611" -and (Get-SummaryInt $weakRun.StdOut "累计交肉") -eq 252 -and (Get-SummaryInt $weakRun.StdOut "累计吃肉") -eq 252 -and (Get-SummaryInt $weakRun.StdOut "肉类") -eq 0) "tick7000 重负载三态指纹=0ebf3490389b1611；交肉252-吃肉252=库存0" (Get-Fingerprint $weakRun.StdOut)
+Check ((Get-Fingerprint $weakRun.StdOut) -eq "a551011ed76c7319" -and (Get-SummaryInt $weakRun.StdOut "累计交肉") -eq 252 -and (Get-SummaryInt $weakRun.StdOut "累计吃肉") -eq 252 -and (Get-SummaryInt $weakRun.StdOut "肉类") -eq 0) "tick7000 重负载三态指纹=a551011ed76c7319；交肉252-吃肉252=库存0" (Get-Fingerprint $weakRun.StdOut)
 Check ($weakRun.StdOut -notmatch "Traceback|Assertion failed|terminate called") "tick7000 重负载长程动态未崩溃/无异常终止文本"
 
 # --view 40x15 与 --view 4x3
@@ -890,7 +890,7 @@ if ($eCardsOk) {
 }
 Check $eCardsOk "E2E[终态] 居民摘要（R7）：猎人#3 交肉4/吃1补给后曾归巢补给，tick899 再被下一轮饥饿需求拉起为据点内 Work (25,29) 饱食84/血量100健康；#1/#2/#4 在巢 Idle；饱食 80/80/84/80、血量均100、虚弱均否" "cards=$(($eCards | ForEach-Object { "#$($_.Index) $($_.State) ($($_.X),$($_.Y)) $($_.Carry) sat$($_.Satiety) hp$($_.Hp) weak$($_.Weak)" }) -join ' | ')"
 Check ($eRows[899].Res[2].State -eq 'Work' -and $eRows[899].Res[2].Carry -eq 'None' -and $eRows[899].Res[2].CarryN -eq 0 -and $eRows[899].Res[2].CarryCap -eq 6 -and $eRows[899].Sat[2].Sat -eq 84 -and $eRows[899].Sat[2].Hp -eq 100) "E2E[终态] trace 末行猎人 #3：R7 实测已再次接到饥饿催单离巢 Work(25,29)、背 None 0/6、sat84/hp100/weak0；与摘要一致" "t900 #3 $($eFinal.Res[2].State) ($($eFinal.Res[2].X),$($eFinal.Res[2].Y)) $($eFinal.Res[2].Carry) $($eFinal.Res[2].CarryN)/$($eFinal.Res[2].CarryCap) sat=$($eFinal.Sat[2].Sat) hp=$($eFinal.Sat[2].Hp)"
-$eFinalExpected = "e0704bc3e45a026e"
+$eFinalExpected = "20b3fe8b9b1e0a1b"
 Check ($finalFp -eq $eFinalExpected -and $finalFp -eq $eFinal.Hash -and $finalFp -eq $lf1) "E2E[终态] 最终状态指纹=$finalFp（实测 seed7 无输入900tick = $eFinalExpected，与长程确定性一致）" "summary=$finalFp trace=$($eFinal.Hash) long=$lf1"
 Test-V4Ledger $eOut "闭环E2E600终态"
 
@@ -900,7 +900,7 @@ Write-Section "9. v4 生理三态 E2E（一）：seed7 100x50 重负载 '123' �
 $s2Trace = Run-Game @("--seed","7","--width","100","--height","50","--frames","700","--speed","10","--turbo","--plain","--view","10x6","--trace","1","--script",$weakScript)
 $s2Out = $s2Trace.StdOut
 $s2Rows = @(Parse-Trace $s2Trace.StdErr)
-Check ($s2Trace.ExitCode -eq 0 -and (Get-Fingerprint $s2Out) -eq "0ebf3490389b1611") "三态重负载 7000 tick 确定性（100x50）：退出码0，指纹=0ebf3490389b1611" (Get-Fingerprint $s2Out)
+Check ($s2Trace.ExitCode -eq 0 -and (Get-Fingerprint $s2Out) -eq "a551011ed76c7319") "三态重负载 7000 tick 确定性（100x50）：退出码0，指纹=a551011ed76c7319" (Get-Fingerprint $s2Out)
 Test-V4Ledger $s2Out "三态重负载7000"
 Check ((Get-SummaryInt $s2Out "累计交肉") -eq 252 -and (Get-SummaryInt $s2Out "累计吃肉") -eq 252 -and (Get-SummaryInt $s2Out "肉类") -eq 0 -and (Get-SummaryInt $s2Out "饥饿肉压") -eq 100 -and (Get-SummaryInt $s2Out "手动肉压") -eq 100 -and (Get-SummaryInt $s2Out "肉类压力") -eq 100) "三态重负载7000 tick 摘要：交肉252=吃肉252库存0；手动+饥饿肉压封顶100"
 $s2Cards = @(Get-ResidentCards $s2Out)
@@ -936,7 +936,7 @@ $triScript = "123" * 2930
 $triPlain = Run-Game @("--seed","7","--width","100","--height","50","--frames","879","--speed","10","--turbo","--plain","--view","50x50","--trace","10","--script",$triScript)
 $triOut = $triPlain.StdOut
 $triRows = @(Parse-Trace $triPlain.StdErr)
-Check ($triPlain.ExitCode -eq 0 -and (Get-Fingerprint $triOut) -eq "475495ad2d2bb189" -and (Get-SummaryInt $triOut "经过 tick") -eq 8790) "重负载 8790 tick 确定性（100x50）：退出码0，经过 tick=8790，指纹=475495ad2d2bb189" (Get-Fingerprint $triOut)
+Check ($triPlain.ExitCode -eq 0 -and (Get-Fingerprint $triOut) -eq "5cda7cbf833a4fc4" -and (Get-SummaryInt $triOut "经过 tick") -eq 8790) "重负载 8790 tick 确定性（100x50）：退出码0，经过 tick=8790，指纹=5cda7cbf833a4fc4" (Get-Fingerprint $triOut)
 Test-V4Ledger $triOut "重负载8790"
 Test-TraceInvariants $triRows "重负载8790"
 $triF = Get-LastFrame $triOut 52
@@ -955,7 +955,7 @@ $agOut = $agriLong10.StdOut
 $agOut50 = $agriLong50.StdOut
 $agFp10 = Get-Fingerprint $agOut
 $agFp50 = Get-Fingerprint $agOut50
-$agriFinalFp = "93386ddcf01281fe"
+$agriFinalFp = "95664d5a6c25d0da"
 Check ($agriLong10.ExitCode -eq 0 -and $agriLong50.ExitCode -eq 0 -and (Get-SummaryInt $agOut "经过 tick") -eq 3000 -and $agFp10 -eq $agriFinalFp -and $agFp50 -eq $agriFinalFp) "农业 3000 tick 无手动输入确定性：10x6 与 50x50 状态指纹均=$agriFinalFp（与 verify AgriHarness 一致）" "fp=$agFp10/$agFp50"
 $agriWoodIn = Get-SummaryInt $agOut "累计交木"
 $agriWoodUsed = Get-SummaryInt $agOut "累计耗木"
@@ -981,7 +981,7 @@ $r3View = Run-Game @("--seed","7","--auto-economy","--script",$r3Script,"--frame
 $r3ViewOut = $r3View.StdOut
 $r3Fp = Get-Fingerprint $r3Out
 $r3ViewFp = Get-Fingerprint $r3ViewOut
-$r3ExpectedFp = "bcf0eb59bab387dc"
+$r3ExpectedFp = "15eb1f425e27b98b"
 Check ($r3Small.ExitCode -eq 0 -and $r3View.ExitCode -eq 0 -and (Get-SummaryInt $r3Out "经过 tick") -eq 3000 -and $r3Fp -eq $r3ExpectedFp -and $r3ViewFp -eq $r3ExpectedFp) "自主演化 3000 tick 确定性：--auto-economy 零按键双视图（10x6/50x50）状态指纹均为 $r3ExpectedFp" "fp=$r3Fp/$r3ViewFp"
 
 $r3Grown = Get-SummaryInt $r3Out "自然增口"

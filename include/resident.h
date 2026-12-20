@@ -51,11 +51,17 @@ enum class ResidentRole {
     Woodcutter,  // 伐木工：attack=0，砍树 6 tick，背 1 木材
     Hunter,      // 猎人：attack=rcfg.hunterAttack（默认 15），免疫饥饿扣血（进 Weakened），吃肉恢复 2x(+10)
     Miner,       // 矿工：attack=0，站在矿脉相邻可通行格读条 10 tick，背 3 铁矿
-    Builder,     // 工匠（Round 2）：attack=0，背 1，修一切建筑；独占认领 UnderConstruction 工地逐 tick 施工
-    Farmer,      // 农民（Round 2）：attack=0，背 farmerCarryCapacity（默认 12）小麦；1 对 1 绑定 1 座完工农场种收
+    Builder,     // 工匠：attack=0，背 1，修一切建筑；独占认领 UnderConstruction 工地逐 tick 施工
+    Farmer,      // 农民：attack=0，背 farmerCarryCapacity（默认 12）小麦；1 对 1 绑定 1 座完工农场种收
+    Civilian,    // 居民（v5）：无职业自由人口，在据点吃粮休息，不生产、不作战
+    Soldier,     // 士兵（v5 预留骨架）：非生产作战群体，不参与采集/建造/农耕
 };
 
-constexpr int kResidentRoleCount = 5;
+constexpr int kResidentRoleCount = 7;
+
+// 职业 -> 所属三大群体 / 轻量子专业标签（供上行 MemberReport 路由，群体层不反向依赖 resident.h）。
+[[nodiscard]] GroupKind groupOf(ResidentRole role);
+[[nodiscard]] WorkSpecialty specialtyOf(ResidentRole role);
 
 // 职业静态描述表（不含动态数值参数，供个体/渲染/编排共享单一事实源）。
 struct RoleStaticInfo {
@@ -147,10 +153,13 @@ public:
 
     int hp() const { return hp_; }
     int satiety() const { return satiety_; }
+    bool isAlive() const { return hp_ > 0; }
+    bool isHomeless() const { return homeless_; }
+    void setHomeless(bool homeless) { homeless_ = homeless; }
 
-    // ---- v4 生理三态只读查询 ----
+    // ---- 生理三态只读查询 ----
     // Healthy 正常 | Weakened 虚弱（免疫职业饿到 0：不回血、不扣血、仍可 Work/Return）|
-    // Starving 饥饿（非免疫职业饿到 0：不回血、持续扣血、不可 Work、野外原地待命）。
+    // Starving 饥饿（非免疫职业饿到 0：不回血、持续扣血至死亡、不可 Work、野外原地待命）。
     ResidentCondition condition() const { return condition_; }
     bool isWeakened() const { return condition_ == ResidentCondition::Weakened; }
     bool isStarving() const { return condition_ == ResidentCondition::Starving; }
@@ -167,8 +176,9 @@ public:
     // 其它 foodType 非法：不改任何状态并返回 0。
     int applyMeal(CarryResource foodType, const ResidentConfig& rcfg);
 
-    // 上行快照：仅在据点内由编排层交给 Kingdom::receiveReport。
-    ResidentStatusReport makeStatusReport(const ResidentConfig& rcfg) const;
+    // 上行快照（v5）：仅在据点内由编排层交给对应群体层的 GroupLayer::receiveMemberReport。
+    MemberReport makeMemberReport(const ResidentConfig& rcfg, bool insideBase,
+                                  bool boundToFarm = false) const;
 
     // 编排层在据点内新人口落地或动态转职时立即同步本职业当前群体令（与 decide 同步规则一致）。
     void syncHeldOrder(const GroupOrder& order) { heldOrder_ = order; }
@@ -327,6 +337,7 @@ private:
     // 生理三态（替代旧 bool weakened_）：satiety_<=0 时免疫职业进 Weakened、非免疫职业进 Starving；
     // 仅 applyMeal 使 satiety_>0 时回到 Healthy。静态类型 int 折入 mixInto()。
     ResidentCondition condition_ = ResidentCondition::Healthy;
+    bool homeless_ = false;           // v5：是否处于超容无家可归状态（禁食禁回血、每 tick 扣 1 血；进指纹）
 
     int moveCooldown_ = 0;
 

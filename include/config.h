@@ -163,14 +163,14 @@ struct ResidentConfig {
     // 饿到 satiety_<=0 时按职业特质分流：
     //   * 免疫职业（猎人 hunterImmuneToHungerWeakening=true）进入 Weakened（虚弱）：
     //     不回血、绝不扣血，仍可正常 Work 打猎与 Return 归巢；starveDamageCooldown_/accum 清零。
-    //   * 非免疫职业（伐木工/矿工）进入 Starving（饥饿）：停止累计消耗点，每
-    //     starveDamageIntervalTicks 扣 starveDamageAmount 点血，最多扣到 minHpFloor；
-    //     不可 Work、野外原地待命、不打断前先释放认领并转 Idle。
-    // 只有 Healthy && satiety_>0 可在据点 Rest 回血；吃肉使 satiety_>0 立即恢复 Healthy。
-    // 绝不饿死、绝不删除实体。
-    int minHpFloor = 1;                 // 饥饿扣血的最低血量（绝不归 0）
+    //   * 非免疫职业进入 Starving（饥饿）：停止累计消耗点，每 starveDamageIntervalTicks
+    //     扣 starveDamageAmount 点血，扣至 hp<=0 即真正死亡并从世界移除（v5 全员平等死亡，
+    //     含初始 4 元老，不再保留 minHpFloor 不死保底）；不可 Work、野外原地待命。
+    //   * 无家可归（homeless_==true）：每 tick 固定扣 homelessDamagePerTick 点血，且禁食禁回血。
+    // 只有 Healthy && satiety_>0 && !homeless_ 可在据点 Rest 回血；吃粮使 satiety_>0 恢复 Healthy。
     int starveDamageIntervalTicks = 10; // Starving 后每隔多少 tick 扣血一次
     int starveDamageAmount = 1;         // 每次 Starving 饥饿扣血量
+    int homelessDamagePerTick = 1;      // 无家可归时每 tick 固定扣血量（满血 100 最多撑 100 tick）
 
     // 据点内吃生肉：satiety_ <= eatTriggerSatiety 的 Idle/Rest 可申请吃 1 块，
     // 由内核 ⑥ 权威扣库存肉 1 块后才调用 applyMeal。
@@ -221,6 +221,31 @@ struct GroupConfig {
 };
 
 // ---------------------------------------------------------------------------
+// v5 职业一次性装备消耗与王国动作打分权重（集中配置，禁止逻辑硬编码）
+// ---------------------------------------------------------------------------
+struct ProfessionCostConfig {
+    int woodcutterWoodCost = 0;  // 伐木工：永久免费
+    int woodcutterIronCost = 0;
+    int minerWoodCost = 2;       // 矿工：一次性耗木
+    int minerIronCost = 0;
+    int builderWoodCost = 0;     // 工匠：一次性耗铁
+    int builderIronCost = 2;
+    int farmerWoodCost = 2;      // 农民：一次性耗木 + 铁
+    int farmerIronCost = 2;
+    int soldierWoodCost = 0;     // 士兵：预留配置位
+    int soldierIronCost = 3;
+};
+
+struct KingdomWeights {
+    double wHouse = 1.0;
+    double wFood = 1.0;
+    double wRole = 0.95;
+    double wCrisis = 0.50;
+    double wEquipCost = 0.15;
+    double wDismiss = 0.45;
+};
+
+// ---------------------------------------------------------------------------
 // 王国层参数
 //
 // 三类资源各自维护 {target, batchSize}：木 5 / 肉 6 / 铁 9。
@@ -245,23 +270,23 @@ struct KingdomConfig {
     // 有统一粮食压力时取 max(该压力, 基线)。全在生长时压力归 0，农民回据点省粮。
     int farmPressureFloor = 50;
 
-    // ---- v4 上行饥饿上报 -> 王国自主饥饿肉压 ----
-    // 只有据点内上报的 satiety <= hungerReportThreshold 才算“王国知道的饥饿”；
-    // 王国按每位饥饿居民补到 hungerTargetSatiety 估算所需生肉块数，库存不足的部分
-    // 折算为 hungerMeatPressure，与手动肉压直接相加（夹到 pressureMax）。
+    // ---- v4/v5 上行饥饿上报 -> 王国自主粮食压力 ----
+    // 群体层聚合据点内上报的 satiety <= hungerReportThreshold 成员，汇总为 O(1) GroupSummary 上交王国。
     int hungerReportThreshold = 80;  // 上报 satiety <= 80 视为饥饿
-    int hungerTargetSatiety = 90;    // 每位饥饿居民的目标饱食度（估算补肉块数）
+    int hungerTargetSatiety = 90;    // 每位饥饿居民的目标饱食度
 
-    // ---- 自主演化经济（--auto-economy；默认关闭，保持手工/旧回归场景可控）----
-    // 取消王国花粮主动招募，改为固定周期外生人口增长（不管是否挨饿都照涨），
-    // 初始 4 元老锁职、猎人永不新增，所有新增人口按王国需求在据点内随时动态转职。
+    // ---- v5 自主演化经济（--auto-economy；默认关闭，保持手工/旧回归场景可控）----
+    // 固定周期外生人口增长（每 100 tick +1 名无职业 Civilian，挨饿照涨），放开 48 人硬上限，
+    // 物理上界由 Lv1 理论满房容量 lv1MaxPopulationCap=400 决定。
     bool autonomousEconomy = false;
-    int boundaryDetourPercent = 130;     // 边界往返地形/河流绕行等效系数（130 = 1.30x）
+    int boundaryDetourPercent = 130;     // Step 1 过渡保留，Step 2 删除边界指标
     int kingdomDecisionIntervalTicks = 30;  // 自主经济两次完整决策间的冷却 tick
     int populationGrowthIntervalTicks = 100;  // 外生固定周期人口增长间隔（每 100 tick 必涨 1 人，挨饿照涨）
-    int maxResidentsCap = 48;            // 防 OOM 工程硬上限（非奖励惩罚项）
+    int lv1MaxPopulationCap = 400;       // Lv1 10x10 理论满房人口上限（100 格 * 4）
     int maxFarmsCap = 10;                // 防 OOM 工程硬上限（非奖励惩罚项）
     double kingdomSwitchMargin = 1.15;   // 复用 decision.h 迟滞余量（对 Hold 基准的切换门槛）
+    ProfessionCostConfig professionCosts;
+    KingdomWeights weights;
 };
 
 // ---------------------------------------------------------------------------

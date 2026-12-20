@@ -396,6 +396,7 @@ std::string orderLine(const char* label, const GroupOrder* order) {
         case GroupTask::Mine: hint = "有缺口派采矿"; break;
         case GroupTask::Build: hint = "有工地派工匠"; break;
         case GroupTask::Farm: hint = "有农活派农民"; break;
+        case GroupTask::Defend: hint = "有防御派士兵"; break;
     }
     return std::string(label) + ": " + groupTaskName(order->task) + " beta=" +
            formatScore(order->weight) + " | " + hint;
@@ -453,10 +454,13 @@ const char* economyActionShort(KingdomActionKind action) {
     switch (action) {
         case KingdomActionKind::Hold: return "H";
         case KingdomActionKind::PlanFarm: return "PF";
+        case KingdomActionKind::PlanHouse: return "PH";
         case KingdomActionKind::AssignWoodcutter: return "AW";
+        case KingdomActionKind::AssignMiner: return "AM";
         case KingdomActionKind::AssignBuilder: return "AB";
         case KingdomActionKind::AssignFarmer: return "AF";
-        case KingdomActionKind::AssignMiner: return "AM";
+        case KingdomActionKind::AssignSoldier: return "AS";
+        case KingdomActionKind::DismissToCivilian: return "DC";
     }
     return "?";
 }
@@ -547,11 +551,11 @@ std::vector<PanelLine> buildCompactContent(const RenderState& state) {
     const auto sep = [&]() { addLine(lines, separatorText(), sepColor); };
     const BuildingConfig fallbackBcfg{};
     const BuildingConfig& bcfg = state.buildingConfig != nullptr ? *state.buildingConfig : fallbackBcfg;
-    const int wp = state.demand != nullptr ? state.demand->woodPressure : 0;
-    const int mp = state.demand != nullptr ? state.demand->meatPressure : 0;
-    const int ip = state.demand != nullptr ? state.demand->ironPressure : 0;
-    const int bp = state.demand != nullptr ? state.demand->buildPressure : 0;
-    const int fp = state.demand != nullptr ? state.demand->farmPressure : 0;
+    const int wp = state.directive != nullptr ? state.directive->woodPressure : 0;
+    const int mp = state.directive != nullptr ? state.directive->foodPressure : 0;
+    const int ip = state.directive != nullptr ? state.directive->ironPressure : 0;
+    const int bp = state.directive != nullptr ? state.directive->buildPressure : 0;
+    const int fp = state.directive != nullptr ? state.directive->farmPressure : 0;
 
     // ---- 固定头部 32 行 ----
     addHeaderLines(lines, state);
@@ -600,7 +604,8 @@ std::vector<PanelLine> buildCompactContent(const RenderState& state) {
                        toText(state.hungerMeatPressure) + ") | 缺口 " + toText(state.meatDeficit) + "/" +
                        toText(state.meatBatchSize),
             Color::BrightYellow);                                                                          // 21
-    addLine(lines, "铁矿: 压力 " + toText(ip) + " | 缺口 " + toText(state.ironDeficit) + "/" +
+    addLine(lines, "铁矿: 压力 " + toText(ip) + " (手" + toText(state.manualIronPressure) + "+自" +
+                       toText(state.autoIronPressure) + ") | 缺口 " + toText(state.ironDeficit) + "/" +
                        toText(state.ironBatchSize),
             Color::BrightYellow);                                                                          // 22
     addLine(lines, "建造: 压力 " + toText(bp) + " | 农耕: 压力 " + toText(fp) + " | 麦库存 " +
@@ -614,8 +619,18 @@ std::vector<PanelLine> buildCompactContent(const RenderState& state) {
     addLine(lines, compactOrderLine("建", state.buildOrder), Color::BrightCyan);                             // 29
     addLine(lines, compactOrderLine("农", state.farmOrder), Color::BrightCyan);                              // 30
     sep();                                                                                                  // 31
-    addLine(lines, "[第三层 个体层] " + toText(static_cast<int>(state.residentCount)) + " 名王国实体",
-            section);                                                                                      // 32
+    if (state.hasGroupSummaries) {
+        const int deaths = state.totalStarveDeaths + state.totalHomelessDeaths;
+        addLine(lines,
+                "[第三层 个体层] " + toText(static_cast<int>(state.residentCount)) +
+                    " 名王国实体 | 民" + toText(state.groupSummaries.civilians.base.headcount) +
+                    " 工" + toText(state.groupSummaries.workers.base.headcount) + " 兵" +
+                    toText(state.groupSummaries.soldiers.base.headcount) + " 亡" + toText(deaths),
+                section);                                                                                  // 32
+    } else {
+        addLine(lines, "[第三层 个体层] " + toText(static_cast<int>(state.residentCount)) + " 名王国实体",
+                section);                                                                                  // 32
+    }
 
     // ---- 动态区 8 行：居民单行摘要（<=6 行）+ 农场/小麦状态 ----
     std::vector<PanelLine> dynamic;
@@ -758,12 +773,12 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
     // 5-12 三资源库存/目标/缺口/压力条 + 10x10 据点
     addLine(lines, "[王国库存] 木/肉/铁", section);
     addResourceLines(lines, "木材", "木", state.wood, state.targetWood, state.woodDeficit,
-                     state.demand != nullptr ? state.demand->woodPressure : 0);
+                     state.directive != nullptr ? state.directive->woodPressure : 0);
     addResourceLines(lines, "肉类", "肉", state.meat, state.targetMeat, state.meatDeficit,
-                     state.demand != nullptr ? state.demand->meatPressure : 0,
+                     state.directive != nullptr ? state.directive->foodPressure : 0,
                      " | 小麦 " + toText(state.wheat));
     addResourceLines(lines, "铁矿", "铁", state.iron, state.targetIron, state.ironDeficit,
-                     state.demand != nullptr ? state.demand->ironPressure : 0);
+                     state.directive != nullptr ? state.directive->ironPressure : 0);
     if (state.base != nullptr) {
         addLine(lines, "据点 中心(" + toText(state.base->center.x) + "," +
                            toText(state.base->center.y) + ") | 范围 " + toText(state.base->width) +
@@ -781,9 +796,9 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
     // 19-23 第一层：王国 -> 群体
     addLine(lines, "[第一层 王国 -> 群体]", section);
     {
-        const int wp = state.demand != nullptr ? state.demand->woodPressure : 0;
-        const int mp = state.demand != nullptr ? state.demand->meatPressure : 0;
-        const int ip = state.demand != nullptr ? state.demand->ironPressure : 0;
+        const int wp = state.directive != nullptr ? state.directive->woodPressure : 0;
+        const int mp = state.directive != nullptr ? state.directive->foodPressure : 0;
+        const int ip = state.directive != nullptr ? state.directive->ironPressure : 0;
         addLine(lines, "木材: 压力 " + toText(wp) + " | 缺口 " + toText(state.woodDeficit) + "/" +
                            toText(state.woodBatchSize), Color::BrightYellow);
         // v4 第 21 行：肉压 = 手动一路 + 自主饥饿一路，直接叠加；这里拆开给观测台看。

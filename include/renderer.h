@@ -47,12 +47,12 @@ struct RenderState {
     const BuildingField* buildings = nullptr;
     const BuildingConfig* buildingConfig = nullptr;  // 建筑只读配置（plannedWoodRequired 用）
     const KingdomBase* base = nullptr;
-    const KingdomDemand* demand = nullptr;
-    const GroupOrder* order = nullptr;      // 木材群体命令（Harvest/Standby）
-    const GroupOrder* meatOrder = nullptr;  // 肉类群体命令（Hunt/Standby）
-    const GroupOrder* ironOrder = nullptr;  // 铁矿群体命令（Mine/Standby）
-    const GroupOrder* buildOrder = nullptr; // Round 2：建造群体命令（Build/Standby）
-    const GroupOrder* farmOrder = nullptr;  // Round 2：农耕群体命令（Farm/Standby）
+    const KingdomDirective* directive = nullptr;     // 6 路压力指令（替代原 KingdomDemand）
+    const GroupOrder* order = nullptr;               // 木材群体命令（Harvest/Standby）
+    const GroupOrder* meatOrder = nullptr;           // 肉类群体命令（Hunt/Standby）
+    const GroupOrder* ironOrder = nullptr;           // 铁矿群体命令（Mine/Standby）
+    const GroupOrder* buildOrder = nullptr;          // 建造群体命令（Build/Standby）
+    const GroupOrder* farmOrder = nullptr;           // 农耕群体命令（Farm/Standby）
     const ResourceConfig* resourceConfig = nullptr;
 
     std::string title = "TANK KINGDOM";
@@ -80,13 +80,19 @@ struct RenderState {
     int targetIron = 0;
     int ironDeficit = 0;
     int ironBatchSize = 0;
+    int manualIronPressure = 0;
+    int autoIronPressure = 0;
 
-    // ---- Round 2：小麦库存 + 木材两路压力/观测累计 ----
+    // ---- Round 2/v5：小麦库存 + 木材两路压力 + 三群体定长摘要与死亡计数 ----
     int wheat = 0;                // 内核小麦库存（唯一权威副本在 Game::wheat）
     int manualWoodPressure = 0;   // 手动催木一路
-    int autoWoodPressure = 0;     // 计划建筑缺木自动催木一路
+    int autoWoodPressure = 0;     // 计划建筑/配装缺木自动催木一路
     int wheatDeliveredTotal = 0;  // 观测：累计入库小麦
     int wheatEatenTotal = 0;      // 观测：累计吃掉小麦
+    bool hasGroupSummaries = false;
+    ThreeGroupSummaries groupSummaries{};
+    int totalStarveDeaths = 0;
+    int totalHomelessDeaths = 0;
 
     // ---- Round 3：王国自主经济观测（仅 autonomousEconomy=true 时由渲染器展示）----
     bool autonomousEconomy = false;

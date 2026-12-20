@@ -369,7 +369,7 @@ Json makeConfigSnapshot(const tk::GameConfig& c) {
         r.set("satietyCostPerPoint", c.resident.satietyCostPerPoint);
         r.set("satietyDrainIdle", c.resident.satietyDrainIdle);
         r.set("satietyDrainWork", c.resident.satietyDrainWork);
-        r.set("minHpFloor", c.resident.minHpFloor);
+        r.set("homelessDamagePerTick", c.resident.homelessDamagePerTick);
         r.set("starveDamageIntervalTicks", c.resident.starveDamageIntervalTicks);
         r.set("starveDamageAmount", c.resident.starveDamageAmount);
         r.set("meatSatietyRestore", c.resident.meatSatietyRestore);
@@ -418,7 +418,7 @@ Json makeConfigSnapshot(const tk::GameConfig& c) {
         k.set("boundaryDetourPercent", c.kingdom.boundaryDetourPercent);
         k.set("kingdomDecisionIntervalTicks", c.kingdom.kingdomDecisionIntervalTicks);
         k.set("populationGrowthIntervalTicks", c.kingdom.populationGrowthIntervalTicks);
-        k.set("maxResidentsCap", c.kingdom.maxResidentsCap);
+        k.set("lv1MaxPopulationCap", c.kingdom.lv1MaxPopulationCap);
         k.set("maxFarmsCap", c.kingdom.maxFarmsCap);
         k.set("kingdomSwitchMargin", c.kingdom.kingdomSwitchMargin);
         root.set("kingdom", k);
@@ -518,7 +518,7 @@ ScenarioAResult runScenarioASeed(unsigned seed, const tk::GameConfig& defaults) 
 
     for (int tick = 1; tick <= 4000; ++tick) {
         tk::InputState in;
-        in.demandWood = game.kingdom.demand().woodPressure < 50;
+        in.demandWood = game.kingdom.directive().woodPressure < 50;
         prevHp.clear();
         for (const tk::Resident& resident : game.residents) prevHp.push_back(resident.hp());
         tk::sim::tickWorld(game, in, cfg);
@@ -681,7 +681,7 @@ ScenarioBResult runScenarioBSeed(unsigned seed, const tk::GameConfig& defaults) 
 
     for (int tick = 1; tick <= 4000; ++tick) {
         tk::InputState in;
-        in.demandWood = game.kingdom.demand().woodPressure < 50;
+        in.demandWood = game.kingdom.directive().woodPressure < 50;
         prevHp.clear();
         for (const tk::Resident& resident : game.residents) prevHp.push_back(resident.hp());
         tk::sim::tickWorld(game, in, cfg);
@@ -981,7 +981,7 @@ ScenarioCResult runScenarioCSeed(unsigned seed, const tk::GameConfig& defaults) 
 
     // 给 woodPressure = 100（Harvest）：一次 requestWoodBatch，库存 0、一批 5 -> 缺口 5/5 = 100%。
     game.kingdom.requestWoodBatch(game.wood, cfg.kingdom);
-    r.pressureAtStart = game.kingdom.demand().woodPressure;
+    r.pressureAtStart = game.kingdom.directive().woodPressure;
 
     const tk::Resident& woodcutter = game.residents[0];
     r.minSatietyObserved = woodcutter.satiety();
@@ -1106,8 +1106,8 @@ struct ScenarioDResult {
 double currentKingdomReward(const Game& game, const tk::GameConfig& cfg) {
     const tk::BoundaryReachMetrics boundary = game.kingdom.computeBoundaryMetrics(
         game.map.width(), game.map.height(), cfg.resident, cfg.kingdom);
-    const tk::KingdomEconomySnapshot snap = tk::sim::buildEconomySnapshot(game, cfg);
-    return game.kingdom.computeKingdomReward(snap, boundary, cfg.resident);
+    const tk::WorldEconomyFacts facts = tk::sim::buildEconomyFacts(game, cfg);
+    return game.kingdom.computeKingdomReward(facts, boundary, cfg.resident);
 }
 
 int totalFarmsInField(const tk::BuildingField& buildings) {
@@ -1141,7 +1141,7 @@ ScenarioDResult runScenarioDSeed(unsigned seed, const tk::GameConfig& defaults) 
     int maxFarms = 0;
     int maxResidents = 0;
     std::vector<double> steadySatiety;
-    steadySatiety.reserve(static_cast<std::size_t>(cfg.kingdom.maxResidentsCap) * 4001u);
+    steadySatiety.reserve(static_cast<std::size_t>(std::min(cfg.kingdom.lv1MaxPopulationCap, 100)) * 4001u);
 
     for (int tick = 1; tick <= 5000; ++tick) {
         tk::sim::tickWorld(game, tk::InputState{}, cfg);  // 全程零手动按键
@@ -1191,7 +1191,7 @@ ScenarioDResult runScenarioDSeed(unsigned seed, const tk::GameConfig& defaults) 
     r.finalResidents = static_cast<int>(game.residents.size());
     r.populationGrown = game.totalPopulationGrown;
     r.roleReassignments = game.totalRoleReassignments;
-    r.hitMaxResidentsCap = maxResidents >= cfg.kingdom.maxResidentsCap;
+    r.hitMaxResidentsCap = maxResidents >= cfg.kingdom.lv1MaxPopulationCap;
     r.overallIdleRatio = totalSteady > 0
                              ? static_cast<double>(idleSteady) / static_cast<double>(totalSteady)
                              : 0.0;
