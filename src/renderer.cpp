@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "building.h"
 #include "group.h"
 #include "kingdom_base.h"
 #include "map.h"
@@ -202,6 +203,17 @@ std::string formatBar(int value, int maxValue, int cells, char filledChar, char 
 
 std::string toText(int value) { return std::to_string(value); }
 
+// 生理三态配色（左右两栏共用）：
+//   Healthy  -> 沿用当前 ResidentState 的状态色；
+//   Weakened -> BrightYellow（虚弱：不回血、不扣血、仍可工作/归巢）；
+//   Starving -> BrightRed（饥饿：不回血、持续扣血、不可工作、野外冻结）。
+// 与 Starving 的亮红明确区分；字形仍保持当前状态字形 o/@/R/z。
+Color residentConditionColor(const Resident& r) {
+    if (r.isStarving()) return Color::BrightRed;
+    if (r.isWeakened()) return Color::BrightYellow;
+    return residentStateColor(r.state());
+}
+
 // ---------------------------------------------------------------------------
 // 单格绘制：居民 > 资源 > 据点标记 > 地形。每格恰好 2 列。
 // ---------------------------------------------------------------------------
@@ -218,11 +230,47 @@ void appendCell(FrameBuilder& fb, const RenderState& state, const Vec2& p) {
         for (std::size_t i = 0; i < state.residentCount; ++i) {
             const Resident& r = state.residents[i];
             if (r.position() == p) {
-                // v4：虚弱（satiety==0）居民在地图上统一用亮红警示，仍保留当前状态字形。
-                fb.color(r.weakened() ? Color::BrightRed : residentStateColor(r.state()));
+                // v4 三态：Starving 亮红警示、Weakened 亮黄警示，Healthy 用状态色；仍保留状态字形。
+                fb.color(residentConditionColor(r));
                 fb.putCell(*residentStateGlyph(r.state()));
                 return;
             }
+        }
+    }
+
+    // Round 2：建筑/农场层在居民之下、资源之上。单格仍恰好 2 列（ASCII 字形 + 空格）。
+    //   Planned 'P' / UnderConstruction 'h' / 完工农场按 9 格 CropStage: Empty '_'、Growing 'g'、Mature 'W'。
+    if (state.buildings != nullptr) {
+        for (const Building& b : state.buildings->all()) {
+            if (!b.contains(p)) continue;
+            const BuildingInfo& info = buildingInfo(b.type);
+            if (b.status == BuildingStatus::Planned) {
+                fb.color(Color::BrightBlack);
+                fb.putCell(info.glyphPlanned);
+                return;
+            }
+            if (b.status == BuildingStatus::UnderConstruction) {
+                fb.color(Color::BrightYellow);
+                fb.putCell(info.glyphConstruction);
+                return;
+            }
+            const int idx = b.tileIndex(p);
+            if (idx < 0) continue;
+            switch (b.crops[static_cast<std::size_t>(idx)].stage) {
+                case CropStage::Empty:
+                    fb.color(Color::Yellow);
+                    fb.putCell(info.glyphEmpty);
+                    break;
+                case CropStage::Growing:
+                    fb.color(Color::Green);
+                    fb.putCell(info.glyphGrowing);
+                    break;
+                case CropStage::Mature:
+                    fb.color(Color::BrightYellow);
+                    fb.putCell(info.glyphMature);
+                    break;
+            }
+            return;
         }
     }
 
@@ -297,6 +345,7 @@ const char* carryLabel(CarryResource resource) {
         case CarryResource::Wood: return "木";
         case CarryResource::Meat: return "肉";
         case CarryResource::Iron: return "铁";
+        case CarryResource::Wheat: return "麦";
     }
     return "?";
 }
@@ -317,9 +366,10 @@ Color pressureColor(int pressure) {
 }
 
 void addResourceLines(std::vector<PanelLine>& lines, const char* name, const char* shortName,
-                      int stock, int target, int deficit, int rawPressure) {
+                      int stock, int target, int deficit, int rawPressure,
+                      const std::string& stockSuffix = std::string()) {
     addLine(lines, std::string(name) + " 库存 " + toText(stock) + " | 目标 " + toText(target) +
-                       " | 缺口 " + toText(deficit),
+                       " | 缺口 " + toText(deficit) + stockSuffix,
             Color::BrightWhite);
     const int p = std::clamp(rawPressure, 0, 100);
     addLine(lines, std::string(shortName) + "压力 [" + formatBar(p, 100, 10, '#', '-') + "] " +
@@ -346,12 +396,318 @@ std::string orderLine(const char* label, const GroupOrder* order) {
         case GroupTask::Harvest: hint = "有缺口派伐木"; break;
         case GroupTask::Hunt: hint = "有缺口派狩猎"; break;
         case GroupTask::Mine: hint = "有缺口派采矿"; break;
+        case GroupTask::Build: hint = "有工地派工匠"; break;
+        case GroupTask::Farm: hint = "有农活派农民"; break;
     }
     return std::string(label) + ": " + groupTaskName(order->task) + " beta=" +
            formatScore(order->weight) + " | " + hint;
 }
 
+// ---------------------------------------------------------------------------
+// Round 2：农业/多居民紧凑右栏（居民 >4 或存在建筑/小麦时启用）
+// 50 行 = 固定头部 32 行 + 动态区 8 行（居民单行摘要 + 农场状态/小麦累计）+ 固定底部 10 行。
+// 动态区超限时安全截断：居民最多占 6 行（>6 人时前 5 人 + 1 行“另N名见摘要”），剩余行给农场；
+// 农场明细超限只保留汇总（规/施/完/需木/麦 存交吃），绝不溢出 54 列内宽。
+// ---------------------------------------------------------------------------
+std::string compactOrderLine(const char* label, const GroupOrder* order) {
+    if (order == nullptr) return std::string(label) + ": -";
+    return std::string(label) + ": " + groupTaskName(order->task) + " beta=" + formatScore(order->weight);
+}
+
+const char* buildingStatusShort(BuildingStatus status) {
+    switch (status) {
+        case BuildingStatus::Planned: return "规划";
+        case BuildingStatus::UnderConstruction: return "施工";
+        case BuildingStatus::Completed: return "完工";
+    }
+    return "?";
+}
+
+std::string compactResidentLine(const Resident& r, std::size_t index) {
+    const RoleStaticInfo& info = roleInfo(r.role());
+    const CarryResource shown =
+        r.carryingType() != CarryResource::None ? r.carryingType() : info.primaryCargo;
+    char buffer[256];
+    std::snprintf(buffer, sizeof(buffer), "#%d %s %s %s (%d,%d) 背 %s%d/%d 饱%d 血%d",
+                  static_cast<int>(index + 1), info.labelZh, residentStateGlyph(r.state()),
+                  residentStateName(r.state()), r.position().x, r.position().y, carryLabel(shown),
+                  r.carryingAmount(), r.carryCapacity(), r.satiety(), r.hp());
+    std::string line = buffer;
+    if (r.isStarving()) line += " [饥饿]";
+    else if (r.isWeakened()) line += " [虚弱]";
+    return line;
+}
+
+std::string compactFarmLine(const Building& b) {
+    char buffer[256];
+    std::snprintf(buffer, sizeof(buffer),
+                  "农场#%llu (%d,%d) %s 进%d/%d 农#%llu 空%d 长%d 熟%d",
+                  static_cast<unsigned long long>(b.id), b.origin.x, b.origin.y,
+                  buildingStatusShort(b.status), b.buildProgress, b.buildNeeded,
+                  static_cast<unsigned long long>(b.assignedWorkerId),
+                  b.countStage(CropStage::Empty), b.countStage(CropStage::Growing),
+                  b.countStage(CropStage::Mature));
+    return buffer;
+}
+
+// Round 3：王国自主经济 Top-3 短码（右栏 54 列内宽紧凑展示用）。
+const char* economyActionShort(KingdomActionKind action) {
+    switch (action) {
+        case KingdomActionKind::Hold: return "H";
+        case KingdomActionKind::PlanFarm: return "PF";
+        case KingdomActionKind::RecruitBuilder: return "RB";
+        case KingdomActionKind::RecruitFarmer: return "RF";
+        case KingdomActionKind::RecruitHunter: return "RH";
+    }
+    return "?";
+}
+
+std::vector<PanelLine> buildCompactContent(const RenderState& state) {
+    std::vector<PanelLine> lines;
+    lines.reserve(50);
+    const Color header = Color::BrightCyan;
+    const Color section = Color::BrightBlue;
+    const Color sepColor = Color::BrightBlack;
+    const auto sep = [&]() { addLine(lines, separatorText(), sepColor); };
+    const BuildingConfig fallbackBcfg{};
+    const BuildingConfig& bcfg = state.buildingConfig != nullptr ? *state.buildingConfig : fallbackBcfg;
+    const int wp = state.demand != nullptr ? state.demand->woodPressure : 0;
+    const int mp = state.demand != nullptr ? state.demand->meatPressure : 0;
+    const int ip = state.demand != nullptr ? state.demand->ironPressure : 0;
+    const int bp = state.demand != nullptr ? state.demand->buildPressure : 0;
+    const int fp = state.demand != nullptr ? state.demand->farmPressure : 0;
+
+    // ---- 固定头部 32 行 ----
+    addLine(lines, "TANK KINGDOM | 王国观测台", header);                                                    // 1
+    {
+        std::string line = "Tick " + std::to_string(static_cast<unsigned long long>(state.tick));
+        line += " | 倍速 " + formatSpeed(state.speedMultiplier) + "x";
+        line += state.paused ? " | 已暂停" : " | 运行中";
+        addLine(lines, line, state.paused ? Color::BrightMagenta : Color::BrightGreen);                     // 2
+    }
+    addLine(lines, "种子 " + std::to_string(state.seed) + " | 指纹 " +
+                       (state.fingerprint.empty() ? std::string("-") : state.fingerprint),
+            Color::BrightWhite);                                                                           // 3
+    sep();                                                                                                  // 4
+    addLine(lines, "[王国库存] 木/肉/铁/麦/农场", section);                                                   // 5
+    addLine(lines, "木材 库存 " + toText(state.wood) + " | 目标 " + toText(state.targetWood) + " | 缺口 " +
+                       toText(state.woodDeficit),
+            Color::BrightWhite);                                                                           // 6
+    addLine(lines, "木压力 [" + formatBar(std::clamp(wp, 0, 100), 100, 10, '#', '-') + "] " + toText(wp) +
+                       " (手" + toText(state.manualWoodPressure) + "+自" +
+                       toText(state.autoWoodPressure) + ")",
+            pressureColor(wp));                                                                            // 7
+    addLine(lines, "肉类 库存 " + toText(state.meat) + " | 目标 " + toText(state.targetMeat) + " | 缺口 " +
+                       toText(state.meatDeficit) + " | 小麦 " + toText(state.wheat),
+            Color::BrightWhite);                                                                           // 8
+    addLine(lines, "肉压力 [" + formatBar(std::clamp(mp, 0, 100), 100, 10, '#', '-') + "] " + toText(mp) +
+                       " (手" + toText(state.manualMeatPressure) + "+饿" +
+                       toText(state.hungerMeatPressure) + ")",
+            pressureColor(mp));                                                                            // 9
+    addLine(lines, "铁矿 库存 " + toText(state.iron) + " | 目标 " + toText(state.targetIron) + " | 缺口 " +
+                       toText(state.ironDeficit),
+            Color::BrightWhite);                                                                           // 10
+    addLine(lines, "铁压力 [" + formatBar(std::clamp(ip, 0, 100), 100, 10, '#', '-') + "] " + toText(ip) +
+                       " | 建造压力 " + toText(bp) + " | 农耕压力 " + toText(fp),
+            pressureColor(std::max({ip, bp, fp})));                                                        // 11
+    if (state.base != nullptr) {
+        addLine(lines, "据点 中心(" + toText(state.base->center.x) + "," + toText(state.base->center.y) +
+                           ") " + toText(state.base->width) + "x" + toText(state.base->height) + " Lv" +
+                           toText(state.base->level) + " | 农场 规" +
+                           toText(state.buildings != nullptr ? state.buildings->plannedCount(BuildingType::Farm) : 0) +
+                           " 施" +
+                           toText(state.buildings != nullptr ? state.buildings->underConstructionCount(BuildingType::Farm) : 0) +
+                           " 完" +
+                           toText(state.buildings != nullptr ? state.buildings->completedCount(BuildingType::Farm) : 0),
+                Color::BrightWhite);                                                                       // 12
+    } else {
+        addLine(lines, "据点 - | 农场 规0 施0 完0", Color::BrightBlack);                                       // 12
+    }
+    sep();                                                                                                  // 13
+    addLine(lines, "[世界生态] 自然数/自然上限 | 铁矿脉", Color::BrightGreen);                                // 14
+    addLine(lines, padRight(speciesCell(state, 0), 25) + " | " + speciesCell(state, 1), Color::Green);       // 15
+    addLine(lines, padRight(speciesCell(state, 2), 25) + " | " + speciesCell(state, 3), Color::Green);       // 16
+    if (state.map != nullptr) {
+        addLine(lines, "铁矿脉 " + toText(state.map->oreTileCount()) + " 格 | 总储量 " +
+                           toText(state.map->totalOreReserve()) + " | 每次 " +
+                           toText(state.map->oreYieldPerMine()) + " 铁矿",
+                Color::BrightMagenta);                                                                     // 17
+    } else {
+        addLine(lines, "铁矿脉 - 格 | 总储量 -", Color::BrightBlack);                                      // 17
+    }
+    sep();                                                                                                  // 18
+    addLine(lines, "[第一层 王国 -> 群体]", section);                                                       // 19
+    addLine(lines, "木材: 压力 " + toText(wp) + " (手" + toText(state.manualWoodPressure) + "+自" +
+                       toText(state.autoWoodPressure) + ") | 缺口 " + toText(state.woodDeficit) + "/" +
+                       toText(state.woodBatchSize),
+            Color::BrightYellow);                                                                          // 20
+    addLine(lines, "肉类: 压力 " + toText(mp) + " (手" + toText(state.manualMeatPressure) + "+饿" +
+                       toText(state.hungerMeatPressure) + ") | 缺口 " + toText(state.meatDeficit) + "/" +
+                       toText(state.meatBatchSize),
+            Color::BrightYellow);                                                                          // 21
+    addLine(lines, "铁矿: 压力 " + toText(ip) + " | 缺口 " + toText(state.ironDeficit) + "/" +
+                       toText(state.ironBatchSize),
+            Color::BrightYellow);                                                                          // 22
+    addLine(lines, "建造: 压力 " + toText(bp) + " | 农耕: 压力 " + toText(fp) + " | 麦库存 " +
+                       toText(state.wheat),
+            Color::BrightYellow);                                                                          // 23
+    sep();                                                                                                  // 24
+    addLine(lines, "[第二层 群体 -> 个体]", section);                                                       // 25
+    addLine(lines, compactOrderLine("木", state.order), Color::BrightCyan);                                  // 26
+    addLine(lines, compactOrderLine("肉", state.meatOrder), Color::BrightCyan);                              // 27
+    addLine(lines, compactOrderLine("铁", state.ironOrder), Color::BrightCyan);                              // 28
+    addLine(lines, compactOrderLine("建", state.buildOrder), Color::BrightCyan);                             // 29
+    addLine(lines, compactOrderLine("农", state.farmOrder), Color::BrightCyan);                              // 30
+    sep();                                                                                                  // 31
+    addLine(lines, "[第三层 个体层] " + toText(static_cast<int>(state.residentCount)) + " 名王国实体",
+            section);                                                                                      // 32
+
+    // ---- 动态区 8 行：居民单行摘要（<=6 行）+ 农场/小麦状态 ----
+    std::vector<PanelLine> dynamic;
+    if (state.residents != nullptr && state.residentCount > 0) {
+        const std::size_t maxRows = 6;
+        const std::size_t shown = state.residentCount <= maxRows ? state.residentCount : maxRows - 1;
+        for (std::size_t i = 0; i < shown; ++i) {
+            const Resident& r = state.residents[i];
+            dynamic.push_back(PanelLine{compactResidentLine(r, i), residentConditionColor(r)});
+        }
+        if (state.residentCount > maxRows) {
+            dynamic.push_back(PanelLine{"... 另" + toText(static_cast<int>(state.residentCount - shown)) +
+                                              "名见摘要(安全截断)",
+                                         Color::BrightBlack});
+        }
+    }
+    std::vector<PanelLine> farmLines;
+    {
+        int planned = 0, building = 0, done = 0;
+        if (state.buildings != nullptr) {
+            planned = state.buildings->plannedCount(BuildingType::Farm);
+            building = state.buildings->underConstructionCount(BuildingType::Farm);
+            done = state.buildings->completedCount(BuildingType::Farm);
+        }
+        const int needWood = state.buildings != nullptr ? state.buildings->plannedWoodRequired(bcfg) : 0;
+        farmLines.push_back(PanelLine{"[农场] 规" + toText(planned) + " 施" + toText(building) + " 完" +
+                                           toText(done) + " 需木" + toText(needWood) + " | 麦 存" +
+                                           toText(state.wheat) + " 交" + toText(state.wheatDeliveredTotal) +
+                                           " 吃" + toText(state.wheatEatenTotal),
+                                     Color::BrightGreen});
+        if (state.buildings != nullptr) {
+            for (const Building& b : state.buildings->all()) {
+                if (b.type != BuildingType::Farm) continue;
+                const Color c = b.status == BuildingStatus::Completed ? Color::BrightGreen
+                                : b.status == BuildingStatus::UnderConstruction ? Color::BrightYellow
+                                                                              : Color::BrightBlack;
+                farmLines.push_back(PanelLine{compactFarmLine(b), c});
+            }
+        }
+    }
+    // 先保农场汇总（至少 1 行），再把剩余动态行给农场明细；居民已占的行数优先保证居民可见。
+    {
+        const std::size_t used = dynamic.size();
+        const std::size_t room = used < 8 ? 8 - used : 0;
+        for (std::size_t i = 0; i < farmLines.size() && i < room; ++i) dynamic.push_back(farmLines[i]);
+        while (dynamic.size() < 8) dynamic.push_back(PanelLine{std::string(), Color::Default});
+        if (dynamic.size() > 8) dynamic.resize(8);
+        for (const PanelLine& p : dynamic) lines.push_back(p);
+    }
+
+    // ---- 固定底部 10 行（右栏第 41..50 行）----
+    sep();                                                                                                  // 41
+    if (state.autonomousEconomy) {
+        // Round 3：开启自主经济时，用底部 5 行展示 R_kingdom、边界可达 R_tank/R_map 与最新决策；
+        // 右侧面板仍严格 50 行 x 54 列内宽（全部宽度由 terminal::displayWidth 统一裁剪）。
+        char rewardBuf[32];
+        std::snprintf(rewardBuf, sizeof(rewardBuf), "%.3f", state.kingdomReward);
+        addLine(lines, std::string("[自主经济] R_kingdom=") + rewardBuf + " | 目标半径" +
+                           toText(state.boundaryTargetRadius) + " | 冷却" +
+                           toText(state.economyCooldown),
+                Color::BrightMagenta);                                                                  // 42
+        addLine(lines, "边界可达 R_tank/R_map=" + toText(state.boundaryTankRadius) + "/" +
+                           toText(state.boundaryMapRadius) + " | 边界饱食" +
+                           toText(state.boundarySatietyRequired),
+                Color::BrightYellow);                                                                   // 43
+        if (state.hasEconomyDecision) {
+            addLine(lines, std::string("最新决策: ") + kingdomActionName(state.economyAction),
+                    Color::BrightCyan);                                                                 // 44
+            std::string topLine = "Top3";
+            for (const KingdomCandidate& c : state.economyTop) {
+                topLine += " ";
+                topLine += economyActionShort(c.action);
+                topLine += formatScore(c.total());
+            }
+            if (state.economyTop.empty()) topLine += " [尚无候选]";
+            addLine(lines, topLine, Color::BrightWhite);                                                // 45
+            addLine(lines, std::string("理由: ") +
+                               (state.economyReason.empty() ? std::string("-") : state.economyReason),
+                    Color::BrightBlack);                                                                // 46
+        } else {
+            addLine(lines, "最新决策: [尚无自主决策]", Color::BrightBlack);                            // 44
+            addLine(lines, "Top3 [尚无候选]", Color::BrightBlack);                                     // 45
+            addLine(lines, "理由: -", Color::BrightBlack);                                             // 46
+        }
+    } else if (state.residents != nullptr && state.residentCount > 0 &&
+        state.residents[0].lastDecision().has_value()) {
+        const Resident& observed = state.residents[0];
+        const DecisionRecord& rec = *observed.lastDecision();
+        const Candidate* chosen = nullptr;
+        for (const Candidate& c : observed.lastCandidates()) {
+            if (c.state == rec.to) { chosen = &c; break; }
+        }
+        if (chosen == nullptr && !rec.top.empty()) chosen = &rec.top.front();
+        const double total = chosen != nullptr ? chosen->total() : 0.0;
+        addLine(lines, std::string("主观测 #1: ") + residentStateName(rec.to) + " " + formatScore(total) +
+                           (rec.switched ? " [换]" : " [保持]"),
+                Color::BrightYellow);                                                                      // 42
+        addLine(lines, std::string("理由: ") + (rec.reason != nullptr ? rec.reason : ""),
+                Color::BrightBlack);                                                                       // 43
+        if (chosen != nullptr) {
+            const ScoreTerms& t = chosen->terms;
+            addLine(lines, "四项 自身 " + formatScore(t.self) + " | 群体 " + formatScore(t.group) +
+                               " | 环境 " + formatScore(t.env),
+                    Color::BrightWhite);                                                               // 44
+            addLine(lines, "     代价 " + formatScore(t.cost) + " | 总分 " + formatScore(t.total()),
+                    Color::BrightWhite);                                                               // 45
+        } else {
+            addLine(lines, "四项 自身 - | 群体 - | 环境 - | 代价 -", Color::BrightBlack);                   // 44
+            addLine(lines, "     代价 - | 总分 -", Color::BrightBlack);                                    // 45
+        }
+        std::string topLine = "Top3";
+        for (std::size_t k = 0; k < rec.top.size() && k < 3; ++k) {
+            const Candidate& c = rec.top[k];
+            topLine += " #" + toText(static_cast<int>(k + 1)) + " " + residentStateName(c.state) + " " +
+                       formatScore(c.total());
+            if (c.state == rec.to) topLine += "[采纳]";
+            if (!c.feasible) topLine += "[不可行]";
+        }
+        if (rec.top.empty()) topLine += " [尚无候选]";
+        addLine(lines, topLine, Color::BrightWhite);                                                       // 46
+    } else {
+        addLine(lines, "主观测 #1: [还没开始决策]", Color::BrightBlack);                                  // 42
+        addLine(lines, "理由: -", Color::BrightBlack);                                                   // 43
+        addLine(lines, "四项 自身 - | 群体 - | 环境 - | 代价 -", Color::BrightBlack);                       // 44
+        addLine(lines, "     代价 - | 总分 - | Top3 [尚无候选]", Color::BrightBlack);                       // 45
+        addLine(lines, "Top3 [尚无候选]", Color::BrightBlack);                                            // 46
+    }
+    addWrappedSection(lines, "[事件消息] ",
+                      state.message.empty() ? std::string("...") : state.message,
+                      Color::BrightWhite);                                                                 // 47-48
+    addWrappedSection(
+        lines, "[按键提示] ",
+        state.hint.empty()
+            ? std::string("1木材 2肉类 3铁矿 | 0/S停工 | [ ] 变速0.5x | SPACE 暂停 | R 重开 | Q 退出")
+            : state.hint,
+        Color::BrightBlack);                                                                               // 49-50
+    return lines;
+}
+
 std::vector<PanelLine> buildRightContent(const RenderState& state) {
+    // Round 2：居民 >4 或存在建筑/小麦时切紧凑摘要右栏；旧四职业无农业场景保持下方旧版 50 行布局。
+    // （旧版仅在肉类库存行尾追加 “ | 小麦 0”、据点行尾追加 “ | 农场 0”，所有旧子串断言不变。）
+    const bool hasAgriculture =
+        state.buildings != nullptr &&
+        (!state.buildings->all().empty() || state.wheat != 0 || state.wheatDeliveredTotal != 0 ||
+         state.wheatEatenTotal != 0);
+    if (state.residentCount > 4 || hasAgriculture || state.autonomousEconomy) return buildCompactContent(state);
     std::vector<PanelLine> lines;
     lines.reserve(50);
 
@@ -377,17 +733,18 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
     addResourceLines(lines, "木材", "木", state.wood, state.targetWood, state.woodDeficit,
                      state.demand != nullptr ? state.demand->woodPressure : 0);
     addResourceLines(lines, "肉类", "肉", state.meat, state.targetMeat, state.meatDeficit,
-                     state.demand != nullptr ? state.demand->meatPressure : 0);
+                     state.demand != nullptr ? state.demand->meatPressure : 0,
+                     " | 小麦 " + toText(state.wheat));
     addResourceLines(lines, "铁矿", "铁", state.iron, state.targetIron, state.ironDeficit,
                      state.demand != nullptr ? state.demand->ironPressure : 0);
     if (state.base != nullptr) {
         addLine(lines, "据点 中心(" + toText(state.base->center.x) + "," +
                            toText(state.base->center.y) + ") | 范围 " + toText(state.base->width) +
                            "x" + toText(state.base->height) + " | 等级 " +
-                           toText(state.base->level),
+                           toText(state.base->level) + " | 农场 0",
                 Color::BrightWhite);
     } else {
-        addLine(lines, "据点 - | 范围 - | 等级 -", Color::BrightBlack);
+        addLine(lines, "据点 - | 范围 - | 等级 - | 农场 0", Color::BrightBlack);
     }
     addLine(lines, separatorText(), sepColor);
 
@@ -450,15 +807,24 @@ std::vector<PanelLine> buildRightContent(const RenderState& state) {
                                  carryLabel(shownType) + toText(r.carryingAmount()) + "/" +
                                  toText(r.carryCapacity()) + " ";
             status += inside ? "[据点内-已同步]" : "[野外-沿用旧令]";
-            addLine(lines, status, r.weakened() ? Color::BrightRed : residentStateColor(r.state()));
+            const Color conditionColor = residentConditionColor(r);
+            addLine(lines, status, conditionColor);
             const GroupOrder& held = r.heldOrder();
-            // v4：第二行在 手持...beta=... 之后追加 饱<sat> 血<hp>，虚弱时再附 [虚弱]。
+            // v4 三态：第二行在 手持...beta=... 之后追加 饱<sat> 血<hp>；
+            // Starving 附 [饥饿]、Weakened 附 [虚弱]，并用对应生理色；Healthy 保持 BrightWhite。
             // 最长任务名 Standby [待命]/Harvest [伐木] 下整行恰好 54 列（verify 断言 <=54）。
             std::string heldLine = "    手持 " + std::string(groupTaskName(held.task)) +
                                    " beta=" + formatScore(held.weight) + " 饱" +
                                    toText(r.satiety()) + " 血" + toText(r.hp());
-            if (r.weakened()) heldLine += " [虚弱]";
-            addLine(lines, heldLine, Color::BrightWhite);
+            Color heldColor = Color::BrightWhite;
+            if (r.isStarving()) {
+                heldLine += " [饥饿]";
+                heldColor = Color::BrightRed;
+            } else if (r.isWeakened()) {
+                heldLine += " [虚弱]";
+                heldColor = Color::BrightYellow;
+            }
+            addLine(lines, heldLine, heldColor);
         } else {
             addLine(lines, "#" + toText(static_cast<int>(i + 1)) + " [空槽]", Color::BrightBlack);
             addLine(lines, "    手持 -", Color::BrightBlack);

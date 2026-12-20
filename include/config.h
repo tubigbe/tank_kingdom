@@ -102,6 +102,22 @@ struct ResourceConfig {
 };
 
 // ---------------------------------------------------------------------------
+// 通用建筑参数（Round 2：农场 3x3）
+//
+// 建筑底座是通用的：BuildingType::Farm 只是静态表里的第一个条目，未来加前哨站等
+// 新建筑只需扩枚举 + BuildingInfo 表 + 本结构体参数，不改编排/工匠逻辑。
+// 农场地块硬约束 3x3（FarmTile crops 固定 9 格，行优先 dy*width+dx）。
+// ---------------------------------------------------------------------------
+struct BuildingConfig {
+    int farmWidth = 3;           // 农场地块宽（硬约束 3）
+    int farmHeight = 3;          // 农场地块高（硬约束 3）
+    int farmWoodCost = 6;        // 开工一座农场消耗的木材数（⑥-1b 原子扣木）
+    int farmBuildTicks = 20;     // 工匠在工地读条施工总 tick（每 tick 推进 1 点进度）
+    int wheatGrowTicks = 90;     // 小麦从播种到成熟的生长 tick（⑥-5 tickCrops）
+    int wheatYieldPerTile = 2;   // 单格成熟小麦收获量（9 格满收 18 小麦）
+};
+
+// ---------------------------------------------------------------------------
 // 居民参数
 //
 // hp / satiety / armor 是 α 项以后要用的状态量，现在挂常量、不参与决策。
@@ -126,7 +142,15 @@ struct ResidentConfig {
     int minerMineTicks = 10;    // 矿工在矿脉相邻格读条多少 tick 挖一次
     int minerCarryCapacity = 3; // 矿工一趟背 3 铁矿
 
-    // ---- v4 生理（饱食度消耗 / 虚弱扣血 / 猎人特质 / 据点吃生肉 / Rest 休养回血）----
+    // ---- Round 2：新食物小麦 + 农民读条/负重 ----
+    // 小麦每份恢复的饱食度（硬约束 +3；肉基础 +5、猎人 2x=+10）。
+    // 吃粮优先级由 ⑥-2 按职业决定：猎人优先肉，非猎人优先小麦，无首选再吃另一种。
+    int wheatSatietyRestore = 3;    // 每份小麦恢复 +3 饱食度（全员一致）
+    int farmerSowTicks = 2;         // 农民单格播种读条 tick
+    int farmerHarvestTicks = 2;     // 农民单格收获读条 tick
+    int farmerCarryCapacity = 6;    // 农民单趟最多背 6 小麦回据点交货
+
+    // ---- v4 生理三态（Healthy / Weakened / Starving）+ 饱食消耗 / 猎人特质 / 吃生肉 / Rest 回血 ----
     // 饱食度按“消耗点”累计：只有据点内 Idle 按 satietyDrainIdle(1) 累加（1×），
     // 其余所有状态与位置（Work/Return/Rest、任何据点外）一律 satietyDrainWork(3)（3×）。
     // 每累计满 satietyCostPerPoint(15) 点扣 1 点 satiety_：故 Idle 15 tick 掉 1 点，
@@ -135,24 +159,30 @@ struct ResidentConfig {
     int satietyDrainIdle = 1;      // 据点内 Idle 每 tick 累加的消耗点（1×）
     int satietyDrainWork = 3;      // 其余状态/位置每 tick 累加的消耗点（3×）
 
-    // 饿到 satiety_==0 进入虚弱（ResidentCondition::Weakened，猎人免疫）：停止累计消耗点，
-    // 每 starveDamageIntervalTicks 扣 starveDamageAmount 点血，最多扣到 minHpFloor。
+    // 饿到 satiety_<=0 时按职业特质分流：
+    //   * 免疫职业（猎人 hunterImmuneToHungerWeakening=true）进入 Weakened（虚弱）：
+    //     不回血、绝不扣血，仍可正常 Work 打猎与 Return 归巢；starveDamageCooldown_/accum 清零。
+    //   * 非免疫职业（伐木工/矿工）进入 Starving（饥饿）：停止累计消耗点，每
+    //     starveDamageIntervalTicks 扣 starveDamageAmount 点血，最多扣到 minHpFloor；
+    //     不可 Work、野外原地待命、不打断前先释放认领并转 Idle。
+    // 只有 Healthy && satiety_>0 可在据点 Rest 回血；吃肉使 satiety_>0 立即恢复 Healthy。
     // 绝不饿死、绝不删除实体。
     int minHpFloor = 1;                 // 饥饿扣血的最低血量（绝不归 0）
-    int starveDamageIntervalTicks = 10; // 虚弱后每隔多少 tick 扣血一次
-    int starveDamageAmount = 1;         // 每次饥饿扣血量
+    int starveDamageIntervalTicks = 10; // Starving 后每隔多少 tick 扣血一次
+    int starveDamageAmount = 1;         // 每次 Starving 饥饿扣血量
 
     // 据点内吃生肉：satiety_ <= eatTriggerSatiety 的 Idle/Rest 可申请吃 1 块，
     // 由内核 ⑥ 权威扣库存肉 1 块后才调用 applyMeal。
-    // 职业特质：猎人免疫饥饿虚弱，且每块生肉恢复量为基础值的 hunterMeatSatietyMultiplier 倍（默认 2x = +10）。
+    // 职业特质：猎人免疫饥饿扣血（饿到 0 只进 Weakened，不扣血），且每块生肉恢复量为基础值的
+    // hunterMeatSatietyMultiplier 倍（默认 2x = +10）。
     int meatSatietyRestore = 5;            // 基础职业每块生肉恢复的饱食度
     int hunterMeatSatietyMultiplier = 2;   // 猎人吃生肉的饱食恢复倍率（5 * 2 = 10）
-    bool hunterImmuneToHungerWeakening = true;  // 猎人不会因饥饿进入虚弱或饥饿扣血
+    bool hunterImmuneToHungerWeakening = true;  // 猎人不进 Starving/不扣饥饿血；饿到 0 只进 Weakened
     int eatTriggerSatiety = 95;            // 据点内允许申请吃生肉的上限（satiety <= 95）
     int eatCooldownTicks = 4;              // 吃生肉冷却（防单 tick 连吃）
 
     // Stage 2：据点内 Rest 回血与野外饥饿/受伤自主 Return 门控。
-    int restHealIntervalTicks = 10;  // Rest 在据点内且 satiety>0 时每隔多少 tick 回一次血
+    int restHealIntervalTicks = 10;  // Rest 在据点内且 Healthy && satiety>0 时每隔多少 tick 回一次血
     int restHealAmount = 2;          // Rest 每次回血量（封顶 maxHp）
     int restExitSatiety = 90;        // Rest 吃肉恢复的目标退出线（satiety>=90 且满血后退出）
     int hungryReturnThreshold = 50;  // 野外空手时饱食 <=50（或不满血）允许 Return 参与 α vs β 竞争
@@ -204,12 +234,32 @@ struct KingdomConfig {
     int hunterCount = 1;      // 开局猎人数
     int minerCount = 1;       // 开局矿工数
 
+    // ---- Round 2：新职业默认 0 人，保持既有 4 人默认场景零破坏 ----
+    // 通过 CLI --builders N / --farmers N 或测试配置启用；自主编组留待 R3/R4。
+    int builderCount = 0;     // 开局工匠数（默认 0）
+    int farmerCount = 0;      // 开局农民数（默认 0）
+
+    // 已完工农场存在待播种/待收获格时，farmPressure 至少保持该基线（让农民主动耕作）；
+    // 有统一粮食压力时取 max(该压力, 基线)。全在生长时压力归 0，农民回据点省粮。
+    int farmPressureFloor = 50;
+
     // ---- v4 上行饥饿上报 -> 王国自主饥饿肉压 ----
     // 只有据点内上报的 satiety <= hungerReportThreshold 才算“王国知道的饥饿”；
     // 王国按每位饥饿居民补到 hungerTargetSatiety 估算所需生肉块数，库存不足的部分
     // 折算为 hungerMeatPressure，与手动肉压直接相加（夹到 pressureMax）。
     int hungerReportThreshold = 80;  // 上报 satiety <= 80 视为饥饿
     int hungerTargetSatiety = 90;    // 每位饥饿居民的目标饱食度（估算补肉块数）
+
+    // ---- Round 3：选项 B 王国层自主经济（默认关闭，既有场景零行为变化）----
+    // 唯一奖励函数 = 纯饱食度健康 + 全员地图边界往返粮食储备覆盖度（零闲置/过建惩罚）。
+    // 默认 autonomousEconomy=false；CLI --auto-economy 或测试显式开启。
+    bool autonomousEconomy = false;
+    int boundaryDetourPercent = 130;     // 边界往返地形/河流绕行等效系数（130 = 1.30x）
+    int kingdomDecisionIntervalTicks = 30;  // 自主经济两次完整决策间的冷却 tick
+    int recruitFoodSatietyCost = 30;     // 招募 1 名新居民的等效粮食饱食成本（10 麦=30 / 6 肉=30）
+    int maxResidentsCap = 48;            // 防 OOM 工程硬上限（非奖励惩罚项）
+    int maxFarmsCap = 10;                // 防 OOM 工程硬上限（非奖励惩罚项）
+    double kingdomSwitchMargin = 1.15;   // 复用 decision.h 迟滞余量（对 Hold 基准的切换门槛）
 };
 
 // ---------------------------------------------------------------------------
@@ -226,6 +276,7 @@ struct ViewConfig {
 struct GameConfig {
     MapConfig map;
     ResourceConfig resource;
+    BuildingConfig building;
     ResidentConfig resident;
     DecisionConfig decision;
     GroupConfig group;

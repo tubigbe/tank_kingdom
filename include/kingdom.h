@@ -1,5 +1,5 @@
 // ============================================================================
-// kingdom.h —— 王国层：三类资源目标/缺口压力 + 10x10 据点 + 自主饥饿肉压（v4 Stage 1）
+// kingdom.h —— 王国层：三类资源目标/缺口压力 + 10x10 据点 + 自主饥饿肉压 + Round 2 建筑/农场/统一粮食压力
 // ----------------------------------------------------------------------------
 // Kingdom 对木/肉/铁分别维护一套 {target, batchSize}：
 //   木：默认一批 5；肉：6；铁：9。全部 target/batchSize/压力进指纹。
@@ -15,7 +15,7 @@
 //   manualMeatPressure_ = clamp(floor(手动肉缺口*100/肉批次),0,pressureMax)
 //   hungerMeatPressure_ = clamp(floor(自主缺口*100/肉批次),0,pressureMax)
 //   自治缺口 = max(0, 所有饥饿上报估算的生肉块数 - max(0,当前肉库存))
-//   任一上报虚弱且库存肉<=0 -> hungerMeatPressure_ = pressureMax（保底急救）
+//   任一上报 Weakened 或 Starving 且库存肉<=0 -> hungerMeatPressure_ = pressureMax（保底急救）
 //   demand_.meatPressure = clamp(manualMeatPressure_ + hungerMeatPressure_,0,pressureMax)
 // 直接叠加、不互相覆盖；stopAll 只清手动目标/手动肉压，保留真实上报算出的饥饿肉压。
 // ============================================================================
@@ -24,6 +24,8 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <vector>
 
 #include "config.h"
 #include "contract.h"
@@ -56,12 +58,77 @@ public:
     void receiveReport(const ResidentStatusReport& report);
 
     // 用最新肉库存、手动肉目标与 lastReports_ 一起重算两路肉压并直接叠加。
+    // Round 2 起是 refreshFoodPressure(currentMeat, 0, ...) 的兼容入口（小麦为 0 时逐位一致）。
     void refreshMeatPressure(int currentMeat, const KingdomConfig& kcfg, const ResidentConfig& rcfg);
+
+    // ---- Round 2：统一粮食压力（肉 + 小麦）----
+    // currentWheat == 0：与旧 refreshMeatPressure 逐位一致（含猎人 2x 上报块数估算与零库存急救）。
+    // currentWheat > 0 ：把小麦按 wheatSatietyRestore 折算成饱食度，从所有上报饥饿居民的总缺口
+    //   饱食度 needSatiety 中扣除 currentMeat*meatSatietyRestore + currentWheat*wheatSatietyRestore，
+    //   剩余饱食度向上取整换算为肉块缺口 -> hungerMeatPressure_；只有肉与小 wheat 库存都为 0
+    //   且有人上报 Weakened/Starving 时才拉满急救。最后重算手动肉压并与饥饿一路叠加。
+    // Round 3：kcfg.autonomousEconomy == true 时，粮食需求总量 = 所有上报饥饿缺口饱食度
+    //   + 全员边界往返储备目标 expeditionTarget = max(1,totalResidents)*boundarySatietyRequired；
+    //   库存等效饱食池抵扣后剩余缺口折算肉块并生成 hungerMeatPressure_。
+    //   mapWidth/mapHeight/totalResidents 仅自治分支使用；默认 50/50/上报人数，旧 4 参调用不变。
+    void refreshFoodPressure(int currentMeat, int currentWheat, const KingdomConfig& kcfg,
+                             const ResidentConfig& rcfg, int mapWidth = 50, int mapHeight = 50,
+                             int totalResidents = 0);
+
+    // ---- Round 2：建筑自动催木（手动木压 + 计划建筑缺口自动木压，两路直接叠加）----
+    // autoDeficit = max(0, plannedWoodNeeded - max(0,currentWood));
+    // autoWoodPressure_ = clamp(floor(autoDeficit*100 / max(1,woodBatchSize)),0,pressureMax);
+    // demand_.woodPressure = clamp(manualWoodPressure_ + autoWoodPressure_,0,max(0,pressureMax))。
+    // plannedWoodNeeded==0 时 autoWoodPressure_=0，与旧行为完全一致。
+    void refreshWoodPressure(int currentWood, int plannedWoodNeeded, const KingdomConfig& kcfg);
+
+    // ---- Round 2：建筑/农耕群体压力（只读外部传入的两个事实，不反向依赖居民/建筑头）----
+    // buildPressure = hasUnderConstruction ? pressureMax : 0；
+    // farmPressure  = hasFarmWork ? max(hungerPressure, farmPressureFloor) : 0。
+    void refreshBuildAndFarmPressure(bool hasUnderConstruction, bool hasFarmWork, int hungerPressure);
 
     int manualMeatPressure() const { return manualMeatPressure_; }
     int hungerMeatPressure() const { return hungerMeatPressure_; }
+    int manualWoodPressure() const { return manualWoodPressure_; }
+    int autoWoodPressure() const { return autoWoodPressure_; }
+
+    // ---- Round 3：选项 B 自主经济（纯饱食度 + 地图边界往返保障奖励）----
+    // 尺度无关边界物理：四内角到据点矩形的最短曼哈顿距离最大值 R_map；满饱食油箱扣除
+    // 参照作业读条 minerMineTicks 后按往返间隔与绕行系数折算 R_tank；R_target=min。
+    [[nodiscard]] BoundaryReachMetrics computeBoundaryMetrics(int mapW, int mapH,
+                                                               const ResidentConfig& rcfg,
+                                                               const KingdomConfig& kcfg) const;
+    // 纯奖励 R_kingdom ∈ [0,1]：0.5*居民平均饱食归一化 + 0.5*边界储备覆盖度；
+    // 有上报 Starving 时乘 (0.5+0.5*starveFactor)=0.5。严格零闲置/过建/建筑数量惩罚。
+    [[nodiscard]] double computeKingdomReward(const KingdomEconomySnapshot& snap,
+                                              const BoundaryReachMetrics& boundary,
+                                              const ResidentConfig& rcfg) const;
+    // 招募粮食可得性（买不起=不可行，绝不扣负）：粮食等效饱食池 >= recruitFoodSatietyCost。
+    [[nodiscard]] static bool canAffordRecruit(int currentMeat, int currentWheat,
+                                               const KingdomConfig& kcfg,
+                                               const ResidentConfig& rcfg);
+    // 生成 5 个动作候选（Hold/PlanFarm/RecruitBuilder/RecruitFarmer/RecruitHunter），
+    // 复用 tk::weigh 打分；买不起的 Recruit* 标 feasible=false 且 total()=0。
+    [[nodiscard]] std::vector<KingdomCandidate> economyCandidates(
+        const KingdomEconomySnapshot& snap, double rewardScore, const KingdomConfig& kcfg,
+        const ResidentConfig& rcfg) const;
+    // 自主经济决策：!autonomousEconomy 直接 Hold 且不消耗冷却/不改状态；
+    // 冷却>0 递减并 Hold；冷却=0 时完整打分 rankTop Top-3，对 Hold 基准用
+    // kingdomSwitchMargin 迟滞判定，重装冷却并记录 lastEconomyDecision_（观测，不进指纹）。
+    KingdomActionKind decideEconomy(std::uint64_t tick, const KingdomEconomySnapshot& snap,
+                                    const KingdomConfig& kcfg, const ResidentConfig& rcfg,
+                                    const BuildingConfig& bcfg);
+    [[nodiscard]] const std::optional<KingdomDecisionRecord>& lastEconomyDecision() const {
+        return lastEconomyDecision_;
+    }
+    [[nodiscard]] int decisionCooldown() const { return decisionCooldown_; }
+    [[nodiscard]] int economyDecisionCount() const { return economyDecisionCount_; }
+    [[nodiscard]] int economyPlanCount() const { return economyPlanCount_; }
+    [[nodiscard]] int economyRecruitCount() const { return economyRecruitCount_; }
+
     int reportedHungryCount(const KingdomConfig& kcfg) const;  // satiety <= hungerReportThreshold
-    int reportedWeakenedCount() const;                          // 上报 weakened == true
+    int reportedWeakenedCount() const;                          // 上报 condition == Weakened（仅虚弱）
+    int reportedStarvingCount() const;                          // 上报 condition == Starving（仅饥饿）
     const ResidentStatusReport* lastReportOf(std::uint64_t residentId) const;  // 无则 nullptr
     std::size_t reportCount() const { return lastReports_.size(); }
 
@@ -78,8 +145,9 @@ public:
     const KingdomBase& base() const { return base_; }
     std::uint64_t manualInjections() const { return injections_; }
 
-    // 全部行为状态进指纹：据点几何、三套目标/批大小、三压力、
-    // manualMeatPressure_、hungerMeatPressure_、lastReports_ 全部字段。
+    // 全部行为状态进指纹：据点几何、三套目标/批大小、五压力（木/肉/铁/建造/农耕）、
+    // manualWoodPressure_、autoWoodPressure_、manualMeatPressure_、hungerMeatPressure_、
+    // lastReports_ 全部字段。
     void mixInto(Fingerprint& fp) const;
 
 private:
@@ -99,8 +167,20 @@ private:
 
     // ---- v4：全部进指纹 ----
     std::map<std::uint64_t, ResidentStatusReport> lastReports_{};
+    int pressureMax_ = 100;         // 最近一次 reset/refreshBatchSizes 的 pressureMax 配置镜像
+    int farmPressureFloor_ = 50;    // farmPressure 基线（KingdomConfig::farmPressureFloor 镜像）
+    int manualWoodPressure_ = 0;
+    int autoWoodPressure_ = 0;
     int manualMeatPressure_ = 0;
     int hungerMeatPressure_ = 0;
+
+    // ---- Round 3：自主经济行为状态（全部进指纹）----
+    int decisionCooldown_ = 0;      // 两次完整经济决策间的冷却 tick
+    int economyDecisionCount_ = 0;  // 历史完整决策次数
+    int economyPlanCount_ = 0;      // 历史自主立项农场的决策次数
+    int economyRecruitCount_ = 0;   // 历史自主招募的决策次数
+    // 最近一次完整决策账本：仅渲染/观测/自检读取，不进指纹（同 Resident::lastDecision_）。
+    std::optional<KingdomDecisionRecord> lastEconomyDecision_;
 
     // tools/verify.cpp 的“全字段指纹扰动”探针：仅测试可逐字段扰动私有成员，
     // 证明每个新状态位都真的进入 mixInto()；生产代码绝不使用。

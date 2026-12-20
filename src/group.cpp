@@ -22,14 +22,18 @@ static_assert(static_cast<int>(GroupTask::Standby) == 0, "fit 表行顺序：Sta
 static_assert(static_cast<int>(GroupTask::Harvest) == 1, "fit 表行顺序：Harvest");
 static_assert(static_cast<int>(GroupTask::Hunt) == 2, "fit 表行顺序：Hunt");
 static_assert(static_cast<int>(GroupTask::Mine) == 3, "fit 表行顺序：Mine");
+static_assert(static_cast<int>(GroupTask::Build) == 4, "fit 表行顺序：Build");
+static_assert(static_cast<int>(GroupTask::Farm) == 5, "fit 表行顺序：Farm");
 
-// 行 = GroupTask(Standby, Harvest, Hunt, Mine)；列 = Idle, Work, Return, Rest。
-// 三种干活任务共用同一张 {0.20, 0.85, 1.00, 0.00} 契合度表。
-constexpr std::array<FitRow, 4> kFitTable = {{
+// 行 = GroupTask(Standby, Harvest, Hunt, Mine, Build, Farm)；列 = Idle, Work, Return, Rest。
+// 五种干活任务共用同一张 {0.20, 0.85, 1.00, 0.00} 契合度表。
+constexpr std::array<FitRow, 6> kFitTable = {{
     /* Standby */ FitRow{0.70, 0.00, 1.00, 0.40},
     /* Harvest */ FitRow{0.20, 0.85, 1.00, 0.00},
     /* Hunt    */ FitRow{0.20, 0.85, 1.00, 0.00},
     /* Mine    */ FitRow{0.20, 0.85, 1.00, 0.00},
+    /* Build   */ FitRow{0.20, 0.85, 1.00, 0.00},
+    /* Farm    */ FitRow{0.20, 0.85, 1.00, 0.00},
 }};
 
 std::size_t taskIndex(GroupTask task) { return static_cast<std::size_t>(task); }
@@ -39,6 +43,8 @@ int pressureFor(const KingdomDemand& demand, GroupTask duty) {
     switch (duty) {
         case GroupTask::Hunt: return demand.meatPressure;
         case GroupTask::Mine: return demand.ironPressure;
+        case GroupTask::Build: return demand.buildPressure;
+        case GroupTask::Farm: return demand.farmPressure;
         case GroupTask::Harvest:
         case GroupTask::Standby: break;
     }
@@ -53,6 +59,8 @@ const char* groupTaskName(GroupTask task) {
         case GroupTask::Harvest: return "Harvest [伐木]";
         case GroupTask::Hunt: return "Hunt [狩猎]";
         case GroupTask::Mine: return "Mine [采矿]";
+        case GroupTask::Build: return "Build [建造]";
+        case GroupTask::Farm: return "Farm [农耕]";
     }
     return "?";
 }

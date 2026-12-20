@@ -1,5 +1,5 @@
 // ============================================================================
-// renderer.h —— 鱼缸玻璃：左侧严格全图 + 右侧三层观测面板（v4 Stage 1）
+// renderer.h —— 鱼缸玻璃：左侧严格全图（含建筑/农场作物）+ 右侧观测面板（Round 2）
 // ----------------------------------------------------------------------------
 // 严格全图模式（默认）：完整 map.width x map.height 地图 + 56 列右栏（内宽 54），
 // 默认 50x50 -> 158 列 x 52 行。终端更小时只给等宽降级提示，不裁切。
@@ -11,6 +11,9 @@
 // v4：第 21 行肉类压力显示两路分解 (手m+饿h)；第 31-38 行每人第二行追加 饱/血/[虚弱]；
 // 虚弱居民在左栏地图与右栏状态行用 Color::BrightRed。
 //
+// Round 2 扩展：左栏单格优先级 居民 > 建筑/农场 > 资源 > 据点 > 地形（居民永远覆盖在最上层）；
+// 右栏显示小麦库存与农场/建筑状态；<=4 名居民且无农业事件时保持旧版精确行位置，
+// >4 名居民时切紧凑摘要（每名居民一行，安全截断/滚动摘要，内宽恒 <=54）。
 // 渲染器纯只读：RenderState 只含指针与值快照。所有宽度/补齐/截断只用
 // tk::terminal::displayWidth()；对齐区禁止 Unicode 歧义宽度字符。
 // ============================================================================
@@ -29,6 +32,7 @@ namespace tk {
 
 class GameMap;
 class ResourceField;
+class BuildingField;
 class Resident;
 struct KingdomBase;
 
@@ -36,13 +40,18 @@ struct KingdomBase;
 struct RenderState {
     const GameMap* map = nullptr;
     const ResourceField* resources = nullptr;
-    const Resident* residents = nullptr;  // 连续数组：2 伐木工 + 1 猎人 + 1 矿工
+    const Resident* residents = nullptr;  // 连续数组：默认 2 伐木工 + 1 猎人 + 1 矿工；可选 +工匠 +农民
     std::size_t residentCount = 0;
+    // Round 2：建筑场地只读快照（左栏画建筑/农场 9 格；右栏画小麦库存与农场状态）。
+    const BuildingField* buildings = nullptr;
+    const BuildingConfig* buildingConfig = nullptr;  // 建筑只读配置（plannedWoodRequired 用）
     const KingdomBase* base = nullptr;
     const KingdomDemand* demand = nullptr;
     const GroupOrder* order = nullptr;      // 木材群体命令（Harvest/Standby）
     const GroupOrder* meatOrder = nullptr;  // 肉类群体命令（Hunt/Standby）
     const GroupOrder* ironOrder = nullptr;  // 铁矿群体命令（Mine/Standby）
+    const GroupOrder* buildOrder = nullptr; // Round 2：建造群体命令（Build/Standby）
+    const GroupOrder* farmOrder = nullptr;  // Round 2：农耕群体命令（Farm/Standby）
     const ResourceConfig* resourceConfig = nullptr;
 
     std::string title = "TANK KINGDOM";
@@ -70,6 +79,26 @@ struct RenderState {
     int targetIron = 0;
     int ironDeficit = 0;
     int ironBatchSize = 0;
+
+    // ---- Round 2：小麦库存 + 木材两路压力/观测累计 ----
+    int wheat = 0;                // 内核小麦库存（唯一权威副本在 Game::wheat）
+    int manualWoodPressure = 0;   // 手动催木一路
+    int autoWoodPressure = 0;     // 计划建筑缺木自动催木一路
+    int wheatDeliveredTotal = 0;  // 观测：累计入库小麦
+    int wheatEatenTotal = 0;      // 观测：累计吃掉小麦
+
+    // ---- Round 3：王国自主经济观测（仅 autonomousEconomy=true 时由渲染器展示）----
+    bool autonomousEconomy = false;
+    double kingdomReward = 1.0;         // 当前即时纯奖励 R_kingdom
+    int boundaryMapRadius = 0;          // R_map_boundary
+    int boundaryTankRadius = 0;         // R_tank
+    int boundaryTargetRadius = 0;       // R_target = min(R_map_boundary, R_tank)
+    int boundarySatietyRequired = 0;    // 单次边界往返精确饱食预算
+    int economyCooldown = 0;            // 王国决策冷却剩余 tick
+    bool hasEconomyDecision = false;    // 是否已有完整王国决策账本
+    KingdomActionKind economyAction = KingdomActionKind::Hold;
+    std::string economyReason;
+    std::vector<KingdomCandidate> economyTop;  // 最新决策 Top-3 候选
 
     bool paused = false;
 };

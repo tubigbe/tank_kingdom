@@ -5,6 +5,7 @@
 //   1 / w     王国注入"缺木材"（木材目标 + 一批）
 //   2         王国注入"缺肉"（肉类目标 + 一批）
 //   3         王国注入"缺铁矿"（铁矿目标 + 一批）
+//   4         手动规划一座 3x3 农场（据点外围最近合法空地）
 //   0 / S / s 全部停工（三项目标=当前库存，三压力归零）
 //   [ / ]     减速 / 加速（[ 从 1x 可降到 0.5x）
 //   空格      暂停 / 继续
@@ -42,6 +43,7 @@ void applyKey(int ch, InputState& state) {
         case '1': case 'w': case 'W': state.demandWood = true; break;
         case '2': state.demandMeat = true; break;
         case '3': state.demandIron = true; break;
+        case '4': state.demandFarm = true; break;
         case '0': case 's': case 'S': state.demandStop = true; break;
         case '[': case '{': state.speedDown = true; break;
         case ']': case '}': state.speedUp = true; break;

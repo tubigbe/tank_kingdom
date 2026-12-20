@@ -26,6 +26,8 @@ endif()
 # ---------------------------------------------------------------------------
 add_executable(tank_kingdom
     main.cpp
+    src/building.cpp
+    src/contract.cpp
     src/map.cpp
     src/resource.cpp
     src/claim.cpp
@@ -57,6 +59,8 @@ set_target_properties(tank_kingdom PROPERTIES
 # ---------------------------------------------------------------------------
 add_executable(verify EXCLUDE_FROM_ALL
     tools/verify.cpp
+    src/building.cpp
+    src/contract.cpp
     src/map.cpp
     src/resource.cpp
     src/claim.cpp
@@ -73,4 +77,11 @@ target_include_directories(verify PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(verify PRIVATE ${TK_WARNINGS})
 set_target_properties(verify PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)
+# 约定的验证命令直接运行 build\verify.exe；保留 build\bin\verify.exe（smoke_test.ps1 默认）的同时，
+# 在 verify 链接完成后同步一份到构建根目录，避免两条路径指向不同二进制。
+add_custom_command(TARGET verify POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:verify>" "${CMAKE_BINARY_DIR}/verify.exe"
+    COMMENT "Copying verify.exe to ${CMAKE_BINARY_DIR}/verify.exe"
 )

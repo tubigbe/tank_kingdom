@@ -1,18 +1,20 @@
 // ============================================================================
-// contract.h —— 层与层之间的契约（v4 Stage 2）
+// contract.h —— 层与层之间的契约（v4 生理三态：Healthy / Weakened / Starving）
 // ----------------------------------------------------------------------------
 // 王国层 ──KingdomDemand{木/肉/铁压力}──▶ 群体层 ──GroupOrder{任务,权重,契合度}──▶ 个体层
 //   ▲                                                                              │
 //   └──── ActionResult{交货/吃生肉请求 + 事件标记} ◀────────────────────────────────┘
 //   ▲                                                                              │
-//   └──── ResidentStatusReport{饱食/血量/虚弱} ◀── 仅在据点内上报（双向禁止心灵感应）───┘
+//   └──── ResidentStatusReport{饱食/血量/生理三态} ◀── 仅在据点内上报（双向禁止心灵感应）───┘
 //
 // 两条原则不变：只读快照进、申报值出来；非法状态不可表示。
 // ============================================================================
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
+#include "decision.h"
 #include "vec2.h"
 
 namespace tk {
@@ -24,6 +26,9 @@ struct KingdomDemand {
     int woodPressure = 0;  // 0..100，越高越缺木材
     int meatPressure = 0;  // 0..100，越高越缺肉
     int ironPressure = 0;  // 0..100，越高越缺铁矿
+    // ---- Round 2：建筑与农耕两路压力 ----
+    int buildPressure = 0; // 0..pressureMax：存在 UnderConstruction 工地时拉满，工匠读它
+    int farmPressure = 0;  // 0..pressureMax：存在待播种/待收获格时至少 farmPressureFloor，农民读它
 };
 
 // ===========================================================================
@@ -34,6 +39,7 @@ enum class CarryResource {
     Wood,
     Meat,
     Iron,
+    Wheat,  // 小麦（农民收获入库的新食物；吃一份恢复 +3 饱食度）
 };
 
 const char* carryResourceName(CarryResource resource);
@@ -54,13 +60,17 @@ constexpr int kResidentStateCount = 4;
 const char* residentStateName(ResidentState state);
 
 // ---------------------------------------------------------------------------
-// 三·二 正交生理状态（v4）：与 ResidentState 四态正交。
-//   Healthy  ：satiety_ > 0
-//   Weakened ：satiety_ == 0 的虚弱扣血态（不可工作；野外只能原地待命）
+// 三·二 正交生理状态（v4 三态拆分）：与 ResidentState 四态正交。
+//   Healthy  ：正常（satiety_ > 0；可在据点 Rest 中回血）
+//   Weakened ：虚弱（免疫饥饿扣血的职业，如猎人，饥饿到 0 时进入）：
+//              不回血、不扣血、仍可正常 Work 打猎与 Return 归巢
+//   Starving ：饥饿（非免疫职业，如伐木工/矿工，饥饿到 0 时进入）：
+//              不回血、按间隔持续扣血至 minHpFloor、不可 Work、野外原地待命
 // ---------------------------------------------------------------------------
 enum class ResidentCondition {
     Healthy,
     Weakened,
+    Starving,
 };
 
 const char* residentConditionName(ResidentCondition condition);
@@ -74,6 +84,8 @@ enum class GroupTask {
     Harvest,  // 伐木（木群体命令）
     Hunt,     // 狩猎（肉群体命令）
     Mine,     // 采矿（铁群体命令）
+    Build,    // 建造（建筑群体命令：buildPressure）
+    Farm,     // 农耕（农场群体命令：farmPressure）
 };
 
 const char* groupTaskName(GroupTask task);
@@ -102,10 +114,18 @@ struct ActionResult {
     bool oreDepleted = false; // 本 tick 的挖掘使该矿脉格储量归零并变为 Floor
 
     // ---- v4 生理契约 ----
-    bool requestEatMeat = false;   // 本 tick 在据点内请求消费 1 块肉；内核 ⑥ 权威扣 game.meat
-    bool enteredWeakened = false;  // 本 tick 刚进入虚弱（satiety 首次跌到 0；免疫职业不触发）
-    bool tookStarveDamage = false; // 本 tick 虚弱扣血确实扣掉了 hp（到 minHpFloor 后不再置真）
-    bool healedInRest = false;     // 本 tick 在据点 Rest 态恢复了血量
+    // Round 2：requestEatFood 统一升级为 requestEatFood——只申报“我想吃一份粮”，
+    // 吃哪种由 ⑥-2 按职业与库存优先级决定后扣库存（肉或小麦）再回调 applyMeal。
+    bool requestEatFood = false;   // 本 tick 在据点内 Idle/Rest 请求进食；内核 ⑥-2 权威审批
+    bool enteredWeakened = false;  // 本 tick 刚进入 Weakened（免疫饥饿扣血的职业首次 satiety<=0；不扣血）
+    bool enteredStarving = false;  // 本 tick 刚进入 Starving（非免疫职业首次 satiety<=0；开始按间隔扣血）
+    bool tookStarveDamage = false; // 本 tick 仅 Starving 触发扣血且 hp 实际下降（到 minHpFloor 后不再置真）
+    bool healedInRest = false;     // 本 tick 在据点 Rest 态恢复了血量（仅 Healthy && satiety>0）
+
+    // ---- Round 2：建造/农耕事件标记 ----
+    bool farmConstructed = false;  // 工匠本 tick 施工使建筑完工转 Completed（CarryResource::None，不背货）
+    bool cropSowed = false;        // 农民本 tick 完成一格播种（Empty -> Growing(0)）
+    bool cropHarvested = false;    // 农民本 tick 完成一格收获（Mature -> Empty，小麦已入背）
 };
 
 // ===========================================================================
@@ -121,8 +141,75 @@ struct ResidentStatusReport {
     int maxSatiety = 0;
     int hp = 0;
     int maxHp = 0;
-    bool weakened = false;
+    ResidentCondition condition = ResidentCondition::Healthy;  // 生理三态（健康/虚弱/饥饿）
     int meatSatietyRestore = 0;  // 0 时由王国回退到 ResidentConfig::meatSatietyRestore
+
+    // 可读性 helper：报告只携带三态 condition，派生判断一律由它派生，不另存布尔副本。
+    [[nodiscard]] bool isWeakened() const { return condition == ResidentCondition::Weakened; }
+    [[nodiscard]] bool isStarving() const { return condition == ResidentCondition::Starving; }
+};
+
+// ===========================================================================
+// 七、Round 3：王国层自主经济契约（选项 B：纯饱食度 + 地图边界往返保障）
+// ---------------------------------------------------------------------------
+// 王国层只读快照由编排层在 ⑥-3 组装后传入；Kingdom 绝不 include resident.h /
+// building.h，也不读取野外个体或野生动物位置（双向禁止心灵感应）。
+// 王国层只输出 KingdomActionKind 申报；实际规划农场/扣粮招募由内核 ⑥ 权威落盘。
+// ===========================================================================
+enum class KingdomActionKind {
+    Hold,            // 维持现状（仅靠压力调度）
+    PlanFarm,        // 规划一座新 3x3 农场
+    RecruitBuilder,  // 招募 1 名工匠
+    RecruitFarmer,   // 招募 1 名农民
+    RecruitHunter,   // 招募 1 名猎人
+};
+
+const char* kingdomActionName(KingdomActionKind action);
+
+// 王国层自主经济只读快照：地图尺寸、库存、在编人数/职业计数、建筑计数与可用地块。
+struct KingdomEconomySnapshot {
+    int mapWidth = 50;
+    int mapHeight = 50;
+    int currentWood = 0;
+    int currentMeat = 0;
+    int currentWheat = 0;
+    int totalResidents = 0;
+    int hunterCount = 0;
+    int farmerCount = 0;
+    int builderCount = 0;
+    int plannedFarms = 0;
+    int buildingFarms = 0;
+    int completedFarms = 0;
+    bool hasAvailableFarmSite = false;
+    bool hasAvailableSpawnTile = false;
+};
+
+// 尺度无关的边界可达物理指标：王国据点 -> 地图内边界最远角。
+struct BoundaryReachMetrics {
+    int mapBoundaryRadius = 0;      // R_map_boundary：四内角到据点矩形最大曼哈顿距离
+    int tankRadius = 0;             // R_tank：满饱食扣除参照作业读条后物理可安全往返的最大单程半径
+    int targetRadius = 0;           // R_target = min(R_map_boundary, R_tank)
+    bool tankCoversBoundary = false; // R_tank >= R_map_boundary
+    int boundarySatietyRequired = 0; // 完成 R_target 往返 + 参照作业并保留 satiety>=1 的精确饱食预算
+};
+
+// 王国层决策候选（复用 ScoreTerms；买不起的候选 feasible=false 且 total()=0）。
+struct KingdomCandidate {
+    KingdomActionKind action = KingdomActionKind::Hold;
+    ScoreTerms terms;
+    bool feasible = true;
+    const char* note = "";
+    [[nodiscard]] double total() const;
+};
+
+// 王国层决策账本（仅观测/渲染/自检；由 lastEconomyDecision() 返回，不进指纹）。
+struct KingdomDecisionRecord {
+    std::uint64_t tick = 0;
+    KingdomActionKind chosen = KingdomActionKind::Hold;
+    double rewardScore = 0.0;
+    BoundaryReachMetrics boundary{};
+    const char* reason = "";
+    std::vector<KingdomCandidate> top;
 };
 
 }  // namespace tk
