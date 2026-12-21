@@ -61,9 +61,9 @@ struct Options {
 
 void printHelp(const char* program) {
     std::cout
-        << "TANK KINGDOM —— 终端鱼缸（C++17 / v5 Step 2：三层压缩 + 1x1 住房 + 400 人胜利）\n"
+        << "TANK KINGDOM —— 终端鱼缸（C++17 / v5.1：三层压缩 + 1x1 住房 + 400 人胜利 + 观测台改版 + 备料后才落地的农场）\n"
            "\n"
-           "默认严格全图：左栏完整 50x50 地图，右栏三层观测面板，不跟随任何实体。\n"
+           "默认严格全图：左栏完整 50x50 地图，右栏统一观测台（压力来源/群体聚合/王国规划与决策分数），不跟随任何实体。\n"
            "终端至少需要 158 列 x 52 行；不够时只显示降级提示，不裁切。\n"
            "v4 Stage 2 个体决策沿用（R7：alpha=3.20, alphaGroupSuppression=0.20, beta=1.0）：无承诺期，\n"
            "动态注意力 B2 按群体催单权重压低有效 alpha（待命/半压/满压=3.20/2.88/2.56），自身饥饿/血量线性归一化；\n"
@@ -71,12 +71,29 @@ void printHelp(const char* program) {
            "居民会饿（据点内 Idle 1x / 其余 3x），饱食归 0 后三态生理：猎人进入虚弱 Weakened\n"
            "（不回血、不扣血、仍可打猎归巢）；非免疫职业进入饥饿 Starving（不回血、不可工作、\n"
            "野外原地待命）；v5 取消不死保底：任何饥饿/无家可归者 hp<=0 即真正死亡并原子清理\n"
-           "（释放认领、农田绑定与群体缓存）。吃肉恢复 Healthy；猎人吃生肉 2x(+10)，其余职业 +5；\n"
-           "据点内上报触发自主肉压并与手动叠加，仅 Healthy 可在 Rest 回血。\n"
-           "Round 2 农业：按 4 在据点外围规划一座 3x3 农场 -> 王国按计划缺木自动产生木材压力 ->\n"
-           "伐木工砍木入库 -> ⑥-1b 扣木开工 -> 工匠(工匠职业)赴工地逐 tick 施工完工 ->\n"
+           "（释放认领、农田绑定与群体缓存）。猎人吃生肉 2x(+10)，其余职业 +5；进食使饱食>0 即恢复 Healthy。\n"
+           "据点内上报触发自动食物压并与手动叠加。回血：据点内 Rest 且 Healthy、satiety>90（非无家可归）\n"
+           "每 10 tick +10 HP（封顶 maxHp）；据点内 Idle/Rest 且 satiety<=90 可提出进食申请。\n"
+           "农业：开局不送耕地（农场 规0/施0/完0）。按 4 或自治 PlanFarm 先登记待建意向并预留地块，\n"
+           "同时产生 10 木 + 10 铁需求，计入建造来源木压 + 铁压（双压）并自动催料 -> 伐木工砍木、矿工挖铁入库 ->\n"
+           "⑥-1b 备齐 10 木 + 10 铁并一次性原子扣除的同一刻，才生成农场实体并开工；\n"
+           "工匠必须走到 3x3 农场中心格 origin+(1,1) 才逐 tick 施工（站边缘/邻格不涨进度），\n"
+           "农场与住房施工默认同源 8 tick（House 仍沿用旧的占地内/四邻站位）；未备齐木铁的意向不是农场实体。\n"
            "农民(1 对 1 绑定一座完工农场)播种 9 格 -> 55 tick 成熟 -> 收获并背回小麦入库 ->\n"
            "居民吃粮（紧粮时低饱食优先）：猎人优先肉(+10)无肉吃小麦(+3)，非猎人优先小麦(+3)无小麦再吃肉(+5)。\n"
+           "树场（v6 Round 2）：按 5 登记 2x3 待建树场意向（20 木，只计木压不计铁压），⑥-1b 备齐 20 木一次性原子扣木、\n"
+           "按预留选址生成 TreeFarm 并同刻开工；工匠站中心 origin+(1,1) 读条 8 tick 完工；1 农民 1 对 1 全包：\n"
+           "播种 6 格（每格 1 tick）-> 每格独立生长 120 tick 变熟 -> 砍树 6 tick -> 背 1 木回据点交货，该格回空地可再种；\n"
+           "成熟树不写 ResourceField、不占自然树上限；左栏字形 计划p/施工h/空地./生长t/成熟Y（避开自然树 T）。\n"
+            "右栏三压力真实来源：木/铁=建造(待付建材)+职业(配装受阻)+手动；食物=饥饿上报+自治周转储备+手动肉类订单。\n"
+            "群体层显示三群体人数/均饱与五工种人数（据点内最近上报口径）；不再逐人上屏，个体仅画在地图上。\n"
+           "右栏 v6 Round 5 战损观测（只读）：第 17 行生态行末追加存活怪物数 怪M；第 28 行死亡拆分 饿/无房/战；\n"
+           "存在累计战损（阵亡/毁建/杀怪）或防御压力 > 0 时在受损造物行后插入 战损 阵亡X 毁建Y 杀怪Z | 防压W。\n"
+            "右栏 v6 Round 6 士兵观测：左栏士兵画亮青单列 ASCII 'D'（与怪物 M/羊 S/树 T 区分）；右栏第 28 行在士兵人数>0 时追加 战X 补Y。\n"
+            "士兵（自治经济在防御压力下征召，一次性 1 木 + 1 铁，转化后不可逆）：150 HP、攻击 20/5 tick、5x5 侦查；\n"
+            "群体层双重调度：绕非 Planned 造物/据点外圈闭环巡逻 Patrol，或前往工人受伤(+1)/战斗阵亡(+3)权重最高区域警戒 AreaAlert；\n"
+            "随身粮袋 100，每 6 tick 耗 1 点（先粮袋后自身），先扣小麦(+3)再扣肉(+5)可溢出封顶 100；不足返航即回据点补粮；\n"
+            "非 Combat 且 Healthy 饱食>90 每 10 tick 回 10 HP（封顶 150）；阵亡时随身粮袋直接丢失；超容时豁免无家可归。\n"
            "初始 4 元老（终身锁职，不可转职）：1 伐木工 + 1 工匠（开局待命）+ 1 猎人（开局限定，\n"
            "永不新增）+ 1 矿工。--builders N / --farmers N 可自定义开局工匠/农民数量。\n"
            "自主演化经济（--auto-economy，默认关）：每 100 tick 固定新增 1 名 Civilian（挨饿照涨），\n"
@@ -99,6 +116,7 @@ void printHelp(const char* program) {
            "  --builders N      开局工匠数量（默认 1；新职业，修一切建筑）\n"
            "  --farmers N       开局农民数量（默认 0；新职业，1 对 1 种收农场）\n"
            "  --auto-economy    开启自主演化经济（默认关）：每 100 tick 增口 + 自主建房/农场 + 动态转职/撤回 + 400 人胜利\n"
+           "  --no-monsters     关闭怪物刷新与战斗（默认生产开启怪物：每 100 tick 刷 1 只）；仅用于纯经济隔离回归/调试\n"
            "  --view WxH        显式固定视口，例如 --view 40x15（调试/自动化）\n"
            "                    不传则使用严格全图模式；传了也不跟随 NPC\n"
            "\n"
@@ -108,7 +126,7 @@ void printHelp(const char* program) {
            "\n"
            "无头 / 自动化:\n"
            "  --script KEYS     用字符串模拟按键（一个 tick 消费一个字符）\n"
-            "                    1/w 催木材  2 催肉类  3 催铁矿  4 规划农场  0/S 全部停工\n"
+            "                    1/w 催木材  2 催肉类  3 催铁矿  4 规划农场(待建意向，10 木 + 10 铁双压，⑥-1b 原子扣料后开工)  5 规划树场(2x3，20 木，待建意向)  0/S 全部停工\n"
            "                    [ ] 变速（含 0.5x）  SPACE 暂停  R 重开  Q 退出  . 空帧\n"
            "  --frames N        跑够 N 帧后自动退出\n"
            "  --turbo           不 sleep，全速跑完（世界与正常速度逐位一致）\n"
@@ -172,6 +190,8 @@ Options parseOptions(int argc, char** argv) {
             opt.config.kingdom.farmerCount = std::max(0, value);
         } else if (arg == "--auto-economy") {
             opt.config.kingdom.autonomousEconomy = true;
+        } else if (arg == "--no-monsters") {
+            opt.config.monster.enabled = false;
         } else if (arg == "--speed" && i + 1 < argc) {
             double parsed = 0.0;
             if (parseDoubleStrict(argv[++i], parsed)) {
@@ -258,6 +278,7 @@ tk::RenderState makeRenderState(const Game& game, const UiState& ui, const tk::G
     state.residents = game.residents.data();
     state.residentCount = game.residents.size();
     state.buildings = &game.buildings;
+    state.monsters = &game.monsters;
     state.buildingConfig = &cfg.building;
     state.base = &game.kingdom.base();
     state.directive = &game.kingdom.directive();
@@ -292,23 +313,40 @@ tk::RenderState makeRenderState(const Game& game, const UiState& ui, const tk::G
     state.autoWoodPressure = game.kingdom.autoWoodPressure();
     state.wheatDeliveredTotal = game.wheatDeliveredTotal;
     state.wheatEatenTotal = game.wheatEatenTotal;
+    // v6 Round 5：三群体摘要只算一次并复用（右栏三群体行与近期战斗阵亡同源）。
+    const tk::ThreeGroupSummaries summaries = game.group.summarize(cfg.kingdom, cfg.resident);
     state.hasGroupSummaries = true;
-    state.groupSummaries = game.group.summarize(cfg.kingdom, cfg.resident);
+    state.groupSummaries = summaries;
     state.totalStarveDeaths = game.totalStarveDeaths;
     state.totalHomelessDeaths = game.totalHomelessDeaths;
-    // 开启自主经济时附带基因式人口奖励 R、住房容量与最新王国决策只读快照（默认关不改变旧面板）。
+    // v6 Round 5：战损只读观测快照（累计取内核计数；近期战死取三群体 recentCombatDeaths 之和；
+    // defensePressure 已随 state.directive 指向 game.kingdom.directive()，无需重复填写）。
+    state.totalCombatDeaths = game.combatResidentDeathsTotal;
+    state.totalSoldierDeaths = game.totalSoldierDeaths;
+    state.buildingsDestroyedByMonsters = game.buildingsDestroyedByMonstersTotal;
+    state.monstersKilledTotal = game.monstersKilledTotal;
+    state.recentCombatDeaths = summaries.civilians.base.recentCombatDeaths +
+                               summaries.workers.base.recentCombatDeaths +
+                               summaries.soldiers.base.recentCombatDeaths;
+    state.recentBuildingsDestroyed = game.kingdom.recentBuildingsDestroyed();
+    // 观测台改版：压力来源拆分 / 待建农场意向 / 关键矿产每格储量上限都是只读快照。
+    state.pressureSources = game.kingdom.pressureSources();
+    state.pendingFarmPlans = game.kingdom.pendingFarmPlans();
+    state.pendingTreeFarmPlans = game.kingdom.pendingTreeFarmPlans();
+    state.oreReservePerTile = cfg.map.oreReservePerTile;
+    // 规划、住房与增口时钟在手动/自治两种模式下都如实填入（不再只给自治模式）。
     state.autonomousEconomy = cfg.kingdom.autonomousEconomy;
+    const tk::WorldEconomyFacts facts = buildEconomyFacts(game, cfg);
+    state.housingCapacity = facts.housingCapacity;
+    state.maxPopulationCap = facts.maxPopulationCap;
+    state.homelessCount = facts.civilians.base.homelessCount +
+                          facts.workers.base.homelessCount +
+                          facts.soldiers.base.homelessCount;
+    state.economyCooldown = game.kingdom.decisionCooldown();
+    state.populationGrowthCountdown = game.kingdom.populationGrowthCountdown();
     if (cfg.kingdom.autonomousEconomy) {
-        const tk::WorldEconomyFacts facts = buildEconomyFacts(game, cfg);
         state.kingdomReward = game.kingdom.computeKingdomReward(facts);
-        state.housingCapacity = facts.housingCapacity;
-        state.maxPopulationCap = facts.maxPopulationCap;
-        state.homelessCount = facts.civilians.base.homelessCount +
-                              facts.workers.base.homelessCount +
-                              facts.soldiers.base.homelessCount;
         state.victory = game.victory;
-        state.economyCooldown = game.kingdom.decisionCooldown();
-        state.populationGrowthCountdown = game.kingdom.populationGrowthCountdown();
         const std::optional<tk::KingdomDecisionRecord>& record =
             game.kingdom.lastEconomyDecision();
         if (record.has_value()) {
@@ -316,6 +354,8 @@ tk::RenderState makeRenderState(const Game& game, const UiState& ui, const tk::G
             state.economyAction = record->chosen;
             state.economyReason = record->reason != nullptr ? record->reason : "";
             state.economyTop = record->top;
+            state.economyChosenScore = record->chosenScore;
+            state.economyDecisionTick = record->tick;
         }
     }
     state.paused = ui.paused;
@@ -345,7 +385,8 @@ std::string residentSummary(const Game& game, std::size_t i, const tk::GameConfi
                   tk::carryResourceName(r.carryingType()), r.carryingAmount(), r.carryCapacity(),
                   r.attack(), tk::groupTaskName(r.heldOrder().task), r.heldOrder().weight,
                   inside ? "据点内-已同步" : "野外-沿用旧令", r.satiety(), cfg.resident.maxSatiety,
-                  r.hp(), cfg.resident.maxHp, r.isWeakened() ? "是" : "否",
+                  r.hp(), tk::maxHpForRole(r.role(), cfg.resident),
+                  r.isWeakened() ? "是" : "否",
                   tk::residentConditionName(r.condition()));
     return buffer;
 }
@@ -375,9 +416,9 @@ void printSummary(const Game& game, const tk::GameConfig& cfg) {
     std::cout << "肉类     : " << game.meat << "\n";
     std::cout << "目标肉类 : " << game.kingdom.targetMeat() << "\n";
     std::cout << "肉类缺口 : " << game.kingdom.deficit(tk::CarryResource::Meat, game.meat) << "\n";
-    std::cout << "肉类压力 : " << game.kingdom.directive().foodPressure << "\n";
-    std::cout << "手动肉压 : " << game.kingdom.manualFoodPressure() << "\n";
-    std::cout << "饥饿肉压 : " << game.kingdom.hungerFoodPressure() << "\n";
+    std::cout << "食物压力 : " << game.kingdom.directive().foodPressure << "\n";
+    std::cout << "手动食物压 : " << game.kingdom.manualFoodPressure() << "\n";
+    std::cout << "自动食物压 : " << game.kingdom.hungerFoodPressure() << "\n";
     std::cout << "上报饥饿 : " << reportedHungry << "\n";
     std::cout << "上报虚弱 : " << reportedWeakened << "\n";
     std::cout << "上报饥饿态 : " << reportedStarving << "\n";
@@ -425,19 +466,43 @@ void printSummary(const Game& game, const tk::GameConfig& cfg) {
     std::cout << "农场规划 : " << game.buildings.plannedCount(tk::BuildingType::Farm) << "\n";
     std::cout << "农场施工 : " << game.buildings.underConstructionCount(tk::BuildingType::Farm) << "\n";
     std::cout << "农场完工 : " << game.buildings.completedCount(tk::BuildingType::Farm) << "\n";
+    std::cout << "树场规划 : " << game.buildings.plannedCount(tk::BuildingType::TreeFarm) << "\n";
+    std::cout << "树场施工 : " << game.buildings.underConstructionCount(tk::BuildingType::TreeFarm) << "\n";
+    std::cout << "树场完工 : " << game.buildings.completedCount(tk::BuildingType::TreeFarm) << "\n";
     std::cout << "计划需木 : " << game.buildings.plannedWoodRequired(cfg.building) << "\n";
+    std::cout << "待建农场意向 : " << game.kingdom.pendingFarmPlans() << "\n";
+    std::cout << "待建树场意向 : " << game.kingdom.pendingTreeFarmPlans() << "\n";
     std::cout << "累计开工 : " << game.farmsStartedTotal << "\n";
     std::cout << "累计完工 : " << game.farmsCompletedTotal << "\n";
+    std::cout << "树场累计开工 : " << game.treeFarmsStartedTotal << "\n";
+    std::cout << "树场累计完工 : " << game.treeFarmsCompletedTotal << "\n";
     std::cout << "累计播种 : " << game.cropsSowedTotal << "\n";
     std::cout << "累计收获 : " << game.cropsHarvestedTotal << "\n";
     for (const tk::Building& b : game.buildings.all()) {
         std::cout << "建筑 #" << b.id << " : " << tk::buildingInfo(b.type).labelZh << " (" << b.origin.x
                   << "," << b.origin.y << ") " << b.width << "x" << b.height << " 状态="
                   << tk::buildingStatusName(b.status) << " 进度=" << b.buildProgress << "/"
-                  << b.buildNeeded << " 绑定农民=" << b.assignedWorkerId << " 作物[空地"
+                  << b.buildNeeded << " 绑定农民=" << b.assignedWorkerId << " 血量=" << b.hp << "/"
+                  << b.maxHp << " 作物[空地"
                   << b.countStage(tk::CropStage::Empty) << " 生长" << b.countStage(tk::CropStage::Growing)
                   << " 成熟" << b.countStage(tk::CropStage::Mature) << "]\n";
     }
+    // v6 Round 5：战损与防御只读观测（纯 std::cout 追加；既有行格式逐字不变，旧正则不受影响）。
+    const int recentCombatDeaths = groups.civilians.base.recentCombatDeaths +
+                                   groups.workers.base.recentCombatDeaths +
+                                   groups.soldiers.base.recentCombatDeaths;
+    std::cout << "怪物存活 : " << game.monsters.size() << "\n";
+    std::cout << "累计刷怪 : " << game.monstersSpawnedTotal << "\n";
+    std::cout << "累计杀怪 : " << game.monstersKilledTotal << "\n";
+    std::cout << "战死居民 : " << game.combatResidentDeathsTotal << "\n";
+    std::cout << "士兵阵亡 : " << game.totalSoldierDeaths << "\n";
+    std::cout << "毁建数   : " << game.buildingsDestroyedByMonstersTotal << "\n";
+    std::cout << "近期战死 : " << recentCombatDeaths << "\n";
+    std::cout << "近期毁建 : " << game.kingdom.recentBuildingsDestroyed() << "\n";
+    std::cout << "近期造物受损 : " << game.kingdom.recentBuildingDamageHp() << "\n";
+    std::cout << "防御压力 : " << game.kingdom.directive().defensePressure << "\n";
+    std::cout << "士兵就绪 : " << groups.soldiers.readyCount << " 战斗 " << groups.soldiers.combatCount
+              << " 补粮 " << groups.soldiers.resupplyCount << "\n";
     std::cout << "剩余树   : " << game.resources.countType(tk::ResourceType::Tree) << "\n";
     for (int i = 0; i < tk::kResourceTypeCount; ++i) {
         const tk::ResourceType t = static_cast<tk::ResourceType>(i);
@@ -456,6 +521,11 @@ void printSummary(const Game& game, const tk::GameConfig& cfg) {
     std::cout << "手动注入 : " << game.kingdom.manualInjections() << " 次\n";
     std::cout << "累计交木 : " << game.woodDeliveredTotal << "\n";
     std::cout << "累计耗木 : " << game.woodSpentTotal << "\n";
+    std::cout << "累计耗铁 : " << game.ironSpentTotal << "\n";
+    std::cout << "累计修复 : " << game.repairsAppliedTotal << "\n";
+    std::cout << "累计修血 : " << game.repairHpRestoredTotal << "\n";
+    std::cout << "累计修满 : " << game.repairsCompletedTotal << "\n";
+    std::cout << "受损造物 : " << game.buildings.damagedBuildingCount() << "\n";
     std::cout << "随机抽样 : " << game.rng.draws() << " 次\n";
     std::cout << "状态指纹 : " << fingerprintHex(game) << "\n";
 }

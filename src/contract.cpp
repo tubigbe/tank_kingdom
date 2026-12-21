@@ -29,6 +29,23 @@ const char* workSpecialtyName(WorkSpecialty specialty) {
     return "?";
 }
 
+const char* soldierStateName(SoldierState state) {
+    switch (state) {
+        case SoldierState::Alert: return "Alert [巡逻警戒]";
+        case SoldierState::Combat: return "Combat [战斗]";
+        case SoldierState::Resupply: return "Resupply [返航补粮]";
+    }
+    return "?";
+}
+
+const char* soldierMissionKindName(SoldierMissionKind kind) {
+    switch (kind) {
+        case SoldierMissionKind::Patrol: return "Patrol [造物巡逻]";
+        case SoldierMissionKind::AreaAlert: return "AreaAlert [区域警戒]";
+    }
+    return "?";
+}
+
 int workerSpecialtySlot(WorkSpecialty specialty) {
     switch (specialty) {
         case WorkSpecialty::Woodcutter: return 0;

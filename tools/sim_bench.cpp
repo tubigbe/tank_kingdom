@@ -1,8 +1,12 @@
 // ============================================================================
-// tools/sim_bench.cpp —— 无头高速多场景平衡性仿真基准（Round 4 基线；Round 6 物理标定；Round 7 权重与余量标定复测）
+// tools/sim_bench.cpp —— 无头高速多场景平衡性仿真基准（Round 4 基线；Round 6 物理标定；Round 7 权重与余量标定复测；农场施工新模型复测）
 // ----------------------------------------------------------------------------
 // 目标：在不改动 include/config.h 任何默认平衡参数的前提下，用同一套 C++17 内核
-//       对四大赛道各跑 5 颗固定随机种子（7, 13, 42, 101, 2026），产出结构化 JSON 基线。
+//       对五大赛道各跑 5 颗固定随机种子（7, 13, 42, 101, 2026），产出结构化 JSON 基线。
+//       v6 Round 1 口径更新（生产新模型 + 新造价）：农场造价 10 木 + 10 铁；农场不再由开局/手动4/
+//       自治 PlanFarm 直接生成 Planned 实体，而是先登记王国层待建意向 kingdom.pendingFarmPlans()
+//       （规划即同时计入木压 + 铁压，并计入总/未完工农场与指纹），待 ⑥-1b 备齐并一次性原子扣除
+//       10 木 + 10 铁时才生成农场实体并同刻开工。D/E 的农场观察必须同时计入意向。
 //
 // 【零第三方依赖】JSON 由本文件手写 DOM（Json 类）序列化，严格合法 UTF-8。
 // 【共享编排】本工具不链接 main.cpp（main 入口冲突），而是与主程序共同链接
@@ -21,11 +25,14 @@
 //
 // 【四大赛道】
 //   A  单猎人产能压测：1 猎人养 3 名工作中的普通伐木工（4000 tick，稳态窗口 [1000..4000]）
-//   B  单农场产能压测：1 农民 + 1 座开局即 Completed 的 3x3 农场养 6 名伐木工（4000 tick）
+//   B  单农场产能压测：1 农民 + 1 座开局前已通过 BuildingField 公共 API 直接推到 Completed 的
+//      3x3 农场（pre-completed fixture，不走待建意向/双压/⑥-1b 原子扣 10 木 + 10 铁开工/Builder 中心施工）养 6 名伐木工（4000 tick）
 //   C  50x50 真实地形边界往返物理压测：每种子真实生成含山含河地图；按真实地形加权最短路
 //      选真实往返耗时 T_trip 最大的可达内边界 Floor 格放 1 棵树，1 名满饱食伐木工实测往返
 //   D  选项 B 纯边界饱食奖励自治压测：autonomousEconomy=true、builderCount=1，零手动输入
-//      5000 tick；seed 7 独立跑两遍断言最终状态指纹逐位一致
+//      5000 tick；seed 7 独立跑两遍断言最终状态指纹逐位一致；农场观察含待建意向
+//   E  v5 400 人口自主胜利长程压测：同 D 配置，每种子最多 55000 tick，零手动输入；
+//      须 5/5 种子真实达成 Game::victory（400 存活）且 seed 7 复跑指纹逐位一致
 //
 // 【硬纪律】本文件只读 include/config.h 的编译期值，从不修改 config.h；所有“覆盖”只写
 //   在栈上的 tk::GameConfig 副本里，并如实写入 JSON 的 configOverrides。
@@ -307,7 +314,7 @@ std::string conditionShort(tk::ResidentCondition condition) {
 // ---------------------------------------------------------------------------
 Json makeConfigSnapshot(const tk::GameConfig& c) {
     Json root = Json::object();
-    root.set("note", "Actual compiled defaults from tk::GameConfig (include/config.h); never modified by sim_bench. Scenario-local overrides are recorded under each scenario.configOverrides.");
+    root.set("note", "Actual compiled defaults from tk::GameConfig (include/config.h); never modified by sim_bench. Scenario-local overrides (including monster.enabled=false for pure-economy isolation in every scenario) are recorded under each scenario.configOverrides.");
 
     {
         Json m = Json::object();
@@ -342,9 +349,15 @@ Json makeConfigSnapshot(const tk::GameConfig& c) {
     }
     {
         Json b = Json::object();
+        // v6 Round 1 造物生命值与新造价：工作造物 200 HP / 住房 100 HP；农场 10 木 + 10 铁（规划双压、⑥-1b 原子扣料）。
+        // treeFarmWoodCost=20 仅预留（Round 2 才新增树场）；本工具只如实导出，不改变任何基准场景或指标公式。
+        b.set("workBuildingMaxHp", c.building.workBuildingMaxHp);
+        b.set("houseMaxHp", c.building.houseMaxHp);
         b.set("farmWidth", c.building.farmWidth);
         b.set("farmHeight", c.building.farmHeight);
         b.set("farmWoodCost", c.building.farmWoodCost);
+        b.set("farmIronCost", c.building.farmIronCost);
+        b.set("treeFarmWoodCost", c.building.treeFarmWoodCost);
         b.set("farmBuildTicks", c.building.farmBuildTicks);
         b.set("wheatGrowTicks", c.building.wheatGrowTicks);
         b.set("wheatYieldPerTile", c.building.wheatYieldPerTile);
@@ -386,7 +399,37 @@ Json makeConfigSnapshot(const tk::GameConfig& c) {
         r.set("restHealAmount", c.resident.restHealAmount);
         r.set("restExitSatiety", c.resident.restExitSatiety);
         r.set("hungryReturnThreshold", c.resident.hungryReturnThreshold);
+        // v6 Round 6：士兵本体参数（150 HP / 6 点消耗 / 粮袋 100 / 5x5 侦查半径 2）。
+        r.set("soldierMaxHp", c.resident.soldierMaxHp);
+        r.set("soldierSatietyDrain", c.resident.soldierSatietyDrain);
+        r.set("soldierFoodPouchCap", c.resident.soldierFoodPouchCap);
+        r.set("soldierDetectRadius", c.resident.soldierDetectRadius);
         root.set("resident", r);
+    }
+    {
+        // v6 Round 4：统一攻击模块（伤害表与间隔的唯一基准）；resident.hunterAttack/hunterAttackIntervalTicks 已在 resident 块导出 20/5。
+        Json cb = Json::object();
+        cb.set("attackIntervalTicks", c.combat.attackIntervalTicks);
+        cb.set("soldierAttack", c.combat.soldierAttack);
+        cb.set("monsterAttack", c.combat.monsterAttack);
+        cb.set("hunterAttack", c.combat.hunterAttack);
+        cb.set("workerAttack", c.combat.workerAttack);
+        cb.set("civilianAttack", c.combat.civilianAttack);
+        cb.set("workerDetectRadius", c.combat.workerDetectRadius);
+        root.set("combat", cb);
+    }
+    {
+        // v6 Round 4：怪物层编译期默认值（生产 enabled=true；各场景在栈上副本里覆盖为 false 并写入 configOverrides）。
+        Json mo = Json::object();
+        mo.set("enabled", c.monster.enabled);
+        mo.set("maxHp", c.monster.maxHp);
+        mo.set("attack", c.monster.attack);
+        mo.set("attackIntervalTicks", c.monster.attackIntervalTicks);
+        mo.set("chaseMoveIntervalTicks", c.monster.chaseMoveIntervalTicks);
+        mo.set("wanderMoveIntervalTicks", c.monster.wanderMoveIntervalTicks);
+        mo.set("detectRadius", c.monster.detectRadius);
+        mo.set("spawnIntervalTicks", c.monster.spawnIntervalTicks);
+        root.set("monster", mo);
     }
     {
         Json d = Json::object();
@@ -401,6 +444,12 @@ Json makeConfigSnapshot(const tk::GameConfig& c) {
     {
         Json g = Json::object();
         g.set("harvestPressureThreshold", c.group.harvestPressureThreshold);
+        // v6 Round 6：5x5 区域划分与工人受伤/阵亡危险权重、单兵高危区域警戒阈值。
+        g.set("alertZoneCols", c.group.alertZoneCols);
+        g.set("alertZoneRows", c.group.alertZoneRows);
+        g.set("workerInjuryHazardWeight", c.group.workerInjuryHazardWeight);
+        g.set("workerDeathHazardWeight", c.group.workerDeathHazardWeight);
+        g.set("soldierAreaAlertThreshold", c.group.soldierAreaAlertThreshold);
         root.set("group", g);
     }
     {
@@ -416,6 +465,15 @@ Json makeConfigSnapshot(const tk::GameConfig& c) {
         k.set("minerCount", c.kingdom.minerCount);
         k.set("builderCount", c.kingdom.builderCount);
         k.set("farmerCount", c.kingdom.farmerCount);
+        // v6 Round 5：王国战损窗口与防御压力/动态征兵参数（全部集中在 KingdomConfig）。
+        k.set("soldierCount", c.kingdom.soldierCount);
+        k.set("casualtyWindowTicks", c.kingdom.casualtyWindowTicks);
+        k.set("defenseCombatDeathWeight", c.kingdom.defenseCombatDeathWeight);
+        k.set("defenseBuildingDestroyedWeight", c.kingdom.defenseBuildingDestroyedWeight);
+        k.set("defenseBuildingDamageHpScale", c.kingdom.defenseBuildingDamageHpScale);
+        k.set("soldierTargetDivisor", c.kingdom.soldierTargetDivisor);
+        k.set("soldierDefenseSaturation", c.kingdom.soldierDefenseSaturation);
+        k.set("soldierReplacementCap", c.kingdom.soldierReplacementCap);
         k.set("farmPressureFloor", c.kingdom.farmPressureFloor);
         k.set("hungerReportThreshold", c.kingdom.hungerReportThreshold);
         k.set("hungerTargetSatiety", c.kingdom.hungerTargetSatiety);
@@ -432,6 +490,9 @@ Json makeConfigSnapshot(const tk::GameConfig& c) {
         k.set("builderIronCost", c.kingdom.professionCosts.builderIronCost);
         k.set("farmerWoodCost", c.kingdom.professionCosts.farmerWoodCost);
         k.set("farmerIronCost", c.kingdom.professionCosts.farmerIronCost);
+        // v6 Round 6：士兵一次性装备造价 1 木 + 1 铁。
+        k.set("soldierWoodCost", c.kingdom.professionCosts.soldierWoodCost);
+        k.set("soldierIronCost", c.kingdom.professionCosts.soldierIronCost);
         root.set("kingdom", k);
     }
     {
@@ -455,15 +516,18 @@ Json makeMethodology() {
     m.set("workerWorkRatio", "Fraction of steady-window worker-ticks whose end-of-tick state is Work or Return.");
     m.set("hunterWeakenedTicks", "Number of hunter-ticks (full cycle) whose end-of-tick condition is Weakened.");
     m.set("farmerStarvingTicks", "Number of farmer-ticks (full cycle) whose end-of-tick condition is Starving.");
-    m.set("scenarioA", "Default GameConfig + overrides in configOverrides. Each tick before tickWorld: if kingdom.demand().woodPressure < 50, pass demandWood=true to stage 1 (requestWoodBatch).");
-    m.set("scenarioB", "Default GameConfig + overrides in configOverrides. One 3x3 Farm is placed at findSiteNearBase(...) and driven through the public BuildingField API to Completed before tick 1 (9 Empty tiles). Derived pressures are refreshed once with main.cpp's reportBaseResidentsAndRefresh so tick 1 already reflects the completed farm. Each tick: if woodPressure < 50 request a wood batch.");
+    m.set("scenarioA", "Default GameConfig + overrides in configOverrides (including monster.enabled=false). Each tick before tickWorld: if kingdom.demand().woodPressure < 50, pass demandWood=true to stage 1 (requestWoodBatch).");
+    m.set("scenarioB", "Default GameConfig + overrides in configOverrides (including monster.enabled=false). PRE-COMPLETED FIXTURE: one 3x3 Farm is created directly through the public BuildingField API (planBuilding -> startConstruction -> advanceConstruction(farmBuildTicks)) at findSiteNearBase(...) and is already Completed before tick 1 (9 Empty tiles). It does not exercise the production farm-construction pipeline: no kingdom pending-farm intent is registered, no wood or iron is saved/deducted and no entity is generated in 6-1b (which atomically deducts 10 wood + 10 iron for a real pending farm), and no Builder ever travels to the center. It exists only as a fixed completed farm to measure feeding capacity. Derived pressures are refreshed once with main.cpp's reportBaseResidentsAndRefresh so tick 1 already reflects the completed farm. Each tick: if woodPressure < 50 request a wood batch.");
     m.set("scenarioC_rank", "For each real generated 50x50 map: weighted Dijkstra on walkable terrain (Floor cost 1, Water cost 2; move interval = moveIntervalTicks; entering a tile is charged on leaving the previous walkable tile, mirroring Resident::buildTravelTables). Candidates are inner-boundary tiles (x==1 || x==W-2 || y==1 || y==H-2) with Tile::Floor reachable from the actual woodcutter spawn. T_trip mirrors Resident::quoteTrip for a Tree from a fresh woodcutter (initial moveCooldown=0, satietyDrainAccum=0): T_go = max(1,0) + sumGo; T_work = harvestTicks (6); T_back = max(1, max(0, interval*terrainCost(tile) - T_work)) + sumBack. The candidate with maximum T_trip is farthestTile; ties keep the first in row-major (y, then x) order.");
-    m.set("scenarioC_run", "All resources are cleared, exactly one Natural Tree is added at farthestTile, one fresh woodcutter (satiety 100, hp 100) stands at its normal spawn tile, and requestWoodBatch sets woodPressure=100. The real seven-segment tick then runs up to 1000 ticks; the first tick whose wood delivery reaches the kingdom ledger (woodDeliveredTotal > 0) completes the round trip. tripTicksActual is that tick index (number of tickWorld calls since tick 0). endSatiety is the woodcutter's satiety at the end of the delivery tick. enteredStarving means the woodcutter's condition was Starving at any end-of-tick, or hp dropped, or satiety reached 0 during the trip.");
-    m.set("scenarioD", "Default GameConfig + autonomousEconomy=true, builderCount=1, farmerCount=0. 5000 ticks with a zero InputState (no manual keys at all). Reward is recomputed after every tick via buildEconomySnapshot + computeBoundaryMetrics + computeKingdomReward, exactly as the renderer/decision observes it.");
+    m.set("scenarioC_run", "All resources are cleared, exactly one Natural Tree is added at farthestTile, one fresh woodcutter (satiety 100, hp 100) stands at its normal spawn tile, and requestWoodBatch sets woodPressure=100. monster.enabled=false (recorded in configOverrides) isolates this single-woodcutter round trip from v6 Round 4 monsters. The real seven-segment tick then runs up to 1000 ticks; the first tick whose wood delivery reaches the kingdom ledger (woodDeliveredTotal > 0) completes the round trip. tripTicksActual is that tick index (number of tickWorld calls since tick 0). endSatiety is the woodcutter's satiety at the end of the delivery tick. enteredStarving means the woodcutter's condition was Starving at any end-of-tick, or hp dropped, or satiety reached 0 during the trip.");
+    m.set("scenarioD", "Default GameConfig + autonomousEconomy=true, builderCount=1, farmerCount=0, monster.enabled=false. 5000 ticks with a zero InputState (no manual keys at all). Reward is recomputed after every tick via buildEconomyFacts + computeKingdomReward, exactly as the renderer/decision observes it.");
     m.set("scenarioD_populationMetrics", "overallIdleRatio = Idle person-ticks / all resident-ticks in [1000..5000], where the denominator uses the dynamically changing resident count at each tick. nonFoodWorkerIdleRatio = same restricted to Woodcutter and Miner roles. meanSatietySteady and p10SatietySteady pool all residents present at each steady tick. minSatietyAll covers every resident at every tick [1..5000]. starvingResidentTicks / weakenedResidentTicks are full-cycle resident-ticks by end-of-tick condition.");
-    m.set("scenarioD_caps", "hitMaxFarmsCap is true if at any tick end the number of Planned + UnderConstruction + Completed farms is >= kingdom.maxFarmsCap. hitMaxResidentsCap is true if at any tick end residents.size() >= kingdom.maxResidentsCap.");
-    m.set("determinism", "Scenario D seed 7 is executed twice from scratch in independent Game instances. finalFingerprint is fingerprintHex(game) after tick 5000. scenarioDDeterminismPass is full-string bitwise equality of both fingerprints.");
-    m.set("allBalanceGatesPass", "scenarioAPass && scenarioBPass && scenarioCPass && scenarioDDeterminismPass. This round is a pure baseline: gate results are reported truthfully and do not change exit status.");
+    m.set("scenarioD_farmIntentSemantics", "autoFarmsPlanned (legacy field name; explicit alias autoFarmIntents) = game.totalFarmsAutoPlanned, the cumulative number of autonomous PlanFarm decisions that registered a kingdom-level pending farm intent (kingdom.addPendingFarmPlan with a reserved origin) during the run. It counts intents ever registered, not farm entities and not completions. A pending intent is not a BuildingField farm: it does not occupy a building/map tile, is not part of Planned/UnderConstruction/Completed counts, and only appears in kingdom.pendingFarmPlans()/pendingFarmSites() (plus construction wood pressure and iron pressure from the intent, and the fingerprint). In 6-1b, once both wood and iron are available, an intent is consumed (kingdom.consumePendingFarmPlan): farmWoodCost wood + farmIronCost iron (defaults 10 wood + 10 iron) are deducted atomically in one step, the farm entity is generated directly at the reserved origin in UnderConstruction and construction starts in the same tick. Therefore farmsStartedTotal = cumulative farm starts = autoFarmIntents - finalPendingFarmPlans in D/E (zero manual keys; every farm start consumes one intent). finalPendingFarmPlans = intents still unconsumed at tick 5000 (awaiting wood and iron); finalPendingFarmWoodRequired = pending * farmWoodCost (the corresponding iron requirement is pending * farmIronCost; farmIronCost is exported in configSnapshot.building); finalPendingFarmSites lists their reserved origins. finalCommittedFarms = finalPendingFarmPlans + finalPlannedFarms + finalUnderConstructionFarms + finalCompletedFarms (same totalFarms formula as Kingdom::economyCandidates). farmsCompleted (game.farmsCompletedTotal) = cumulative completed farms; finalCompletedFarms = completed farms at tick 5000.");
+    m.set("scenarioD_caps", "hitMaxFarmsCap is true if at any tick end the total committed farms = kingdom.pendingFarmPlans() + BuildingField Planned + UnderConstruction + Completed farms is >= kingdom.maxFarmsCap (same totalFarms formula as Kingdom::economyCandidates). maxFarmsObserved uses this inclusive definition; maxFieldFarmsObserved keeps the old BuildingField-only count and maxPendingFarmPlansObserved keeps the peak outstanding intents. hitMaxResidentsCap is true if at any tick end residents.size() >= kingdom.lv1MaxPopulationCap.");
+    m.set("scenarioE", "Default GameConfig + autonomousEconomy=true, builderCount=1, farmerCount=0, monster.enabled=false; seeds 7, 13, 42, 101, 2026 each run up to 55000 ticks with zero manual input, plus an independent seed 7 replay. Victory is the real Game::victory flag set by tickWorld 6-6 when alive residents reach lv1MaxPopulationCap (400); ticksRun is the tick at which the loop stopped (equals victoryTick on victory). Scenario E passes only if all 5 seeds truly reach victory AND the seed 7 replay fingerprint equals the first run. Farm observation: farmsPlanned (alias autoFarmIntents) = cumulative autonomous pending-farm intents registered; farmsStartedTotal = cumulative starts (= intents consumed in 6-1b, since zero manual keys); farmsCompleted / farmsCompletedTotal = completed farm entities at stop; finalPendingFarmPlans = unconsumed intents at stop with finalPendingFarmSites as reserved origins; finalCommittedFarms = pending + Planned + UnderConstruction + Completed. maxCommittedFarmsObserved / maxPendingFarmPlansObserved are tick-end peaks over the whole run. Every number comes from the real shared tickWorld state.");
+    m.set("determinism", "Scenario D seed 7 and Scenario E seed 7 are each executed twice from scratch in independent Game instances. finalFingerprint is fingerprintHex(game) after the run ends (tick 5000 for D; the stop tick for E). scenarioDDeterminismPass / determinismPass are full-string bitwise equality of both fingerprints.");
+    m.set("monsterIsolation", "v6 Round 4/6: production GameConfig defaults to monster.enabled=true (spawn 1 monster every 100 ticks, no cap) and soldierCount=0. configSnapshot reports those compiled defaults including Round 6 soldier/group parameters. Every sim_bench scenario (A-E) and --trace-e runs with a stack-local cfg copy where monster.enabled=false, recorded as \"monster.enabled\": false in that scenario's configOverrides; these remain pure-economy balance baselines with no monsters and no soldiers, so Round 6 soldier rules are isolated out. Determinism checks (D/E seed 7 replay) remain bitwise fingerprint equality over the full state including MonsterField and Round 6 soldier/group state.");
+    m.set("allBalanceGatesPass", "scenarioAPass && scenarioBPass && scenarioCPass && scenarioDDeterminismPass && scenarioEPass. Gate results are reported truthfully and do not change exit status; exit code is nonzero only on CLI/IO failure or determinism failure.");
     return m;
 }
 
@@ -497,6 +561,7 @@ bool scenarioASeedPass(const ScenarioAResult& r) {
 
 ScenarioAResult runScenarioASeed(unsigned seed, const tk::GameConfig& defaults) {
     tk::GameConfig cfg = defaults;
+    cfg.monster.enabled = false;  // v6 R4 隔离：纯经济/猎人产能基准，士兵尚未落地（Round 6），不把怪物混入食物与产能标定
     cfg.kingdom.woodcutterCount = 3;
     cfg.kingdom.hunterCount = 1;
     cfg.kingdom.minerCount = 0;
@@ -599,6 +664,12 @@ Json scenarioASeedJson(const ScenarioAResult& r) {
 
 // ===========================================================================
 // 四、场景 B：单农场产能压测（1 农民 + 1 座开局已完工 3x3 农场养 6 名伐木工）
+// ---------------------------------------------------------------------------
+// 【口径】这里的农场是 pre-completed fixture（预完工夹具）：开局前用 BuildingField 的公共
+//   API 直接推到 Completed，只用来提供“1 座已完工 3x3 农场”的恒定产能前提。
+//   它不走生产新链路：不登记 kingdom.pendingFarmPlans()（不产生木压 + 铁压双压）、
+//   不经 ⑥-1b 备齐并一次性原子扣 10 木 + 10 铁开工、
+//   不会出现 Planned 实体、没有 Builder 赶路或到中心读条。施工/意向行为由 D/E 的真实 tickWorld 观察。
 // ===========================================================================
 struct ScenarioBResult {
     unsigned seed = 0;
@@ -637,6 +708,7 @@ bool scenarioBSeedPass(const ScenarioBResult& r) {
 
 ScenarioBResult runScenarioBSeed(unsigned seed, const tk::GameConfig& defaults) {
     tk::GameConfig cfg = defaults;
+    cfg.monster.enabled = false;  // v6 R4 隔离：纯经济/农场产能基准，士兵尚未落地（Round 6），不把怪物混入食物与产能标定
     cfg.kingdom.woodcutterCount = 6;
     cfg.kingdom.hunterCount = 0;
     cfg.kingdom.minerCount = 0;
@@ -656,7 +728,9 @@ ScenarioBResult runScenarioBSeed(unsigned seed, const tk::GameConfig& defaults) 
     ScenarioBResult r;
     r.seed = seed;
     r.workerMinSatiety = cfg.resident.maxSatiety;
-    // 开局放置 1 座直接处于 Completed 状态（9 格 Empty）的 3x3 农场。
+    // 开局前放置 1 座直接处于 Completed 状态（9 格 Empty）的 3x3 农场：pre-completed fixture，
+    // 只测产能，刻意绕过王国待建意向(木压 + 铁压双压) / ⑥-1b 一次性原子扣 10 木 + 10 铁开工 / Builder 中心站位施工。
+    // planBuilding 仅在夹具里直接生成 Planned 实体，随即 startConstruction + advanceConstruction 推到完工。
     const std::optional<tk::Vec2> site = game.buildings.findSiteNearBase(
         game.map, game.kingdom.base(), cfg.building.farmWidth, cfg.building.farmHeight);
     if (site.has_value()) {
@@ -923,6 +997,7 @@ bool scenarioCSeedPass(const ScenarioCResult& r) {
 
 ScenarioCResult runScenarioCSeed(unsigned seed, const tk::GameConfig& defaults) {
     tk::GameConfig cfg = defaults;
+    cfg.monster.enabled = false;  // v6 R4 隔离：单伐木工真实地形往返物理基准，不受怪物干扰
     cfg.kingdom.woodcutterCount = 1;
     cfg.kingdom.hunterCount = 0;
     cfg.kingdom.minerCount = 0;
@@ -1099,10 +1174,19 @@ struct ScenarioDResult {
     std::string finalFingerprint;
     // extras (context only)
     int finalIron = 0;
-    int finalPlannedFarms = 0;
-    int finalUnderConstructionFarms = 0;
-    int finalCompletedFarms = 0;
-    int maxFarmsObserved = 0;
+    // ---- 农场观察（新模型）：待建意向是王国层状态，不是 BuildingField 实体 ----
+    int finalPlannedFarms = 0;              // BuildingField 中 Planned 状态的农场实体数
+    int finalUnderConstructionFarms = 0;    // BuildingField 中 UnderConstruction 的农场实体数
+    int finalCompletedFarms = 0;            // BuildingField 中 Completed 的农场实体数
+    int finalPendingFarmPlans = 0;          // tick 5000 仍未被 ⑥-1b 消耗的待建意向数 kingdom.pendingFarmPlans()
+    int finalPendingFarmWoodRequired = 0;   // 未消耗意向按 farmWoodCost 折算的木料需求（铁需同口径乘 farmIronCost）
+    std::vector<tk::Vec2> finalPendingFarmSites;  // 未消耗意向预留的农场 origin（Kingdom::pendingFarmSites()）
+    int finalCommittedFarms = 0;            // pending + Planned + UnderConstruction + Completed（生产 totalFarms 同口径）
+    int finalUnfinishedFarms = 0;           // pending + Planned + UnderConstruction（生产 unfinishedFarms 同口径）
+    int autoFarmIntentsConsumed = 0;        // 已被 ⑥-1b 消耗并开工的意向数 = autoFarmsPlanned - finalPendingFarmPlans
+    int maxFarmsObserved = 0;               // 峰值承诺农场总数（含 pending 意向；生产 totalFarms 口径）
+    int maxFieldFarmsObserved = 0;          // 峰值 BuildingField 农场实体数（旧口径，仅上下文中对照）
+    int maxPendingFarmPlansObserved = 0;    // 峰值待建意向数
     int maxResidentsObserved = 0;
     long long totalResidentTicksSteady = 0;
     long long totalNonFoodWorkerTicksSteady = 0;
@@ -1131,8 +1215,18 @@ int totalFarmsInField(const tk::BuildingField& buildings) {
            buildings.completedCount(tk::BuildingType::Farm);
 }
 
+// 只读观测：把王国层待建意向预留的 origin 列表序列化为 [{"x":..,"y":..}, ...]。
+Json pendingSitesJson(const std::vector<tk::Vec2>& sites) {
+    Json a = Json::array();
+    for (const tk::Vec2& site : sites) {
+        a.push(Json::object().set("x", site.x).set("y", site.y));
+    }
+    return a;
+}
+
 ScenarioDResult runScenarioDSeed(unsigned seed, const tk::GameConfig& defaults) {
     tk::GameConfig cfg = defaults;
+    cfg.monster.enabled = false;  // v6 R4 隔离：纯经济自治基准（无士兵），不把怪物混入食物/人口/奖励标定
     cfg.kingdom.autonomousEconomy = true;
     cfg.kingdom.builderCount = 1;
     cfg.kingdom.farmerCount = 0;
@@ -1153,7 +1247,9 @@ ScenarioDResult runScenarioDSeed(unsigned seed, const tk::GameConfig& defaults) 
     long long idleAll = 0;
     long long starvingTicks = 0;
     long long weakenedTicks = 0;
-    int maxFarms = 0;
+    int maxFarms = 0;            // pending + Planned + UnderConstruction + Completed
+    int maxFieldFarms = 0;       // 仅 BuildingField 农场实体（旧口径）
+    int maxPendingPlans = 0;     // 仅 kingdom.pendingFarmPlans()
     int maxResidents = 0;
     std::vector<double> steadySatiety;
     steadySatiety.reserve(static_cast<std::size_t>(std::min(cfg.kingdom.lv1MaxPopulationCap, 100)) * 4001u);
@@ -1186,8 +1282,15 @@ ScenarioDResult runScenarioDSeed(unsigned seed, const tk::GameConfig& defaults) 
                 steadySatiety.push_back(static_cast<double>(satiety));
             }
         }
-        const int farmsNow = totalFarmsInField(game.buildings);
+        // 新模型：待建意向与规/施/完实体同属“承诺农场”。生产 Kingdom::economyCandidates 的
+        // totalFarms 与手动按键4 的工程上限都是 pending + Planned + UnderConstruction + Completed；
+        // 这里按同一口径取峰值与判定上限，另存 field-only / pending-only 两个分量便于核对。
+        const int fieldFarmsNow = totalFarmsInField(game.buildings);
+        const int pendingNow = game.kingdom.pendingFarmPlans();
+        const int farmsNow = fieldFarmsNow + pendingNow;
         if (farmsNow > maxFarms) maxFarms = farmsNow;
+        if (fieldFarmsNow > maxFieldFarms) maxFieldFarms = fieldFarmsNow;
+        if (pendingNow > maxPendingPlans) maxPendingPlans = pendingNow;
         const int residentsNow = static_cast<int>(game.residents.size());
         if (residentsNow > maxResidents) maxResidents = residentsNow;
         if (steady) {
@@ -1230,7 +1333,16 @@ ScenarioDResult runScenarioDSeed(unsigned seed, const tk::GameConfig& defaults) 
     r.finalPlannedFarms = game.buildings.plannedCount(tk::BuildingType::Farm);
     r.finalUnderConstructionFarms = game.buildings.underConstructionCount(tk::BuildingType::Farm);
     r.finalCompletedFarms = game.buildings.completedCount(tk::BuildingType::Farm);
+    r.finalPendingFarmPlans = game.kingdom.pendingFarmPlans();
+    r.finalPendingFarmWoodRequired = game.kingdom.pendingFarmWoodRequired(cfg.building);
+    r.finalPendingFarmSites = game.kingdom.pendingFarmSites();
+    r.finalUnfinishedFarms =
+        r.finalPendingFarmPlans + r.finalPlannedFarms + r.finalUnderConstructionFarms;
+    r.finalCommittedFarms = r.finalUnfinishedFarms + r.finalCompletedFarms;
+    r.autoFarmIntentsConsumed = r.autoFarmsPlanned - r.finalPendingFarmPlans;
     r.maxFarmsObserved = maxFarms;
+    r.maxFieldFarmsObserved = maxFieldFarms;
+    r.maxPendingFarmPlansObserved = maxPendingPlans;
     r.maxResidentsObserved = maxResidents;
     r.totalResidentTicksSteady = totalSteady;
     r.totalNonFoodWorkerTicksSteady = nonFoodSteady;
@@ -1254,7 +1366,8 @@ Json scenarioDSeedJson(const ScenarioDResult& r, const std::string* repeatFinger
     o.set("seed", static_cast<long long>(r.seed));
     o.set("finalRewardScore", r.finalRewardScore);
     o.set("meanRewardScoreSteady", r.meanRewardScoreSteady);
-    o.set("autoFarmsPlanned", r.autoFarmsPlanned);
+    o.set("autoFarmsPlanned", r.autoFarmsPlanned);  // 累计自治立项意向数（保留旧字段名）
+    o.set("autoFarmIntents", r.autoFarmsPlanned);   // 显式别名：语义同 totalFarmsAutoPlanned，是意向不是实体
     o.set("farmsCompleted", r.farmsCompleted);
     o.set("hitMaxFarmsCap", r.hitMaxFarmsCap);
     o.set("finalResidents", r.finalResidents);
@@ -1280,10 +1393,19 @@ Json scenarioDSeedJson(const ScenarioDResult& r, const std::string* repeatFinger
     }
     // extras (context only)
     o.set("finalIron", r.finalIron);
+    o.set("autoFarmIntentsConsumed", r.autoFarmIntentsConsumed);
+    o.set("farmsStartedTotal", r.farmsStartedTotal);
     o.set("finalPlannedFarms", r.finalPlannedFarms);
     o.set("finalUnderConstructionFarms", r.finalUnderConstructionFarms);
     o.set("finalCompletedFarms", r.finalCompletedFarms);
+    o.set("finalPendingFarmPlans", r.finalPendingFarmPlans);
+    o.set("finalPendingFarmWoodRequired", r.finalPendingFarmWoodRequired);
+    o.set("finalPendingFarmSites", pendingSitesJson(r.finalPendingFarmSites));
+    o.set("finalUnfinishedFarms", r.finalUnfinishedFarms);
+    o.set("finalCommittedFarms", r.finalCommittedFarms);
     o.set("maxFarmsObserved", r.maxFarmsObserved);
+    o.set("maxFieldFarmsObserved", r.maxFieldFarmsObserved);
+    o.set("maxPendingFarmPlansObserved", r.maxPendingFarmPlansObserved);
     o.set("maxResidentsObserved", r.maxResidentsObserved);
     o.set("totalResidentTicksSteady", r.totalResidentTicksSteady);
     o.set("totalNonFoodWorkerTicksSteady", r.totalNonFoodWorkerTicksSteady);
@@ -1312,8 +1434,21 @@ struct ScenarioEResult {
     int finalHousingCapacity = 100;
     int housesPlanned = 0;
     int housesCompleted = 0;
-    int farmsPlanned = 0;
-    int farmsCompleted = 0;
+    int farmsPlanned = 0;                 // game.totalFarmsAutoPlanned：累计自治农场立项意向数（别名 autoFarmIntents）
+    int farmsStarted = 0;                 // game.farmsStartedTotal：累计开工（= 已消耗意向数，D/E 零手动输入）
+    int farmsCompleted = 0;               // 停止时 BuildingField 完工农场数
+    int farmsCompletedTotal = 0;          // game.farmsCompletedTotal 累计完工观测
+    int housesStarted = 0;                // game.housesStartedTotal（上下文）
+    int autoFarmIntentsConsumed = 0;      // = farmsPlanned - finalPendingFarmPlans
+    int finalPlannedFarms = 0;
+    int finalUnderConstructionFarms = 0;
+    int finalPendingFarmPlans = 0;        // 停止时仍未被 ⑥-1b 消耗的待建意向数
+    int finalPendingFarmWoodRequired = 0;
+    std::vector<tk::Vec2> finalPendingFarmSites;  // 未消耗意向预留 origin
+    int finalUnfinishedFarms = 0;         // pending + Planned + UnderConstruction
+    int finalCommittedFarms = 0;          // pending + Planned + UnderConstruction + Completed
+    int maxCommittedFarmsObserved = 0;    // 全程 tick 末峰值（含 pending）
+    int maxPendingFarmPlansObserved = 0;  // 全程 tick 末峰值待建意向数
     int totalPopulationGrown = 0;
     int totalRoleReassignments = 0;
     int totalDismissals = 0;
@@ -1330,6 +1465,7 @@ struct ScenarioEResult {
 
 ScenarioEResult runScenarioESeed(unsigned seed, const tk::GameConfig& defaults, int maxTicks = 55000) {
     tk::GameConfig cfg = defaults;
+    cfg.monster.enabled = false;  // v6 R4 隔离：400 人胜利长程基准（无士兵），不把怪物混入人口/奖励标定
     cfg.kingdom.autonomousEconomy = true;
     cfg.kingdom.builderCount = 1;
     cfg.kingdom.farmerCount = 0;
@@ -1338,12 +1474,20 @@ ScenarioEResult runScenarioESeed(unsigned seed, const tk::GameConfig& defaults, 
     ScenarioEResult r;
     r.seed = seed;
     r.maxResidents = static_cast<int>(game.residents.size());
+    int maxCommittedFarms = 0;
+    int maxPendingPlans = 0;
 
     for (int tick = 1; tick <= maxTicks; ++tick) {
         tk::sim::tickWorld(game, tk::InputState{}, cfg);
         r.ticksRun = tick;
         const int n = static_cast<int>(game.residents.size());
         if (n > r.maxResidents) r.maxResidents = n;
+        // 农场观察（新模型）：待建意向计入承诺农场总数，与生产 Kingdom::economyCandidates 的
+        // totalFarms = pending + Planned + UnderConstruction + Completed 同口径。
+        const int pendingNow = game.kingdom.pendingFarmPlans();
+        const int committedNow = totalFarmsInField(game.buildings) + pendingNow;
+        if (committedNow > maxCommittedFarms) maxCommittedFarms = committedNow;
+        if (pendingNow > maxPendingPlans) maxPendingPlans = pendingNow;
         if (game.victory) break;
     }
 
@@ -1353,8 +1497,22 @@ ScenarioEResult runScenarioESeed(unsigned seed, const tk::GameConfig& defaults, 
     r.finalHousingCapacity = game.buildings.totalHousingCapacity(game.kingdom.base(), cfg.building);
     r.housesPlanned = game.totalHousesAutoPlanned;
     r.housesCompleted = game.buildings.completedCount(tk::BuildingType::House);
+    r.housesStarted = game.housesStartedTotal;
     r.farmsPlanned = game.totalFarmsAutoPlanned;
+    r.farmsStarted = game.farmsStartedTotal;
     r.farmsCompleted = game.buildings.completedCount(tk::BuildingType::Farm);
+    r.farmsCompletedTotal = game.farmsCompletedTotal;
+    r.finalPlannedFarms = game.buildings.plannedCount(tk::BuildingType::Farm);
+    r.finalUnderConstructionFarms = game.buildings.underConstructionCount(tk::BuildingType::Farm);
+    r.finalPendingFarmPlans = game.kingdom.pendingFarmPlans();
+    r.finalPendingFarmWoodRequired = game.kingdom.pendingFarmWoodRequired(cfg.building);
+    r.finalPendingFarmSites = game.kingdom.pendingFarmSites();
+    r.finalUnfinishedFarms =
+        r.finalPendingFarmPlans + r.finalPlannedFarms + r.finalUnderConstructionFarms;
+    r.finalCommittedFarms = r.finalUnfinishedFarms + r.farmsCompleted;
+    r.autoFarmIntentsConsumed = r.farmsPlanned - r.finalPendingFarmPlans;
+    r.maxCommittedFarmsObserved = maxCommittedFarms;
+    r.maxPendingFarmPlansObserved = maxPendingPlans;
     r.totalPopulationGrown = game.totalPopulationGrown;
     r.totalRoleReassignments = game.totalRoleReassignments;
     r.totalDismissals = game.totalDismissals;
@@ -1381,8 +1539,23 @@ Json scenarioESeedJson(const ScenarioEResult& r, const std::string* repeatFinger
     o.set("finalHousingCapacity", r.finalHousingCapacity);
     o.set("housesPlanned", r.housesPlanned);
     o.set("housesCompleted", r.housesCompleted);
+    o.set("housesStartedTotal", r.housesStarted);
+    // 农场口径（新模型）：farmsPlanned 是累计自治立项意向数（保留旧字段名），不是实体数。
     o.set("farmsPlanned", r.farmsPlanned);
+    o.set("autoFarmIntents", r.farmsPlanned);
+    o.set("autoFarmIntentsConsumed", r.autoFarmIntentsConsumed);
+    o.set("farmsStartedTotal", r.farmsStarted);
     o.set("farmsCompleted", r.farmsCompleted);
+    o.set("farmsCompletedTotal", r.farmsCompletedTotal);
+    o.set("finalPlannedFarms", r.finalPlannedFarms);
+    o.set("finalUnderConstructionFarms", r.finalUnderConstructionFarms);
+    o.set("finalPendingFarmPlans", r.finalPendingFarmPlans);
+    o.set("finalPendingFarmWoodRequired", r.finalPendingFarmWoodRequired);
+    o.set("finalPendingFarmSites", pendingSitesJson(r.finalPendingFarmSites));
+    o.set("finalUnfinishedFarms", r.finalUnfinishedFarms);
+    o.set("finalCommittedFarms", r.finalCommittedFarms);
+    o.set("maxCommittedFarmsObserved", r.maxCommittedFarmsObserved);
+    o.set("maxPendingFarmPlansObserved", r.maxPendingFarmPlansObserved);
     o.set("totalPopulationGrown", r.totalPopulationGrown);
     o.set("totalRoleReassignments", r.totalRoleReassignments);
     o.set("totalDismissals", r.totalDismissals);
@@ -1414,8 +1587,12 @@ void printUsage(const char* program) {
                  "                    (without --out the JSON is written to stdout)\n"
                  "  -h, --help        show this help\n\n"
                  "Fixed seeds: 7, 13, 42, 101, 2026. Scenarios: A single-hunter feeding 3 woodcutters; "
-                 "B single completed 3x3 farm + 1 farmer feeding 6 woodcutters; C real-terrain 50x50 boundary "
-                 "round-trip physics; D option-B pure boundary-satiety reward autonomous economy (zero manual keys).\n"
+                 "B pre-completed 3x3 farm fixture + 1 farmer feeding 6 woodcutters (bypasses construction pipeline); "
+                 "C real-terrain 50x50 boundary round-trip physics; D option-B pure boundary-satiety reward autonomous "
+                 "economy (zero manual keys, farm observation includes kingdom.pendingFarmPlans()); E 400-pop autonomous "
+                 "victory up to 55000 ticks (must truly win on 5/5 seeds and replay identically).\n"
+                 "  --v5-only         run only scenario E (5 seeds + seed 7 replay) and print its table\n"
+                 "  --trace-e <seed>  print a periodic scenario-E trace for one seed (farm column includes Pend)\n"
                  "Exit code 0 = all scenarios ran and JSON was emitted; balance gate results are reported in JSON "
                  "without failing the process (baseline measurement round). Nonzero only on CLI/IO/determinism failure.\n";
 }
@@ -1469,23 +1646,28 @@ int runBench(int argc, char** argv) {
 
     if (traceSeed != 0) {
         tk::GameConfig cfg = defaults;
+        cfg.monster.enabled = false;  // v6 R4 隔离：--trace-e 与场景 E 同口径（纯经济，无怪物）
         cfg.kingdom.autonomousEconomy = true;
         cfg.kingdom.builderCount = 1;
         cfg.kingdom.farmerCount = 0;
         Game game = tk::sim::startNewGame(cfg, traceSeed);
-        std::printf("tick  pop/cap  civ/W/H/M/B/F  farm(P/U/C) house(P/U/C) wood/iron/wheat/meat oreLf  pW/pF/pI  starvD/homelD  act\n");
-        for (int t = 1; t <= 45000; ++t) {
+        // farm 列：Pend = kingdom.pendingFarmPlans()（待建意向，不是建筑实体）；P/U/C = BuildingField 农场规/施/完。
+        // 覆盖与场景 E 相同的 55000 tick 上限；未胜利时也在最后一 tick 打印一行，便于看残余意向。
+        constexpr int kTraceMaxTicks = 55000;
+        std::printf("tick  pop/cap  civ/W/H/M/B/F  farm(Pend/P/U/C) house(P/U/C) wood/iron/wheat/meat oreLf  pW/pF/pI  starvD/homelD  act\n");
+        for (int t = 1; t <= kTraceMaxTicks; ++t) {
             tk::sim::tickWorld(game, tk::InputState{}, cfg);
-            if (t % 2000 == 0 || game.victory) {
+            if (t % 2000 == 0 || game.victory || t == kTraceMaxTicks) {
                 const tk::ThreeGroupSummaries s = game.group.summarize(cfg.kingdom, cfg.resident);
                 const auto& rc = s.workers.roleCounts;
                 const char* act = game.kingdom.lastEconomyDecision().has_value()
                                       ? tk::kingdomActionName(game.kingdom.lastEconomyDecision()->chosen)
                                       : "-";
-                std::printf("%5d %3zu/%-3d  %3d/%d/%d/%d/%d/%-2d  %d/%d/%-2d      %d/%d/%-3d      %3d/%3d/%4d/%3d  %4d  %3d/%3d/%3d  %4d/%-4d      %s\n",
+                std::printf("%5d %3zu/%-3d  %3d/%d/%d/%d/%d/%-2d  %2d/%d/%d/%-2d   %d/%d/%-3d      %3d/%3d/%4d/%3d  %4d  %3d/%3d/%3d  %4d/%-4d      %s\n",
                             t, game.residents.size(),
                             game.buildings.totalHousingCapacity(game.kingdom.base(), cfg.building),
                             s.civilians.base.headcount, rc[0], rc[1], rc[2], rc[3], rc[4],
+                            game.kingdom.pendingFarmPlans(),
                             game.buildings.plannedCount(tk::BuildingType::Farm),
                             game.buildings.underConstructionCount(tk::BuildingType::Farm),
                             game.buildings.completedCount(tk::BuildingType::Farm),
@@ -1518,19 +1700,22 @@ int runBench(int argc, char** argv) {
                     "starvD", "homelD", "wood", "iron", "wheat", "oreLf", "reward", "fp16");
         for (const ScenarioEResult& r : eResults) {
             if (r.victory) ++victories;
-            std::printf("%-5u %-7s %7lld %5d %5d %5d %3d/%-3d %2d/%-2d %5d %6d %6d %5d %5d %5d %5d %7.4f %s\n",
+            // house = 完工/累计规划；farmDn/Int = 累计完工/累计自治意向；farmSt = 累计开工（=已消耗意向）；farmPend = 停止时未消耗意向。
+            std::printf("%-5u %-7s %7lld %5d %5d %5d %3d/%-3d %2d/%-2d %6d %8d %5d %6d %6d %5d %5d %5d %5d %7.4f %s\n",
                         r.seed, r.victory ? "YES" : "NO", r.ticksRun, r.finalResidents, r.maxResidents,
                         r.finalHousingCapacity, r.housesCompleted, r.housesPlanned, r.farmsCompleted,
-                        r.farmsPlanned, r.totalRoleReassignments, r.starveDeaths, r.homelessDeaths,
-                        r.finalWood, r.finalIron, r.finalWheat, r.remainingOreReserve, r.finalReward,
-                        r.finalFingerprint.c_str());
+                        r.farmsPlanned, r.farmsStarted, r.finalPendingFarmPlans, r.totalRoleReassignments,
+                        r.starveDeaths, r.homelessDeaths, r.finalWood, r.finalIron, r.finalWheat,
+                        r.remainingOreReserve, r.finalReward, r.finalFingerprint.c_str());
         }
+        std::cout << "  farm columns: farmDn = completed farm entities at stop; Int = cumulative autonomous farm-plan intents registered (not entities); farmSt = cumulative farm starts (= intents consumed in 6-1b); farmPend = unconsumed pending intents at stop.\n";
+        const bool ePass = victories == static_cast<int>(eResults.size()) && eDetPass;
         const double totalMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - benchStart).count();
         std::cout << "  victory: " << victories << "/5 | determinism seed 7: "
                   << (eDetPass ? "PASS" : "FAIL") << " (" << eResults[0].finalFingerprint << " vs "
-                  << eReplay.finalFingerprint << ") | wall=" << std::fixed << std::setprecision(0)
-                  << totalMs << " ms\n";
+                  << eReplay.finalFingerprint << ") | gate E -> " << (ePass ? "PASS" : "FAIL")
+                  << " | wall=" << std::fixed << std::setprecision(0) << totalMs << " ms\n";
         return eDetPass ? 0 : 3;
     }
 
@@ -1639,7 +1824,9 @@ int runBench(int argc, char** argv) {
     std::vector<double> dFinalReward, dMeanReward, dAutoFarms, dFarmsCompleted, dFinalResidents, dPopulationGrown, dRoleReassignments;
     std::vector<double> dOverallIdle, dNonFoodIdle, dMeanSatSteady, dP10SatSteady, dMinSatAll, dStarvingTicks, dWeakenedTicks;
     std::vector<double> dFinalWood, dFinalMeat, dFinalWheat, dMeatDelivered, dWheatDelivered;
-    std::vector<double> dFarmsStarted;
+    std::vector<double> dFarmsStarted, dAutoIntentsConsumed, dPendingPlans, dPendingWood, dCommittedFarms;
+    std::vector<double> dFinalPlannedFarms, dFinalUnderConstructionFarms, dFinalCompletedFarms;
+    std::vector<double> dMaxFarmsObserved, dMaxFieldFarmsObserved, dMaxPendingObserved;
     int dHitMaxFarmsCount = 0;
     int dHitMaxResidentsCount = 0;
     for (const ScenarioDResult& r : dResults) {
@@ -1647,6 +1834,16 @@ int runBench(int argc, char** argv) {
         dMeanReward.push_back(r.meanRewardScoreSteady);
         dAutoFarms.push_back(static_cast<double>(r.autoFarmsPlanned));
         dFarmsCompleted.push_back(static_cast<double>(r.farmsCompleted));
+        dAutoIntentsConsumed.push_back(static_cast<double>(r.autoFarmIntentsConsumed));
+        dPendingPlans.push_back(static_cast<double>(r.finalPendingFarmPlans));
+        dPendingWood.push_back(static_cast<double>(r.finalPendingFarmWoodRequired));
+        dCommittedFarms.push_back(static_cast<double>(r.finalCommittedFarms));
+        dFinalPlannedFarms.push_back(static_cast<double>(r.finalPlannedFarms));
+        dFinalUnderConstructionFarms.push_back(static_cast<double>(r.finalUnderConstructionFarms));
+        dFinalCompletedFarms.push_back(static_cast<double>(r.finalCompletedFarms));
+        dMaxFarmsObserved.push_back(static_cast<double>(r.maxFarmsObserved));
+        dMaxFieldFarmsObserved.push_back(static_cast<double>(r.maxFieldFarmsObserved));
+        dMaxPendingObserved.push_back(static_cast<double>(r.maxPendingFarmPlansObserved));
         dFinalResidents.push_back(static_cast<double>(r.finalResidents));
         dPopulationGrown.push_back(static_cast<double>(r.populationGrown));
         dRoleReassignments.push_back(static_cast<double>(r.roleReassignments));
@@ -1694,7 +1891,9 @@ int runBench(int argc, char** argv) {
 
     const bool scenarioCPass = cPassCount == static_cast<int>(cResults.size());
     const bool scenarioDDeterminismPass = determinismPass;
-    const bool allBalanceGatesPass = scenarioAPass && scenarioBPass && scenarioCPass && scenarioDDeterminismPass;
+    // 全量门控 = A/B/C 平衡门槛 + D 确定性 + E 真实 5/5 胜利且确定性；不放宽任何既有阈值。
+    const bool allBalanceGatesPass =
+        scenarioAPass && scenarioBPass && scenarioCPass && scenarioDDeterminismPass && scenarioEPass;
 
     // ---- Build JSON ----
     Json root = Json::object();
@@ -1719,6 +1918,7 @@ int runBench(int argc, char** argv) {
         overrides.set("kingdom.builderCount", 0);
         overrides.set("kingdom.farmerCount", 0);
         overrides.set("kingdom.autonomousEconomy", false);
+        overrides.set("monster.enabled", false);
         overrides.set("resource.species.Tree.initialCount", 40);
         overrides.set("resource.species.Tree.naturalCap", 40);
         overrides.set("resource.species.Tree.respawnIntervalTicks", 10);
@@ -1773,13 +1973,15 @@ int runBench(int argc, char** argv) {
         overrides.set("kingdom.builderCount", 0);
         overrides.set("kingdom.farmerCount", 1);
         overrides.set("kingdom.autonomousEconomy", false);
+        overrides.set("monster.enabled", false);
         overrides.set("resource.species.Tree.initialCount", 50);
         overrides.set("resource.species.Tree.naturalCap", 50);
         overrides.set("resource.species.Tree.respawnIntervalTicks", 8);
         overrides.set("resource.species.Tree.minSpacing", 2);
         o.set("configOverrides", overrides);
         o.set("openingStock", Json::object().set("wood", 0).set("meat", 0).set("iron", 0).set("wheat", 0));
-        o.set("workload", "At stage 1 of every tick: if kingdom.demand().woodPressure < 50 then requestWoodBatch (demandWood=true). One 3x3 Farm placed at findSiteNearBase(map, base, farmWidth, farmHeight) and driven to Completed before tick 1; all farm/wheat/farmer/satiety parameters keep default config.h values.");
+        o.set("fixtureBypassesConstructionPipeline", true);
+        o.set("workload", "At stage 1 of every tick: if kingdom.demand().woodPressure < 50 then requestWoodBatch (demandWood=true). PRE-COMPLETED FIXTURE: one 3x3 Farm is placed directly through the BuildingField API at findSiteNearBase(map, base, farmWidth, farmHeight) and driven to Completed before tick 1; it does not register a kingdom pending-farm intent, does not go through 6-1b atomic deduction of 10 wood + 10 iron/start, and no Builder constructs it. All farm/wheat/farmer/satiety parameters keep default config.h values.");
         Json placements = Json::array();
         for (const ScenarioBResult& r : bResults) {
             Json f = Json::object();
@@ -1844,8 +2046,9 @@ int runBench(int argc, char** argv) {
         overrides.set("kingdom.builderCount", 0);
         overrides.set("kingdom.farmerCount", 0);
         overrides.set("kingdom.autonomousEconomy", false);
+        overrides.set("monster.enabled", false);
         o.set("configOverrides", overrides);
-        o.set("runtimeSetup", "Every seed uses its real default-generated 50x50 mountain+river map. All world resources are cleared; exactly one Natural Tree is added at farthestTile; one fresh woodcutter with satiety=100/hp=100 is at its normal spawn tile; woodPressure set to 100 via requestWoodBatch. No other config values are overridden.");
+        o.set("runtimeSetup", "Every seed uses its real default-generated 50x50 mountain+river map. All world resources are cleared; exactly one Natural Tree is added at farthestTile; one fresh woodcutter with satiety=100/hp=100 is at its normal spawn tile; woodPressure set to 100 via requestWoodBatch. Apart from the overrides listed in configOverrides (including monster.enabled=false to isolate this pure-economy measurement from v6 Round 4 monsters), all config values keep compiled defaults.");
         Json perSeed = Json::array();
         for (const ScenarioCResult& r : cResults) perSeed.push(scenarioCSeedJson(r));
         o.set("perSeed", perSeed);
@@ -1886,6 +2089,7 @@ int runBench(int argc, char** argv) {
         overrides.set("kingdom.autonomousEconomy", true);
         overrides.set("kingdom.builderCount", 1);
         overrides.set("kingdom.farmerCount", 0);
+        overrides.set("monster.enabled", false);
         o.set("configOverrides", overrides);
         o.set("manualInput", "None. Every tick receives a default-constructed zero InputState{} for all 5000 ticks.");
         Json perSeed = Json::array();
@@ -1898,7 +2102,19 @@ int runBench(int argc, char** argv) {
         agg.set("finalRewardScore", describe(dFinalReward));
         agg.set("meanRewardScoreSteady", describe(dMeanReward));
         agg.set("autoFarmsPlanned", describe(dAutoFarms));
+        agg.set("autoFarmIntents", describe(dAutoFarms));
+        agg.set("autoFarmIntentsConsumed", describe(dAutoIntentsConsumed));
+        agg.set("farmsStartedTotal", describe(dFarmsStarted));
         agg.set("farmsCompleted", describe(dFarmsCompleted));
+        agg.set("finalPlannedFarms", describe(dFinalPlannedFarms));
+        agg.set("finalUnderConstructionFarms", describe(dFinalUnderConstructionFarms));
+        agg.set("finalCompletedFarms", describe(dFinalCompletedFarms));
+        agg.set("finalPendingFarmPlans", describe(dPendingPlans));
+        agg.set("finalPendingFarmWoodRequired", describe(dPendingWood));
+        agg.set("finalCommittedFarms", describe(dCommittedFarms));
+        agg.set("maxFarmsObserved", describe(dMaxFarmsObserved));
+        agg.set("maxFieldFarmsObserved", describe(dMaxFieldFarmsObserved));
+        agg.set("maxPendingFarmPlansObserved", describe(dMaxPendingObserved));
         agg.set("finalResidents", describe(dFinalResidents));
         agg.set("populationGrown", describe(dPopulationGrown));
         agg.set("roleReassignments", describe(dRoleReassignments));
@@ -1934,6 +2150,12 @@ int runBench(int argc, char** argv) {
         Json o = Json::object();
         o.set("name", "E: v5 Step 2 400-pop autonomous victory (zero manual input, max 55000 ticks)");
         o.set("maxTicks", 55000);
+        Json overrides = Json::object();
+        overrides.set("kingdom.autonomousEconomy", true);
+        overrides.set("kingdom.builderCount", 1);
+        overrides.set("kingdom.farmerCount", 0);
+        overrides.set("monster.enabled", false);
+        o.set("configOverrides", overrides);
         Json perSeed = Json::array();
         for (std::size_t i = 0; i < eResults.size(); ++i) {
             const std::string* repeat = i == 0 ? &eReplay.finalFingerprint : nullptr;
@@ -1941,7 +2163,13 @@ int runBench(int argc, char** argv) {
         }
         o.set("perSeed", perSeed);
         o.set("victorySeeds", eVictoryCount);
+        o.set("requiredSeeds", static_cast<int>(eResults.size()));
         o.set("determinismPass", eDeterminismPass);
+        o.set("determinismDetail", Json::object()
+                                      .set("seed", 7)
+                                      .set("firstRunFinalFingerprint", eResults[0].finalFingerprint)
+                                      .set("secondRunFinalFingerprint", eReplay.finalFingerprint));
+        o.set("gate", "all 5 seeds reach real Game::victory (400 alive) within maxTicks AND seed 7 replay finalFingerprint is bitwise identical");
         o.set("pass", scenarioEPass);
         root.set("scenarioE", o);
     }
@@ -1954,6 +2182,12 @@ int runBench(int argc, char** argv) {
         s.set("scenarioCPass", scenarioCPass);
         s.set("scenarioDDeterminismPass", scenarioDDeterminismPass);
         s.set("scenarioD_determinismPass", scenarioDDeterminismPass);
+        s.set("scenarioEVictorySeeds", eVictoryCount);
+        s.set("scenarioE_victorySeeds", eVictoryCount);
+        s.set("scenarioEDeterminismPass", eDeterminismPass);
+        s.set("scenarioE_determinismPass", eDeterminismPass);
+        s.set("scenarioEPass", scenarioEPass);
+        s.set("scenarioE_pass", scenarioEPass);
         s.set("allBalanceGatesPass", allBalanceGatesPass);
         // Flat 5-seed aggregate scalars (means across seeds unless stated otherwise).
         s.set("scenarioA_meanSat", aMeanSatMean);
@@ -1999,7 +2233,18 @@ int runBench(int argc, char** argv) {
         s.set("scenarioD_farmsCompleted", meanOrZero(dFarmsCompleted));
         s.set("scenarioD_farmsCompletedTotal", sumOrZero(dFarmsCompleted));
         s.set("scenarioD_autoFarmsPlanned", meanOrZero(dAutoFarms));
+        s.set("scenarioD_autoFarmIntents", meanOrZero(dAutoFarms));
+        s.set("scenarioD_autoFarmIntentsConsumed", meanOrZero(dAutoIntentsConsumed));
         s.set("scenarioD_farmsStartedTotal", meanOrZero(dFarmsStarted));
+        s.set("scenarioD_finalPlannedFarms", meanOrZero(dFinalPlannedFarms));
+        s.set("scenarioD_finalUnderConstructionFarms", meanOrZero(dFinalUnderConstructionFarms));
+        s.set("scenarioD_finalCompletedFarms", meanOrZero(dFinalCompletedFarms));
+        s.set("scenarioD_finalPendingFarmPlans", meanOrZero(dPendingPlans));
+        s.set("scenarioD_finalPendingFarmWoodRequired", meanOrZero(dPendingWood));
+        s.set("scenarioD_finalCommittedFarms", meanOrZero(dCommittedFarms));
+        s.set("scenarioD_maxFarmsObserved", meanOrZero(dMaxFarmsObserved));
+        s.set("scenarioD_maxFieldFarmsObserved", meanOrZero(dMaxFieldFarmsObserved));
+        s.set("scenarioD_maxPendingFarmPlansObserved", meanOrZero(dMaxPendingObserved));
         s.set("scenarioD_populationGrown", meanOrZero(dPopulationGrown));
         s.set("scenarioD_populationGrownTotal", sumOrZero(dPopulationGrown));
         s.set("scenarioD_roleReassignments", meanOrZero(dRoleReassignments));
@@ -2077,26 +2322,30 @@ int runBench(int argc, char** argv) {
         std::cout << "  gate C: 5/5 seeds tankCoversBoundary && completedRoundTrip && endSatiety>=1 && !enteredStarving -> " << (scenarioCPass ? "PASS" : "FAIL") << " (" << cPassCount << "/5)\n\n";
 
         std::cout << "[Scenario D] option-B autonomous economy | zero manual input | 5000 ticks | steady [1000..5000]\n";
-        std::printf("%-5s %9s %9s %8s %7s %8s %5s %8s %8s %7s %9s %8s %8s %7s %5s %8s %8s %8s %7s %7s %7s %8s %9s %8s\n", "seed", "finalRwd", "meanRwd", "autoFarm", "farmDn", "hitFarmCap", "res", "natGrow", "reassign", "hitResCap", "idleRatio", "nonFoodIdle", "meanSat", "p10Sat", "minSat", "starvTk", "weakTk", "finalWood", "finalMeat", "finalWheat", "meatDeliv", "wheatDeliv", "fingerprint6", "fp16");
+        std::printf("%-5s %9s %9s %8s %8s %8s %7s %8s %5s %8s %8s %7s %9s %8s %8s %7s %5s %8s %8s %8s %7s %7s %7s %8s %9s %s\n", "seed", "finalRwd", "meanRwd", "autoInt", "started", "pending", "farmDn", "hitFarmCap", "res", "natGrow", "reassign", "hitResCap", "idleRatio", "nonFoodIdle", "meanSat", "p10Sat", "minSat", "starvTk", "weakTk", "finalWood", "finalMeat", "finalWheat", "meatDeliv", "wheatDeliv", "fingerprint6", "fp16");
         for (const ScenarioDResult& r : dResults) {
             const std::string fplast = r.finalFingerprint.size() > 6 ? r.finalFingerprint.substr(r.finalFingerprint.size() - 6) : r.finalFingerprint;
-            std::printf("%-5u %9.4f %9.4f %8d %7d %8s %5d %8d %8d %7s %9.4f %8.4f %8.3f %7.3f %5d %8lld %8lld %8d %7d %7d %7lld %9lld %9s %s\n", r.seed, r.finalRewardScore, r.meanRewardScoreSteady, r.autoFarmsPlanned, r.farmsCompleted, r.hitMaxFarmsCap ? "true" : "false", r.finalResidents, r.populationGrown, r.roleReassignments, r.hitMaxResidentsCap ? "true" : "false", r.overallIdleRatio, r.nonFoodWorkerIdleRatio, r.meanSatietySteady, r.p10SatietySteady, r.minSatietyAll, r.starvingResidentTicks, r.weakenedResidentTicks, r.finalWood, r.finalMeat, r.finalWheat, r.meatDeliveredTotal, r.wheatDeliveredTotal, fplast.c_str(), r.finalFingerprint.c_str());
+            // autoInt = 累计自治立项意向数；started = 累计开工（=已消耗意向）；pending = tick 5000 未消耗意向；farmDn = 累计完工。
+            std::printf("%-5u %9.4f %9.4f %8d %8lld %8d %7d %8s %5d %8d %8d %7s %9.4f %8.4f %8.3f %7.3f %5d %8lld %8lld %8d %7d %7d %7lld %8lld %9s %s\n", r.seed, r.finalRewardScore, r.meanRewardScoreSteady, r.autoFarmsPlanned, r.farmsStartedTotal, r.finalPendingFarmPlans, r.farmsCompleted, r.hitMaxFarmsCap ? "true" : "false", r.finalResidents, r.populationGrown, r.roleReassignments, r.hitMaxResidentsCap ? "true" : "false", r.overallIdleRatio, r.nonFoodWorkerIdleRatio, r.meanSatietySteady, r.p10SatietySteady, r.minSatietyAll, r.starvingResidentTicks, r.weakenedResidentTicks, r.finalWood, r.finalMeat, r.finalWheat, r.meatDeliveredTotal, r.wheatDeliveredTotal, fplast.c_str(), r.finalFingerprint.c_str());
         }
+        std::cout << "  farm columns: autoInt = cumulative autonomous farm-plan intents registered (totalFarmsAutoPlanned, not entities); started = cumulative farm starts (= intents consumed in 6-1b); pending = unconsumed intents at tick 5000; farmDn = cumulative completions. hitFarmCap uses committed farms = pending + Planned + UnderConstruction + Completed.\n";
         std::cout << "  determinism D seed 7: first=" << dResults[0].finalFingerprint << " second=" << dReplay.finalFingerprint << " -> " << (determinismPass ? "PASS (bitwise identical)" : "FAIL") << "\n";
         std::cout << "  fingerprints (full 16 hex) are in JSON perSeed[].finalFingerprint.\n\n";
 
         std::cout << "[Scenario E] v5 Step 2 400-pop autonomous victory | max 55000 ticks | zero manual input\n";
-        std::printf("%-5s %-7s %7s %5s %5s %5s %7s %5s %5s %6s %6s %5s %5s %5s %5s %7s %s\n",
-                    "seed", "victory", "ticks", "pop", "maxP", "cap", "house", "farm", "reass",
+        std::printf("%-5s %-7s %7s %5s %5s %5s %7s %10s %6s %8s %5s %6s %6s %5s %5s %5s %5s %7s %s\n",
+                    "seed", "victory", "ticks", "pop", "maxP", "cap", "house", "farmDn/Int", "farmSt", "farmPend", "reass",
                     "starvD", "homelD", "wood", "iron", "wheat", "oreLf", "reward", "fp16");
         for (const ScenarioEResult& r : eResults) {
-            std::printf("%-5u %-7s %7lld %5d %5d %5d %3d/%-3d %2d/%-2d %5d %6d %6d %5d %5d %5d %5d %7.4f %s\n",
+            // house = 完工/累计规划；farmDn/Int = 累计完工/累计自治意向；farmSt = 累计开工（=已消耗意向）；farmPend = 停止时未消耗意向。
+            std::printf("%-5u %-7s %7lld %5d %5d %5d %3d/%-3d %2d/%-2d %6d %8d %5d %6d %6d %5d %5d %5d %5d %7.4f %s\n",
                         r.seed, r.victory ? "YES" : "NO", r.ticksRun, r.finalResidents, r.maxResidents,
                         r.finalHousingCapacity, r.housesCompleted, r.housesPlanned, r.farmsCompleted,
-                        r.farmsPlanned, r.totalRoleReassignments, r.starveDeaths, r.homelessDeaths,
-                        r.finalWood, r.finalIron, r.finalWheat, r.remainingOreReserve, r.finalReward,
-                        r.finalFingerprint.c_str());
+                        r.farmsPlanned, r.farmsStarted, r.finalPendingFarmPlans, r.totalRoleReassignments,
+                        r.starveDeaths, r.homelessDeaths, r.finalWood, r.finalIron, r.finalWheat,
+                        r.remainingOreReserve, r.finalReward, r.finalFingerprint.c_str());
         }
+        std::cout << "  farm columns: farmDn = completed farm entities at stop; Int = cumulative autonomous farm-plan intents registered (not entities); farmSt = cumulative farm starts (= intents consumed in 6-1b); farmPend = unconsumed pending intents at stop.\n";
         std::cout << "  gate E: " << eVictoryCount << "/5 victory | determinism seed 7: "
                   << (eDeterminismPass ? "PASS" : "FAIL") << " -> "
                   << (scenarioEPass ? "PASS" : "FAIL") << "\n\n";
@@ -2106,7 +2355,7 @@ int runBench(int argc, char** argv) {
                   << " scenarioCPass=" << (scenarioCPass ? "true" : "false")
                   << " scenarioDDeterminismPass=" << (scenarioDDeterminismPass ? "true" : "false")
                   << " scenarioEPass=" << (scenarioEPass ? "true" : "false")
-                  << " allBalanceGatesPass=" << (allBalanceGatesPass && scenarioEPass ? "true" : "false") << "\n";
+                  << " allBalanceGatesPass=" << (allBalanceGatesPass ? "true" : "false") << "\n";
         std::cout << "Elapsed ms: A=" << std::fixed << std::setprecision(0) << aMs << " B=" << bMs << " C=" << cMs << " D=" << dMs << " E=" << eMs << " total=" << totalMs << "\n";
         std::cout << "Wrote JSON baseline: " << outPath << " (" << jsonText.size() << " bytes)\n";
     }

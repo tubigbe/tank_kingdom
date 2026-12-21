@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TANK KINGDOM · 观测台改版样稿 v0</title>
+<style>
+:root{--bg:#070b14;--bg2:#0d1424;--border:#27364e;--text:#e5edf7;--muted:#8296b0;--dim:#4b5f7a;--cyan:#67e8f9;--blue:#7dd3fc;--green:#86efac;--yellow:#fde68a;--red:#fca5a5;--magenta:#f0abfc;--amber:#fdba74;--mono:"Cascadia Mono","Sarasa Mono SC","Noto Sans Mono CJK SC","Microsoft YaHei UI","Microsoft YaHei",Consolas,monospace;}
+*{box-sizing:border-box}
+html{background:radial-gradient(1200px 700px at 20% -10%,#12213b 0%,#070b14 55%,#05080f 100%);}
+body{margin:0;color:var(--text);font-family:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;line-height:1.65}
+.wrap{max-width:1180px;margin:0 auto;padding:36px 24px 64px}
+header.page{margin-bottom:18px}
+.eyebrow{font-size:12px;letter-spacing:.18em;color:var(--cyan);font-weight:700;text-transform:uppercase}
+h1{font-size:clamp(24px,3.2vw,36px);line-height:1.25;margin:10px 0 8px;font-weight:750;letter-spacing:.01em}
+.lede{color:#b8c7da;max-width:900px;margin:0;font-size:15px}
+.badges{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.badge{font-size:12px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;background:#0c1525;color:#b6c7dc}
+.badge.warn{border-color:#664b1c;color:#fcd9a5;background:#231a0d}
+.toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:22px 0 14px}
+.tab{cursor:pointer;border:1px solid var(--border);background:#0d1626;color:#b9c9dc;padding:8px 16px;border-radius:9px;font:600 13px/1.3 "Microsoft YaHei UI",sans-serif;transition:.15s}
+.tab:hover{border-color:#3c5878;color:#fff}
+.tab.active{background:linear-gradient(180deg,#153456,#10233d);border-color:#3d84b8;color:#e6f7ff;box-shadow:0 0 0 1px #3d84b855,0 8px 24px -12px #38bdf877}
+.toolbar .hint{color:var(--muted);font-size:12px;margin-left:auto}
+.panel{display:none}
+.panel.active{display:block}
+.panel.active.running{display:grid;grid-template-columns:minmax(0,620px) minmax(0,1fr);gap:18px;align-items:start}
+.terminal{background:linear-gradient(180deg,#0b1220,#080d18);border:1px solid #30425d;border-radius:12px;overflow:hidden;box-shadow:0 24px 60px -30px #000,inset 0 1px 0 #ffffff0d}
+.term-top{display:flex;justify-content:space-between;align-items:center;padding:9px 14px;background:#0c1628;border-bottom:1px solid #243550;color:#8fa6c2;font:600 12px/1.4 "Microsoft YaHei UI",sans-serif;letter-spacing:.04em}
+.lights{display:flex;gap:6px}
+.lights i{display:block;width:8px;height:8px;border-radius:50%;background:#2c405d}.lights i:nth-child(1){background:#f87171aa}.lights i:nth-child(2){background:#fbbf24aa}.lights i:nth-child(3){background:#34d399aa}
+.rows{padding:12px 16px 14px}
+.row{font-family:var(--mono);font-size:13.5px;line-height:1.73;height:1.73em;white-space:pre;overflow:hidden;color:var(--text);letter-spacing:0}
+.row.title{color:var(--cyan);font-weight:700}
+.row.ok{color:var(--green)}.row.plain{color:#dbe7f3}.row.sep{color:#334760}
+.row.section{color:#7cc8ff;font-weight:700}.row.warn{color:var(--yellow)}.row.zero{color:var(--green)}
+.row.src{color:#b9c8da}.row.aux{color:var(--amber)}
+.row.eco{color:#7ee2b8}.row.order{color:#7fe3f5}
+.row.summary{color:#d9f99d}.row.roles{color:#a7f3d0}.row.quiet{color:#8094ad}
+.row.plan{color:#f8fafc;font-weight:600}.row.good{color:var(--green)}
+.row.reward{color:var(--magenta);font-weight:600}.row.decision{color:#7fe3f5;font-weight:700}
+.row.reason{color:#9fb1c8}.row.chosen{color:var(--green)}.row.cand{color:#cbd5e1}.row.note{color:#7288a3}
+.row.event{color:#f1f5f9}.row.hint{color:#7c90ab}
+.aside{display:flex;flex-direction:column;gap:14px;min-width:0}
+.card{background:linear-gradient(180deg,#0f192c,#0b1322);border:1px solid var(--border);border-radius:12px;padding:16px 18px}
+.card h3{margin:0 0 8px;font-size:14px;color:#e8f2ff;display:flex;align-items:center;gap:8px}
+.card h3 .num{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;padding:0 5px;border-radius:7px;background:#12304c;color:#7dd3fc;font:700 12px/1 var(--mono)}
+.card p,.card li{font-size:13px;color:#b6c7da;margin:0}
+.card ul{margin:0;padding-left:18px;display:grid;gap:5px}
+.card strong{color:#f1f5f9;font-weight:650}
+.card code{font-family:var(--mono);font-size:12px;color:#a5e8f7;background:#0a1d2e;border:1px solid #1c3e57;border-radius:5px;padding:1px 5px}
+.card dl{display:grid;grid-template-columns:auto 1fr;column-gap:10px;row-gap:6px;margin:0}
+.card dt{color:#8fd8ea;font-weight:650;font-family:var(--mono);font-size:12px;white-space:nowrap}
+.card dd{margin:0;font-size:13px;color:#b6c7da}
+.card.green{border-color:#1e4b3c;background:linear-gradient(180deg,#0d1f1c,#0a1716)}
+.card.green h3 .num{background:#123d32;color:#86efac}
+.legend{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:16px;font-size:12px;color:#9fb2c8}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
+.dot.g{background:#4ade80}.dot.y{background:#facc15}.dot.r{background:#f87171}.dot.b{background:#60a5fa}
+.footnote{margin-top:14px;color:#7c90ab;font-size:12px;line-height:1.8}
+@media(max-width:960px){.panel.active.running{grid-template-columns:1fr}.rows{padding:10px 10px 12px}.row{font-size:11.8px}.wrap{padding:24px 14px 48px}.toolbar .hint{width:100%;margin-left:0}}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+<header class="page">
+  <div class="eyebrow">TANK KINGDOM / 观测台改版 / 设计样稿 v0</div>
+  <h1>右栏观测台：看得见压力从哪来，也看得见王国在想什么</h1>
+  <p class="lede">这是动手前的<strong>样稿</strong>，不是已实现的功能。设计目标：王国层讲清木 / 食物 / 铁矿三压力的真实来源；群体层用「三群体人数 + 均饱食 + 各工种人数」取代逐人清单；末尾集中展示王国的规划、当前决策与候选分数。左栏地图、尺寸与按键不变。</p>
+  <div class="badges">
+    <span class="badge">基线：master 48816d1</span>
+    <span class="badge">纯只读样稿 · 尚未修改游戏代码</span>
+    <span class="badge">右栏内宽 54 列 x 50 行</span>
+    <span class="badge warn">运行中样稿为手工构造的示例数据，不是实机快照</span>
+  </div>
+</header>
+<div class="toolbar" role="tablist" aria-label="样稿状态">
+  <button class="tab active" data-target="pane-running" role="tab" aria-selected="true">运行中样稿（示例数据）</button>
+  <button class="tab" data-target="pane-opening" role="tab" aria-selected="false">开局目标态（Tick 1）</button>
+  <span class="hint">点击切换状态 · 右栏 56 列 x 52 行 · 每行按 displayWidth 口径校验 &lt;= 54 列</span>
+</div>
+<section class="panel active running" id="pane-running" role="tabpanel"><div class="terminal"><div class="term-top"><span>王国观测台</span><span class="lights"><i></i><i></i><i></i></span></div><div class="rows"><div class="row title">TANK KINGDOM | 王国观测台</div>
+<div class="row ok">Tick 1842 | 倍速 1x | 运行中</div>
+<div class="row plain">种子 7 | 指纹 7c3a91</div>
+<div class="row sep">------------------------------------------------------</div>
+<div class="row section">[王国层] 库存 / 三压力来源</div>
+<div class="row plain">木材 库存1 | 目标1 | 缺口0</div>
+<div class="row warn">木压力 [####------] 40</div>
+<div class="row src">  来源 建造13 + 职业27 + 手动0</div>
+<div class="row plain">食物 肉20 麦23 | 肉目标20 缺口0</div>
+<div class="row warn">食物压力 [###-------] 33</div>
+<div class="row src">  来源 饥饿0 + 周转33 + 手动0</div>
+<div class="row plain">铁矿 库存0 | 目标0 | 缺口0</div>
+<div class="row warn">铁压力 [###-------] 33</div>
+<div class="row src">  来源 建造11 + 职业22 + 手动0</div>
+<div class="row aux">辅压 建造100 | 农耕50 | 防御0</div>
+<div class="row sep">------------------------------------------------------</div>
+<div class="row eco">[生态] 树3/12 牛5/5 羊6/6 鸡7/7</div>
+<div class="row eco">铁矿脉 6格 储177/180 每次3</div>
+<div class="row plain">据点 中心(25,25) 10x10 Lv1 | 住房容量109</div>
+<div class="row sep">------------------------------------------------------</div>
+<div class="row section">[第二层 群体层] 命令 / 上报(据点口径)</div>
+<div class="row order">木 Harvest [伐木] beta=0.400</div>
+<div class="row order">食 Hunt [狩猎] beta=0.330</div>
+<div class="row order">铁 Mine [采矿] beta=0.330</div>
+<div class="row order">建 Build [建造] beta=1.000</div>
+<div class="row order">农 Farm [农耕] beta=0.500</div>
+<div class="row summary">[上行摘要] 平民12人 均饱94% | 工人10人 均饱86%</div>
+<div class="row summary">           士兵0人 均饱-- | 死亡0 (饿0 无房0)</div>
+<div class="row roles">工种 伐木工2 猎人1 矿工1 工匠2 农民4</div>
+<div class="row quiet">警讯 饥饿上报0 虚弱0 饥饿态0 无房0 危重0</div>
+<div class="row sep">------------------------------------------------------</div>
+<div class="row plan">[王国规划] 农场 规0 施0 完4 | 住房 规1 施1 完3</div>
+<div class="row plain">人口22/400 | 住房容量109 | 增口63t | 无房0</div>
+<div class="row good">小麦 库存23 | 累计交1512 | 累计吃568</div>
+<div class="row plain">在建 住房#9 进度5/8 (24,24) | 待建 住房#10</div>
+<div class="row reward">奖励分 R=0.055 (22/400) | 决策冷却12t</div>
+<div class="row decision">[当前决策] 规划住房 PlanHouse 0.612 @Tick1841</div>
+<div class="row reason">理由 住房瓶颈上升: 自主规划 1x1 住房</div>
+<div class="row chosen">候选分 #1 规划住房 0.612 [采纳]</div>
+<div class="row cand">       #2 维持现状 0.400 | #3 规划农场 0.308</div>
+<div class="row note">注 来源分为压力点拆分，合计等于总压</div>
+<div class="row sep">------------------------------------------------------</div>
+<div class="row ">&nbsp;</div>
+<div class="row ">&nbsp;</div>
+<div class="row ">&nbsp;</div>
+<div class="row ">&nbsp;</div>
+<div class="row event">[事件消息] 交货入库 木+1 | 库存 木1 肉20 铁0</div>
+<div class="row event">          压力 木40 食物33 铁33 (示例文本)</div>
+<div class="row hint">[按键提示] 1木材 2肉类 3铁矿 | 0/S停工 | [ ] 变速0.5x</div>
+<div class="row hint"> SPACE 暂停 | R 重开 | Q 退出</div></div></div>
+<aside class="aside">
+  <div class="card green">
+    <h3><span class="num">新</span>耕地与工匠（配套规则样稿）</h3>
+    <ul>
+      <li><strong>开局耕地为 0：</strong>规 0 / 施 0 / 完 0；不预置、不白送。首座农场也要经过立项、备料、扣款、施工、完工。</li>
+      <li><strong>工匠必须走到农场中心：</strong>3x3 农场的中心 = <code>origin + (1,1)</code>；只有站在中心那一格才推进施工，站在边缘、角落或邻格都不涨进度。</li>
+      <li><strong>工期与住房一致：</strong>农场读条 <code>20 -&gt; 8 tick</code>，与 <code>houseBuildTicks = 8</code> 对齐；每 tick 推进 1 点。赶路另计，读条期间照常消耗饱食。</li>
+      <li><strong>不改房屋站位：</strong>本轮只对农场提出「中心施工」；房屋继续按现有规则，只把 <code>8 tick</code> 作为统一工期基准。</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3><span class="num">1</span>王国层：三压力 + 三个来源</h3>
+    <dl>
+      <dt>木压力</dt><dd><strong>建造</strong>（待开工建筑待木：农场 6 / 住房 1）+ <strong>职业</strong>（想转职但缺装备木：矿工/农民各 2）+ <strong>手动</strong>（按 1 的储备缺口）。</dd>
+      <dt>食物压力</dt><dd><strong>饥饿</strong>（据点上报的饱食缺口，含饥饿应急）+ <strong>周转</strong>（自治经济稳态口粮缓冲 <code>N x 8</code> 饱食，不等于有人饿）+ <strong>手动</strong>（按 2 的肉类储备缺口）。原「肉压力」全部改名「食物压力」。</dd>
+      <dt>铁压力</dt><dd><strong>建造</strong>（待开工住房待铁 1）+ <strong>职业</strong>（配装缺铁：工匠 2 / 农民 1）+ <strong>手动</strong>（按 3 的储备缺口）。</dd>
+      <dt>辅压</dt><dd><strong>建造 100 / 农耕 50 / 防御 0</strong> 是独立的派工信号，不是三资源的来源；总压公式不变，来源只是同一组输入的只读拆分，合计恒等于总压（最大余数法取整）。</dd>
+    </dl>
+  </div>
+  <div class="card">
+    <h3><span class="num">2</span>群体层：命令不变，用聚合摘要代替个体</h3>
+    <ul>
+      <li>下行的 5 条群体命令（木/食/铁/建/农 + beta）保持原样；上行的三群体摘要结构不改。</li>
+      <li><strong>平民 / 工人 / 士兵</strong>三群体各显示人数与群体均饱食度；空群体显示 <code>--</code>，不假报 100%。</li>
+      <li><strong>工种人数</strong>直接取 <code>WorkerGroupSummary::roleCounts</code>：伐木工、猎人、矿工、工匠、农民；随每帧动态变化。</li>
+      <li><strong>警讯</strong>取群体摘要：饥饿上报、虚弱、饥饿态、无房、危重；另显示两类累计死亡。</li>
+      <li><strong>去掉整个个体展示：</strong>不再逐人显示编号/坐标/状态/背负/血饱/手持；连「主观测 #1」的个体四项与 Top3 也一并移除。</li>
+      <li><strong>口径：</strong>群体摘要是据点内最近一次上报的缓存；在野外的个体人数仍是存活计数，但其均饱/警讯停在最后一次在据点内的上报。面板标明「据点口径」。</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3><span class="num">3</span>王国规划 / 当前决策 / 分数</h3>
+    <ul>
+      <li><strong>当前规划：</strong>农场与住房的 规/施/完 数量、在途工地进度与中心坐标；人口、住房容量、增口倒计时、无房数；小麦库存与交/吃流水。</li>
+      <li><strong>奖励分 R：</strong><code>R = clamp01((N - N_dying) / 400)</code>，同时给出人口占比。</li>
+      <li><strong>当前决策：</strong>最近一次王国动作（中文名 + 枚举名）、总分、决策发生 tick、冷却剩余、原始理由。</li>
+      <li><strong>候选分数：</strong>Top3 候选的中文名、总分与 [采纳] 标记；未开启自治经济时如实显示「尚无 / 占位」，不造假数据。</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3><span class="num">i</span>样稿数字怎么对账（运行中样稿）</h3>
+    <ul>
+      <li><strong>木压力 40 = 建造 13 + 职业 27：</strong>待建住房需木 1、受阻配装需木 2；库存 1，缺 2，<code>2*100/5 = 40</code>；按 1:2 分摊得 13 / 27。</li>
+      <li><strong>食物压力 33 = 周转 33，饥饿 0：</strong>22 人 x 8 = 176 饱食周转目标；库存供能 <code>肉20*5 + 麦23*3 = 169</code>；余缺 7 饱食，折 2 块肉，<code>2*100/6 = 33</code>。无人上报饥饿。</li>
+      <li><strong>铁压力 33 = 建造 11 + 职业 22：</strong>待建住房需铁 1，配装受阻需铁 2，库存 0，缺 3，<code>3*100/9 = 33</code>；按 1:2 分摊得 11 / 22。</li>
+      <li><strong>辅压：</strong>有在建住房 =&gt; 建造压力 100；有完工农场待农活 =&gt; 农耕压力取 max(食物 33, 底线 50) = 50。</li>
+    </ul>
+  </div>
+</aside></section>
+<section class="panel" id="pane-opening" role="tabpanel"><div class="terminal"><div class="term-top"><span>王国观测台</span><span class="lights"><i></i><i></i><i></i></span></div><div class="rows"><div class="row title">TANK KINGDOM | 王国观测台</div>
+<div class="row ok">Tick 1 | 倍速 1x | 运行中</div>
+<div class="row plain">种子 7 | 指纹 开局示意</div>
+<div class="row sep">------------------------------------------------------</div>
+<div class="row section">[王国层] 库存 / 三压力来源</div>
+<div class="row plain">木材 库存0 | 目标0 | 缺口0</div>
+<div class="row zero">木压力 [----------] 0</div>
+<div class="row src">  来源 建造0 + 职业0 + 手动0</div>
+<div class="row plain">食物 肉0 麦0 | 肉目标0 缺口0</div>
+<div class="row zero">食物压力 [----------] 0</div>
+<div class="row src">  来源 饥饿0 + 周转0 + 手动0</div>
+<div class="row plain">铁矿 库存0 | 目标0 | 缺口0</div>
+<div class="row zero">铁压力 [----------] 0</div>
+<div class="row src">  来源 建造0 + 职业0 + 手动0</div>
+<div class="row zero">辅压 建造0 | 农耕0 | 防御0</div>
+<div class="row sep">------------------------------------------------------</div>
+<div class="row eco">[生态] 树12/12 牛5/5 羊6/6 鸡7/7</div>
+<div class="row eco">铁矿脉 6格 储180/180 每次3</div>
+<div class="row plain">据点 中心(25,25) 10x10 Lv1 | 开局耕地0</div>
+<div class="row sep">------------------------------------------------------</div>
+<div class="row section">[第二层 群体层] 命令 / 上报(据点口径)</div>
+<div class="row order">木 Standby [待命] beta=1.000</div>
+<div class="row order">食 Standby [待命] beta=1.000</div>
+<div class="row order">铁 Standby [待命] beta=1.000</div>
+<div class="row order">建 Standby [待命] beta=1.000</div>
+<div class="row order">农 Standby [待命] beta=1.000</div>
+<div class="row summary">[上行摘要] 平民0人 均饱-- | 工人4人 均饱100%</div>
+<div class="row summary">           士兵0人 均饱-- | 死亡0 (饿0 无房0)</div>
+<div class="row roles">工种 伐木工1 猎人1 矿工1 工匠1 农民0</div>
+<div class="row quiet">警讯 饥饿上报0 虚弱0 饥饿态0 无房0 危重0</div>
+<div class="row sep">------------------------------------------------------</div>
+<div class="row plan">[王国规划] 农场 规0 施0 完0 | 住房 规0 施0 完0</div>
+<div class="row plain">人口4/400 | 住房容量100 | 增口100t | 无房0</div>
+<div class="row quiet">小麦 库存0 | 累计交0 | 累计吃0</div>
+<div class="row plain">在建 无 | 待建 无 | 开局耕地为0</div>
+<div class="row reward">奖励分 R=0.010 (4/400) | 决策冷却--</div>
+<div class="row decision">[当前决策] 尚无 (等待首次评估)</div>
+<div class="row reason">理由 --</div>
+<div class="row quiet">候选分 --</div>
+<div class="row quiet">       --</div>
+<div class="row note">注 来源分为压力点拆分，合计等于总压</div>
+<div class="row sep">------------------------------------------------------</div>
+<div class="row ">&nbsp;</div>
+<div class="row ">&nbsp;</div>
+<div class="row ">&nbsp;</div>
+<div class="row ">&nbsp;</div>
+<div class="row event">[事件消息] seed=7 地图 50x50 | 按 1 木材 2 肉类 3 铁矿</div>
+<div class="row event"> 0 停工</div>
+<div class="row hint">[按键提示] 1木材 2肉类 3铁矿 | 0/S停工 | [ ] 变速0.5x</div>
+<div class="row hint"> SPACE 暂停 | R 重开 | Q 退出</div></div></div>
+<aside class="aside">
+  <div class="card green"><h3><span class="num">开</span>开局目标态：耕地三态全部为 0</h3><ul>
+    <li>面板第 19 行：<code>开局耕地0</code>；第 32 行：<code>农场 规0 施0 完0</code>；第 35 行：<code>在建 无 | 待建 无 | 开局耕地为0</code>。</li>
+    <li>第 27-29 行：4 名元老按工种聚合为 <code>伐木工1 猎人1 矿工1 工匠1 农民0</code>，平民 0、士兵 0；不再逐个显示 #1..#4。</li>
+    <li>第 5-15 行：三压力与来源全部为 0；第 21-26 行：五条群体命令全部 Standby beta=1.000。</li>
+    <li>首座农场如何从立项意向走到扣木开工，见设计文档「待拍板」第 1 条；开局瞬间不凭空产生农场实体。</li>
+  </ul></div>
+  <div class="card"><h3><span class="num">i</span>说明</h3><ul>
+    <li>开局指纹栏写「开局示意」而非真实哈希；真实数值以实现后的可执行文件为准。</li>
+    <li>这份开局样稿展示开启自治经济时的口径；若关闭自治经济，R 与候选分显示 <code>--</code> / <code>尚无</code>。</li>
+    <li>Tick 1 尚未进行首次王国评估，因此当前决策与候选分为占位；元老已登记为工人 4 人、均饱 100%。</li>
+  </ul></div>
+</aside></section>
+<div class="legend"><span><i class="dot r"></i>压力 &gt;= 80 亮红</span><span><i class="dot y"></i>压力 1..79 亮黄</span><span><i class="dot g"></i>压力 0 亮绿</span><span><i class="dot b"></i>群体命令与当前决策亮青</span><span>全部行用 displayWidth 校验；对齐区不引入 Unicode 歧义宽度字符</span></div>
+<p class="footnote">样稿说明：Tick 1842 的库存、压力、人数、分数等全部为演示用示例值，不代表当前可执行文件的实机画面。颜色仅示意层级；实际实现沿用项目的 ANSI 终端调色板。配套设计文档：docs/plans/observation-panel-and-farm-construction-draft.md。</p>
+</div>
+<script>
+document.querySelectorAll('.tab').forEach(function(btn){btn.addEventListener('click',function(){document.querySelectorAll('.tab').forEach(function(b){b.classList.remove('active');b.setAttribute('aria-selected','false')});btn.classList.add('active');btn.setAttribute('aria-selected','true');document.querySelectorAll('.panel').forEach(function(p){p.classList.toggle('active',p.id===btn.dataset.target)});});});
+</script>
+
+</body>
+</html>

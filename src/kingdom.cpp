@@ -4,6 +4,7 @@
 #include "kingdom.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "fingerprint.h"
@@ -25,17 +26,67 @@ int combinedPressure(int manual, int extra, int pressureMax) {
                                                 pressureMax));
 }
 
+// 把 total 个整数点按 raw 权重分成三等份：最大余数法（Hamilton 法）。
+//   * 每个分量 floor(total * w_i / sumW)，余下的点依次给小数余数最大者；
+//   * 余数相同按分量下标升序（固定平局顺序，完全确定，可复现）；
+//   * sum=0 或 total<=0 时全 0；结果恒 >=0 且合计严格等于 total。
+// 仅服务右栏来源观测，不参与任何游戏决策。
+std::array<int, 3> allocatePressurePoints(int total, int w0, int w1, int w2) {
+    std::array<int, 3> out{0, 0, 0};
+    const int target = std::max(0, total);
+    const std::array<long long, 3> weight{
+        static_cast<long long>(std::max(0, w0)),
+        static_cast<long long>(std::max(0, w1)),
+        static_cast<long long>(std::max(0, w2)),
+    };
+    const long long sum = weight[0] + weight[1] + weight[2];
+    if (target <= 0 || sum <= 0) return out;
+
+    std::array<long long, 3> remainder{0, 0, 0};
+    int used = 0;
+    for (std::size_t i = 0; i < weight.size(); ++i) {
+        const long long numerator = static_cast<long long>(target) * weight[i];
+        out[i] = static_cast<int>(numerator / sum);
+        remainder[i] = numerator % sum;
+        used += out[i];
+    }
+    std::array<std::size_t, 3> order{0, 1, 2};
+    std::sort(order.begin(), order.end(), [&remainder](std::size_t a, std::size_t b) {
+        if (remainder[a] != remainder[b]) return remainder[a] > remainder[b];
+        return a < b;
+    });
+    int left = target - used;
+    for (std::size_t k = 0; k < order.size() && left > 0; ++k) {
+        if (weight[order[k]] <= 0) continue;
+        ++out[order[k]];
+        --left;
+    }
+    return out;
+}
+
+// 自动通道按两路权重先拆出原始点；随后 rebuild* 再把「手动 + 两路自动」合成总压。
+std::array<int, 2> splitAutoPressure(int autoPoints, long long mainWeight,
+                                     long long secondaryWeight) {
+    const auto clampWeight = [](long long value) {
+        return static_cast<int>(std::clamp<long long>(std::max(0LL, value), 0LL, 1000000000LL));
+    };
+    const std::array<int, 3> parts = allocatePressurePoints(
+        autoPoints, clampWeight(mainWeight), clampWeight(secondaryWeight), 0);
+    return {parts[0], parts[1]};
+}
+
 // 仅凭 O(1) 三群体摘要判断是否存在可调配为目标工作工种（0..4，不含猎人 1）的人选：
 //   1) 居民群体有据点空手可调配成员；或
 //   2) 工作群体有零压力/无工地/未绑定农田的非元老空手工人可转职；
 //   3) 目标为农民时，允许从其他非元老空手工人转职。
 bool hasDonorForWorkerSlot(const WorldEconomyFacts& facts, const KingdomDirective& dir,
-                           int targetSlot) {
+                           int targetSlot, int pendingFarms) {
     if (targetSlot < 0 || targetSlot >= kWorkerSpecialtyCount || targetSlot == 1) return false;
     if (facts.civilians.base.reassignableCount > 0) return true;
     const int unfinishedBuildings =
         std::max(0, facts.plannedFarms) + std::max(0, facts.buildingFarms) +
-        std::max(0, facts.plannedHouses) + std::max(0, facts.buildingHouses);
+        std::max(0, facts.plannedHouses) + std::max(0, facts.buildingHouses) +
+        std::max(0, pendingFarms);
     const auto& byRole = facts.workers.reassignableByRole;
     if (targetSlot != 0 && dir.woodPressure <= 0 && byRole[0] > 0) return true;
     if (targetSlot != 2 && dir.ironPressure <= 0 && byRole[2] > 0) return true;
@@ -50,10 +101,12 @@ bool hasDonorForWorkerSlot(const WorldEconomyFacts& facts, const KingdomDirectiv
 }
 
 // 统计当前处于零压且过剩产线的非元老据点空手工人数（用于 DismissToCivilian）。
-int countExcessIdleWorkers(const WorldEconomyFacts& facts, const KingdomDirective& dir) {
+int countExcessIdleWorkers(const WorldEconomyFacts& facts, const KingdomDirective& dir,
+                           int pendingFarms) {
     const int unfinishedBuildings =
         std::max(0, facts.plannedFarms) + std::max(0, facts.buildingFarms) +
-        std::max(0, facts.plannedHouses) + std::max(0, facts.buildingHouses);
+        std::max(0, facts.plannedHouses) + std::max(0, facts.buildingHouses) +
+        std::max(0, pendingFarms);
     const auto& byRole = facts.workers.reassignableByRole;
     int excess = 0;
     if (dir.woodPressure <= 0) excess += std::max(0, byRole[0]);
@@ -130,6 +183,18 @@ void Kingdom::reset(const Vec2& baseCenter, const KingdomConfig& cfg) {
     economyPlanCount_ = 0;
     economyReassignCount_ = 0;
     lastEconomyDecision_.reset();
+    pendingFarmSites_.clear();
+    pendingTreeFarmSites_.clear();
+    buildingCombatLosses_.clear();
+    recentBuildingDamageHp_ = 0;
+    recentBuildingsDestroyed_ = 0;
+    pressureSources_ = PressureSources{};
+    woodAutoBuildPart_ = 0;
+    woodAutoProfPart_ = 0;
+    ironAutoBuildPart_ = 0;
+    ironAutoProfPart_ = 0;
+    foodAutoHungerPart_ = 0;
+    foodAutoTurnoverPart_ = 0;
 }
 
 void Kingdom::refreshBatchSizes(const KingdomConfig& cfg) {
@@ -168,20 +233,49 @@ void Kingdom::recalcPressure(CarryResource resource, int currentStock,
             manualWoodPressure_ = pressure;
             directive_.woodPressure =
                 combinedPressure(manualWoodPressure_, autoWoodPressure_, pressureMax);
+            rebuildWoodSources();
             break;
         case CarryResource::Meat:
             manualFoodPressure_ = pressure;
             directive_.foodPressure =
                 combinedPressure(manualFoodPressure_, hungerFoodPressure_, pressureMax);
+            rebuildFoodSources();
             break;
         case CarryResource::Iron:
             manualIronPressure_ = pressure;
             directive_.ironPressure =
                 combinedPressure(manualIronPressure_, autoIronPressure_, pressureMax);
+            rebuildIronSources();
             break;
         case CarryResource::Wheat:
         case CarryResource::None: break;
     }
+}
+
+void Kingdom::rebuildWoodSources() {
+    const std::array<int, 3> parts = allocatePressurePoints(
+        directive_.woodPressure, manualWoodPressure_, woodAutoBuildPart_, woodAutoProfPart_);
+    pressureSources_.wood.manual = parts[0];
+    pressureSources_.wood.construction = parts[1];
+    pressureSources_.wood.profession = parts[2];
+}
+
+void Kingdom::rebuildFoodSources() {
+    // 三项原始点数做一次最大余数分摊，保证封顶取整后三路之和仍严格等于总压。
+    //   手动原始点 = manualFoodPressure_；饥饿 = foodAutoHungerPart_；周转 = foodAutoTurnoverPart_
+    const std::array<int, 3> finalParts = allocatePressurePoints(
+        directive_.foodPressure, manualFoodPressure_, foodAutoHungerPart_, foodAutoTurnoverPart_);
+    pressureSources_.food.manual = finalParts[0];
+    pressureSources_.food.hunger = finalParts[1];
+    pressureSources_.food.turnover = finalParts[2];
+}
+
+void Kingdom::rebuildIronSources() {
+    const std::array<int, 3> parts = allocatePressurePoints(
+        directive_.ironPressure, manualIronPressure_, ironAutoBuildPart_, ironAutoProfPart_);
+    pressureSources_.iron.manual = parts[0];
+    pressureSources_.iron.construction = parts[1];
+    pressureSources_.iron.profession = parts[2];
 }
 
 void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat,
@@ -202,6 +296,8 @@ void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat,
 
     const int batch = plans_[slotOf(CarryResource::Meat)].batchSize;
     const int pressureMax = std::max(0, kcfg.pressureMax);
+    int normalAutoPressure = 0;
+    std::array<int, 2> normalParts{0, 0};
     if (!kcfg.autonomousEconomy && currentWheat <= 0) {
         // 非自治且无小麦：直接消费三群体 O(1) 聚合的肉块缺口，与旧肉压公式逐位一致。
         const long long hungerMeatNeed =
@@ -209,18 +305,22 @@ void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat,
             static_cast<long long>(std::max(0, workers.base.foodNeedMeatBlocks)) +
             static_cast<long long>(std::max(0, soldiers.base.foodNeedMeatBlocks));
         const long long autoMeatDeficit = std::max(0LL, hungerMeatNeed - std::max(0, currentMeat));
-        hungerFoodPressure_ = computePressure(autoMeatDeficit, batch, pressureMax);
+        normalAutoPressure = computePressure(autoMeatDeficit, batch, pressureMax);
+        // 整路都是上报饥饿缺口：没有自治周转储备项。
+        normalParts = splitAutoPressure(normalAutoPressure, autoMeatDeficit, 0);
     } else {
-        long long needSatiety =
+        const long long hungerNeedSatiety =
             static_cast<long long>(std::max(0, civilians.base.foodNeedSatiety)) +
             static_cast<long long>(std::max(0, workers.base.foodNeedSatiety)) +
             static_cast<long long>(std::max(0, soldiers.base.foodNeedSatiety));
+        long long bufferSatiety = 0;
         if (kcfg.autonomousEconomy) {
-            // v5 Step 2：彻底移除地图边界往返储粮，仅叠加极小稳态口粮周转余量 N * S_buffer。
+            // v5 Step 2：仅叠加极小稳态口粮周转余量 N * S_buffer（它是储备目标，不代表有人饿）。
             const int residentCount = std::max(1, totalHeadcount);
-            needSatiety += static_cast<long long>(residentCount) *
-                           static_cast<long long>(std::max(0, kcfg.foodBufferSatietyPerPop));
+            bufferSatiety = static_cast<long long>(residentCount) *
+                            static_cast<long long>(std::max(0, kcfg.foodBufferSatietyPerPop));
         }
+        const long long needSatiety = hungerNeedSatiety + bufferSatiety;
         const long long wheatRestore =
             static_cast<long long>(std::max(0, rcfg.wheatSatietyRestore));
         const long long suppliedSatiety =
@@ -229,12 +329,30 @@ void Kingdom::refreshFoodPressure(int currentMeat, int currentWheat,
         const long long remainingSatiety = std::max(0LL, needSatiety - suppliedSatiety);
         const long long remainingBlocks =
             remainingSatiety <= 0 ? 0 : (remainingSatiety + meatRestore - 1) / meatRestore;
-        hungerFoodPressure_ = computePressure(remainingBlocks, batch, pressureMax);
+        normalAutoPressure = computePressure(remainingBlocks, batch, pressureMax);
+        // 观测归因：库存供能先覆盖上报饥饿缺口，剩余才覆盖稳态周转储备。
+        // 权重是未满足的饱食点；不改上面的总压公式，只决定自动压力点怎么分给两路。
+        long long hungerUnmet = 0;
+        long long turnoverUnmet = 0;
+        if (suppliedSatiety < hungerNeedSatiety) {
+            hungerUnmet = hungerNeedSatiety - suppliedSatiety;
+            turnoverUnmet = bufferSatiety;
+        } else {
+            const long long afterHunger = suppliedSatiety - hungerNeedSatiety;
+            turnoverUnmet = std::max(0LL, bufferSatiety - afterHunger);
+        }
+        normalParts = splitAutoPressure(normalAutoPressure, hungerUnmet, turnoverUnmet);
     }
 
+    hungerFoodPressure_ = normalAutoPressure;
+    int emergencyExtra = 0;
     if (anyStarvingOrWeakened && currentMeat <= 0 && currentWheat <= 0) {
         hungerFoodPressure_ = pressureMax;
+        // 应急抬升超过正常公式的部分全部归「饥饿」：它由饥饿/虚弱上报直接触发。
+        emergencyExtra = std::max(0, hungerFoodPressure_ - normalAutoPressure);
     }
+    foodAutoHungerPart_ = normalParts[0] + emergencyExtra;
+    foodAutoTurnoverPart_ = normalParts[1];
     recalcPressure(CarryResource::Meat, currentMeat, kcfg);
 }
 
@@ -248,6 +366,61 @@ double Kingdom::computeKingdomReward(const WorldEconomyFacts& facts) const {
                        std::max(0, facts.soldiers.base.dyingCount);
     const int maxCap = std::max(1, facts.maxPopulationCap);
     return clamp01(static_cast<double>(totalN - dyingN) / static_cast<double>(maxCap));
+}
+
+void Kingdom::recordBuildingCombatLoss(std::uint64_t tick, int damageHp, bool destroyed) {
+    const int dmg = std::max(0, damageHp);
+    // 没有任何真实战损的空调用直接忽略（内核仅在 damageDealt > 0 || destroyed 时登记）。
+    if (dmg <= 0 && !destroyed) return;
+    buildingCombatLosses_.push_back(BuildingCombatLoss{tick, dmg, destroyed});
+    recentBuildingDamageHp_ += dmg;
+    if (destroyed) ++recentBuildingsDestroyed_;
+}
+
+void Kingdom::pruneCombatLosses(std::uint64_t currentTick, int windowTicks) {
+    const std::uint64_t window =
+        windowTicks <= 0 ? 0ULL : static_cast<std::uint64_t>(windowTicks);
+    // 稳定保序压缩：仅移除严格过期的记录（currentTick > tick 且 age > window），同步回退 O(1) 累计量。
+    std::size_t write = 0;
+    for (std::size_t read = 0; read < buildingCombatLosses_.size(); ++read) {
+        const BuildingCombatLoss& rec = buildingCombatLosses_[read];
+        const bool expired =
+            currentTick > rec.tick && (currentTick - rec.tick) > window;
+        if (expired) {
+            recentBuildingDamageHp_ = std::max(0, recentBuildingDamageHp_ - rec.damageHp);
+            if (rec.destroyed) recentBuildingsDestroyed_ = std::max(0, recentBuildingsDestroyed_ - 1);
+            continue;
+        }
+        if (write != read) buildingCombatLosses_[write] = rec;
+        ++write;
+    }
+    buildingCombatLosses_.resize(write);
+}
+
+void Kingdom::refreshDefensePressure(const ThreeGroupSummaries& summaries,
+                                     const KingdomConfig& kcfg) {
+    // 只汇总「近期战斗阵亡 + 造物受损 + 造物被毁」。饿死 / 无家可归死绝不参与：
+    // 它们属于经济/住房问题，若误计入会让粮荒/房荒反而触发狂招士兵，违背 §6.1 死因区分。
+    const long long recentCombatDeaths =
+        static_cast<long long>(std::max(0, summaries.civilians.base.recentCombatDeaths)) +
+        static_cast<long long>(std::max(0, summaries.workers.base.recentCombatDeaths)) +
+        static_cast<long long>(std::max(0, summaries.soldiers.base.recentCombatDeaths));
+    const long long combatDeathPts =
+        recentCombatDeaths * static_cast<long long>(std::max(0, kcfg.defenseCombatDeathWeight));
+    const long long destroyedPts =
+        static_cast<long long>(std::max(0, recentBuildingsDestroyed_)) *
+        static_cast<long long>(std::max(0, kcfg.defenseBuildingDestroyedWeight));
+    const long long damageHp = static_cast<long long>(std::max(0, recentBuildingDamageHp_));
+    const long long scale = static_cast<long long>(std::max(1, kcfg.defenseBuildingDamageHpScale));
+    long long damagePts = 0;
+    if (damageHp > 0) {
+        // 只要造物因怪物攻击掉了至少 1 HP，就至少贡献 1 点防御压力（造物受损必然计入战损信号）。
+        damagePts = std::max(1LL, (damageHp + scale - 1) / scale);
+    }
+    const long long pressureMax = static_cast<long long>(std::max(0, kcfg.pressureMax));
+    directive_.defensePressure =
+        static_cast<int>(std::clamp<long long>(combatDeathPts + destroyedPts + damagePts, 0LL,
+                                               pressureMax));
 }
 
 bool Kingdom::tickPopulationGrowth(const KingdomConfig& kcfg) {
@@ -288,8 +461,11 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     const int plannedFarms = std::max(0, facts.plannedFarms);
     const int buildingFarms = std::max(0, facts.buildingFarms);
     const int completedFarms = std::max(0, facts.completedFarms);
-    const int totalFarms = plannedFarms + buildingFarms + completedFarms;
-    const int unfinishedFarms = plannedFarms + buildingFarms;
+    // 待建农场意向也是王国规划的一部分：计入总农场/未完工农场，避免冷却后重复立项，
+    // 但它不是 BuildingField 里的农场实体，不占地图格、不进 规/施/完。
+    const int pendingFarms = pendingFarmPlans();
+    const int totalFarms = plannedFarms + buildingFarms + completedFarms + pendingFarms;
+    const int unfinishedFarms = plannedFarms + buildingFarms + pendingFarms;
     const int maxFarmsCap = std::max(0, kcfg.maxFarmsCap);
 
     const int plannedHouses = std::max(0, facts.plannedHouses);
@@ -339,7 +515,9 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     }
 
     // 3) 施工瓶颈 B_build
-    const int activeSites = buildingFarms + buildingHouses;
+    // v6 Round 3：受损造物同样需要工匠（修复），计入在建工地占用；无受损时 damagedBuildings=0，
+    // 既有自治决策/统计逐位不变。
+    const int activeSites = buildingFarms + buildingHouses + std::max(0, facts.damagedBuildings);
     const double bBuild =
         (activeSites <= builderCount || activeSites <= 0)
             ? 0.0
@@ -349,8 +527,15 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     // 4) 木 / 铁 / 防御瓶颈 + 空置已完工农场瓶颈（建成农场未配农民时必须立即配人，不让基建闲置）
     const double bWood = clamp01(static_cast<double>(std::max(0, directive_.woodPressure)) / 100.0);
     const double bIron = clamp01(static_cast<double>(std::max(0, directive_.ironPressure)) / 100.0);
-    const double bDef =
-        clamp01(static_cast<double>(std::max(0, directive_.defensePressure)) / 100.0);
+    // v6 Round 5 防御瓶颈：随 defensePressure（战斗阵亡/造物受损/被毁）升高，
+    // 随当前已有士兵数柔和衰减 1/(1 + saturation*N)，避免满压时无上限狂招。
+    // 参数全部来自 KingdomConfig（soldierDefenseSaturation / pressureMax），零魔法数字。
+    const double pressureNorm =
+        clamp01(static_cast<double>(std::max(0, directive_.defensePressure)) /
+                static_cast<double>(std::max(1, kcfg.pressureMax)));
+    const double soldierDecay =
+        1.0 / (1.0 + std::max(0.0, kcfg.soldierDefenseSaturation) * static_cast<double>(nSld));
+    const double bDef = pressureNorm * soldierDecay;
     const double fVacantFarm = (completedFarms > farmerCount) ? 1.0 : 0.0;
 
     const double bMax = std::max({bFood, bHouse, bBuild, bWood, bIron, bDef, fVacantFarm});
@@ -407,7 +592,7 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         }
         candidates.push_back(c);
     }
-    // 3) PlanFarm（3x3 据点外农场）
+    // 3) PlanFarm（3x3 据点外农场；造价 10 木 + 10 铁，立项后由两路自动压力催料）
     {
         KingdomCandidate c;
         c.action = KingdomActionKind::PlanFarm;
@@ -436,7 +621,7 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         KingdomCandidate c;
         c.action = KingdomActionKind::AssignFarmer;
         const bool needsFarmer = farmerCount < completedFarms;
-        const bool hasDonor = hasDonorForWorkerSlot(facts, directive_, 4);
+        const bool hasDonor = hasDonorForWorkerSlot(facts, directive_, 4, pendingFarms);
         const EquipmentCost cost =
             professionEquipCost(KingdomActionKind::AssignFarmer, kcfg.professionCosts);
         const bool canAfford = facts.wood >= cost.wood && facts.iron >= cost.iron;
@@ -455,7 +640,7 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         KingdomCandidate c;
         c.action = KingdomActionKind::AssignBuilder;
         const bool needsBuilder = activeSites > builderCount;
-        const bool hasDonor = hasDonorForWorkerSlot(facts, directive_, 3);
+        const bool hasDonor = hasDonorForWorkerSlot(facts, directive_, 3, pendingFarms);
         const EquipmentCost cost =
             professionEquipCost(KingdomActionKind::AssignBuilder, kcfg.professionCosts);
         const bool canAfford = facts.wood >= cost.wood && facts.iron >= cost.iron;
@@ -473,11 +658,13 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     {
         KingdomCandidate c;
         c.action = KingdomActionKind::AssignWoodcutter;
-        const int targetWoodcutters =
-            std::min(3, std::max(2, plannedFarms + (plannedHouses > 0 ? 1 : 0)));
+        // 待建农场意向也要算进劳动力需求：旧流程用 Planned 农场数，新流程实体未落地时
+        // plannedFarms=0，若不并入 pendingFarms 会退化成永远只目标 2 名伐木工。
+        const int targetWoodcutters = std::min(
+            3, std::max(2, plannedFarms + pendingFarms + (plannedHouses > 0 ? 1 : 0)));
         const bool needsWoodcutter =
             directive_.woodPressure > 0 && woodcutterCount < targetWoodcutters;
-        const bool hasDonor = hasDonorForWorkerSlot(facts, directive_, 0);
+        const bool hasDonor = hasDonorForWorkerSlot(facts, directive_, 0, pendingFarms);
         const EquipmentCost cost =
             professionEquipCost(KingdomActionKind::AssignWoodcutter, kcfg.professionCosts);
         const bool canAfford = facts.wood >= cost.wood && facts.iron >= cost.iron;
@@ -496,7 +683,7 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         KingdomCandidate c;
         c.action = KingdomActionKind::AssignMiner;
         const bool needsMiner = directive_.ironPressure > 0 && minerCount < 3;
-        const bool hasDonor = hasDonorForWorkerSlot(facts, directive_, 2);
+        const bool hasDonor = hasDonorForWorkerSlot(facts, directive_, 2, pendingFarms);
         const EquipmentCost cost =
             professionEquipCost(KingdomActionKind::AssignMiner, kcfg.professionCosts);
         const bool canAfford = facts.wood >= cost.wood && facts.iron >= cost.iron;
@@ -510,12 +697,24 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
                                               : "铁矿缺口催单：配装转职矿工";
         candidates.push_back(c);
     }
-    // 8) AssignSoldier（预留骨架：defensePressure==0 时恒不触发）
+    // 8) AssignSoldier（v6 Round 5：动态效用竞争，不钉死固定阈值）
+    //    仅当 defensePressure > 0 才产生征兵需求；目标士兵数随压力平滑增长
+    //    ceil(pressure / soldierTargetDivisor)，并叠加累计士兵阵亡折算的补员目标（有上限）。
+    //    v6 Round 6：hasDonor = 居民群体可征召平民 reassignableCount>0 或 工人群体据点内可强转士兵
+    //    draftableToSoldierCount>0（含已绑定农田/树场农民；非元老非猎人）；canAfford 按 1木+1铁新造价；
+    //    转化不要求粮仓有食物；买不起 = feasible=false 且登记 blockedEquip 需求催产木/铁。
     {
         KingdomCandidate c;
         c.action = KingdomActionKind::AssignSoldier;
-        const bool needsSoldier = directive_.defensePressure > 0;
-        const bool hasDonor = facts.civilians.base.reassignableCount > 0;
+        const int defensePressure = std::max(0, directive_.defensePressure);
+        const int divisor = std::max(1, kcfg.soldierTargetDivisor);
+        const int pressureTarget = (defensePressure + divisor - 1) / divisor;  // 压力>0 时 >=1
+        const int replacementTarget = std::min(
+            std::max(0, facts.totalSoldierDeaths), std::max(0, kcfg.soldierReplacementCap));
+        const int desiredSoldiers = std::max(1, pressureTarget + replacementTarget);
+        const bool needsSoldier = defensePressure > 0 && nSld < desiredSoldiers;
+        const bool hasDonor = facts.civilians.base.reassignableCount > 0 ||
+                              facts.workers.draftableToSoldierCount > 0;
         const EquipmentCost cost =
             professionEquipCost(KingdomActionKind::AssignSoldier, kcfg.professionCosts);
         const bool canAfford = facts.wood >= cost.wood && facts.iron >= cost.iron;
@@ -523,8 +722,9 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
         c.feasible = needsSoldier && hasDonor && canAfford;
         c.terms = weigh(0.0, kw.wRole * bDef, kw.wCrisis * cube(bDef),
                         -kw.wEquipCost * equipBurden(cost), weights);
-        c.note = !needsSoldier ? "当前无防御压力"
-                 : !hasDonor   ? "居民群体暂无可征召人员"
+        c.note = defensePressure <= 0 ? "当前无防御压力"
+                 : !needsSoldier      ? "现有士兵已覆盖防御压力目标"
+                 : !hasDonor   ? "居民/工人群体暂无可征召人员"
                  : !canAfford  ? "士兵装备材料不足"
                                : "防御压力上升：配装征召士兵";
         candidates.push_back(c);
@@ -533,7 +733,7 @@ std::vector<KingdomCandidate> Kingdom::economyCandidates(
     {
         KingdomCandidate c;
         c.action = KingdomActionKind::DismissToCivilian;
-        const int excess = countExcessIdleWorkers(facts, directive_);
+        const int excess = countExcessIdleWorkers(facts, directive_, pendingFarms);
         int totalReassignableWorkers = 0;
         for (int n : facts.workers.reassignableByRole) totalReassignableWorkers += std::max(0, n);
         const double rExcess =
@@ -597,10 +797,12 @@ KingdomActionKind Kingdom::decideEconomy(std::uint64_t tick, const WorldEconomyF
     }
 
     KingdomActionKind chosen = KingdomActionKind::Hold;
+    double chosenScore = holdScore;
     const char* reason = "保持现状：纯奖励充足";
     if (best != nullptr && best->action != KingdomActionKind::Hold) {
         if (shouldSwitch(holdScore, best->total(), kcfg.kingdomSwitchMargin)) {
             chosen = best->action;
+            chosenScore = best->total();
             switch (chosen) {
                 case KingdomActionKind::PlanFarm: reason = "粮食压力上升：自主规划 3x3 农场"; break;
                 case KingdomActionKind::PlanHouse: reason = "住房瓶颈上升：自主规划 1x1 住房"; break;
@@ -637,6 +839,7 @@ KingdomActionKind Kingdom::decideEconomy(std::uint64_t tick, const WorldEconomyF
     KingdomDecisionRecord record;
     record.tick = tick;
     record.chosen = chosen;
+    record.chosenScore = chosenScore;
     record.reason = reason;
     record.top = std::move(top);
     lastEconomyDecision_ = std::move(record);
@@ -647,38 +850,56 @@ void Kingdom::refreshWoodPressure(int currentWood, int plannedWoodNeeded,
                                   const KingdomConfig& kcfg) {
     refreshBatchSizes(kcfg);
     const int pressureMax = std::max(0, kcfg.pressureMax);
-    const long long totalAutoNeed =
-        static_cast<long long>(std::max(0, plannedWoodNeeded)) +
-        static_cast<long long>(std::max(0, blockedEquipWoodNeed_));
+    const int buildNeed = std::max(0, plannedWoodNeeded);
+    const int profNeed = std::max(0, blockedEquipWoodNeed_);
+    const long long totalAutoNeed = static_cast<long long>(buildNeed) + profNeed;
     const long long autoDeficit = std::max(0LL, totalAutoNeed - std::max(0, currentWood));
     const int batch = plans_[slotOf(CarryResource::Wood)].batchSize;
     autoWoodPressure_ = computePressure(autoDeficit, batch, pressureMax);
     directive_.woodPressure = combinedPressure(manualWoodPressure_, autoWoodPressure_, pressureMax);
+    // 来源拆分只读：自动点按待建建材需求 : 受阻配装需求的原始权重分摊（自动为0则两路全0）。
+    const std::array<int, 2> autoParts = splitAutoPressure(autoWoodPressure_, buildNeed, profNeed);
+    woodAutoBuildPart_ = autoParts[0];
+    woodAutoProfPart_ = autoParts[1];
+    rebuildWoodSources();
 }
 
 void Kingdom::refreshIronPressure(int currentIron, int plannedIronNeeded,
                                   const KingdomConfig& kcfg) {
     refreshBatchSizes(kcfg);
     const int pressureMax = std::max(0, kcfg.pressureMax);
-    const long long totalAutoNeed =
-        static_cast<long long>(std::max(0, plannedIronNeeded)) +
-        static_cast<long long>(std::max(0, blockedEquipIronNeed_));
+    const int buildNeed = std::max(0, plannedIronNeeded);
+    const int profNeed = std::max(0, blockedEquipIronNeed_);
+    const long long totalAutoNeed = static_cast<long long>(buildNeed) + profNeed;
     const long long autoDeficit = std::max(0LL, totalAutoNeed - std::max(0, currentIron));
     const int batch = plans_[slotOf(CarryResource::Iron)].batchSize;
     autoIronPressure_ = computePressure(autoDeficit, batch, pressureMax);
     directive_.ironPressure = combinedPressure(manualIronPressure_, autoIronPressure_, pressureMax);
+    // 来源拆分只读：自动点按待建造物（农场/住房）需铁 : 受阻职业配装需铁的原始权重分摊。
+    const std::array<int, 2> autoParts = splitAutoPressure(autoIronPressure_, buildNeed, profNeed);
+    ironAutoBuildPart_ = autoParts[0];
+    ironAutoProfPart_ = autoParts[1];
+    rebuildIronSources();
 }
 
 void Kingdom::refreshBuildAndFarmPressure(bool hasUnderConstruction, bool hasFarmWork,
-                                          int foodPressure) {
+                                          int foodPressure, double maxBuildingDamageRatio) {
     const int pressureMax = std::max(0, pressureMax_);
-    directive_.buildPressure = hasUnderConstruction ? pressureMax : 0;
+    int repairPressure = 0;
+    if (pressureMax > 0 && maxBuildingDamageRatio > 0.0) {
+        // 无硬阈值：任何正受损度都 ceil 到 >=1（微弱受损 1/200 也产生正压力），线性拉满到 pressureMax。
+        repairPressure = std::clamp(
+            static_cast<int>(std::ceil(maxBuildingDamageRatio * static_cast<double>(pressureMax))),
+            1, pressureMax);
+    }
+    directive_.buildPressure = std::max(hasUnderConstruction ? pressureMax : 0, repairPressure);
     if (hasFarmWork) {
         directive_.farmPressure = std::max(foodPressure, farmPressureFloor_);
     } else {
         directive_.farmPressure = 0;
     }
-    directive_.defensePressure = 0;
+    // v6 Round 5：defensePressure 只由 refreshDefensePressure（近期战损窗口）权威更新，
+    // 本函数不再清零它，否则每次 ⑥-3 都会把刚汇总的战损信号抹掉。
 }
 
 void Kingdom::requestBatch(CarryResource resource, int currentStock, const KingdomConfig& cfg) {
@@ -748,6 +969,26 @@ void Kingdom::mixInto(Fingerprint& fp) const {
     fp.mix(economyDecisionCount_);
     fp.mix(economyPlanCount_);
     fp.mix(economyReassignCount_);
+    // 待建农场意向（数量 + 预留选址）影响木压与后续实体，属于行为状态。
+    fp.mix(static_cast<std::uint64_t>(pendingFarmSites_.size()));
+    for (const Vec2& site : pendingFarmSites_) {
+        fp.mix(site.x);
+        fp.mix(site.y);
+    }
+    // 待建树场意向（v6 Round 2）：数量 + 每个预留 2x3 origin 同样必须进指纹。
+    fp.mix(static_cast<std::uint64_t>(pendingTreeFarmSites_.size()));
+    for (const Vec2& site : pendingTreeFarmSites_) {
+        fp.mix(site.x);
+        fp.mix(site.y);
+    }
+    // v6 Round 5：近期造物战斗受损/被毁窗口（长度 + 每条 tick/damageHp/destroyed）必须进指纹：
+    // 它决定 recentBuildingDamageHp()/recentBuildingsDestroyed() 与 defensePressure，进而影响征兵决策。
+    fp.mix(static_cast<std::uint64_t>(buildingCombatLosses_.size()));
+    for (const BuildingCombatLoss& loss : buildingCombatLosses_) {
+        fp.mix(loss.tick);
+        fp.mix(loss.damageHp);
+        fp.mix(loss.destroyed ? 1 : 0);
+    }
 }
 
 }  // namespace tk

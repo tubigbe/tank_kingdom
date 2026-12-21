@@ -33,6 +33,11 @@ namespace tk {
 inline constexpr int kDefaultBaseWidth = 10;
 inline constexpr int kDefaultBaseHeight = 10;
 
+// 建筑默认施工工期（tick）：农场与住房共用的唯一默认基准。
+// BuildingConfig::farmBuildTicks / houseBuildTicks 的默认值都取它（8），
+// 每 tick 推进 1 点进度；两个字段仍各自保留，可按建筑类型单独覆盖。
+inline constexpr int kDefaultBuildingBuildTicks = 8;
+
 // ---------------------------------------------------------------------------
 // 地图生成参数
 //
@@ -103,7 +108,7 @@ struct ResourceConfig {
 };
 
 // ---------------------------------------------------------------------------
-// 通用建筑参数（Round 2：农场 3x3）
+// 通用建筑参数（Round 2：农场 3x3；v6 Round 2：新增树场 2x3）
 //
 // 建筑底座是通用的：BuildingType::Farm 只是静态表里的第一个条目，未来加前哨站等
 // 新建筑只需扩枚举 + BuildingInfo 表 + 本结构体参数，不改编排/工匠逻辑。
@@ -112,18 +117,94 @@ struct ResourceConfig {
 struct BuildingConfig {
     int farmWidth = 3;           // 农场地块宽（硬约束 3）
     int farmHeight = 3;          // 农场地块高（硬约束 3）
-    int farmWoodCost = 6;        // 开工一座农场消耗的木材数（⑥-1b 原子扣木）
-    int farmBuildTicks = 20;     // 工匠在工地读条施工总 tick（每 tick 推进 1 点进度）
+    // ---- v6 Round 1：造物分类生命值与新造价 ----
+    int workBuildingMaxHp = 200;  // 工作造物默认最大生命值（农场/树场通用；负数钳制为 1）
+    int houseMaxHp = 100;         // 居民造物住房默认最大生命值（负数钳制为 1）
+    int farmWoodCost = 10;        // 开工一座农场消耗的木材数（⑥-1b 与铁一次性原子扣除）
+    int farmIronCost = 10;        // 开工一座农场消耗的铁矿数（规划意向同时计入木压 + 铁压）
+    int farmBuildTicks = kDefaultBuildingBuildTicks;  // 工匠在农场中心读条施工总 tick（每 tick 推进 1 点进度；默认 8，与住房同源，可按类型覆盖）
     int wheatGrowTicks = 55;     // 小麦从播种到成熟的生长 tick（⑥-5 tickCrops）
     int wheatYieldPerTile = 3;   // 单格成熟小麦收获量（9 格满收 27 小麦；R7：4 -> 3 收敛过度囤麦）
+
+    // ---- v6 Round 2：树场（工作造物 2x3，二十木，每格独立生长 120 tick，一树一木）----
+    int treeFarmWidth = 2;                  // 树场占地宽（格）；2x3=6 格，复用 9 格 FarmTile 数组
+    int treeFarmHeight = 3;                 // 树场占地高（格）
+    int treeFarmWoodCost = 20;              // 树场造价：20 木（ironCost 恒 0）
+    int treeFarmBuildTicks = kDefaultBuildingBuildTicks;  // 树场施工工期（默认 8，与农场/住房同源）
+    int treeFarmGrowTicks = 120;            // 每格种植后独立生长到成熟树的 tick（与 Tree.respawnIntervalTicks 一致）
+    int treeFarmYieldPerTile = 1;           // 每棵成熟树产木量（1 木）
 
     // ---- v5 Step 2：1x1 住房（仅据点内普通 Floor，单格容量 1 -> 4，净增 +3）----
     int houseWoodCost = 1;        // 开工一座 1x1 住房消耗木材（由 sim_bench 标定）
     int houseIronCost = 1;        // 开工一座 1x1 住房消耗铁矿（由 sim_bench 标定）
-    int houseBuildTicks = 8;      // 工匠修建一座 1x1 住房的施工 tick（由 sim_bench 标定）
+    int houseBuildTicks = kDefaultBuildingBuildTicks;  // 工匠修建一座 1x1 住房的施工 tick（默认 8，与农场同源，可按类型覆盖）
     int houseTileCapacity = 4;    // 完工住房单格可容纳人数（Lv1 10x10 满房 = 400）
     int maxConcurrentHouses = 4;  // 同时在途（Planned + UnderConstruction）住房上限
+
+    // ---- v6 Round 3：工匠修复（基准每 tick 回复 20 HP，材料每 tick 由内核 ⑥ 权威扣除）----
+    // 缺料折算口径（用户已拍板，唯一权威报价函数 BuildingField::quoteRepairTick）：
+    //   农场  ：必须木铁成对，每 tick 同时扣 farmRepairWoodPerTick 木 + farmRepairIronPerTick 铁，
+    //           缺任一种本 tick 不修（0 HP / 0 料）；
+    //   树场  ：满档（缺失 > 半档）扣 treeFarmRepairWoodPerTick 木修满档 HP；只剩 1 木或缺口 <= 半档时
+    //           扣半档木 treeFarmRepairWoodPerTick/2（默认 1 木）修半档 HP；0 木不修；
+    //   住房  ：固定扣 houseRepairWoodPerTick 木 / tick，无论受损多少（只要仍受损且有 1 木）。
+    int repairHpPerTick = 20;            // 基准修复速度（每个有效修复 tick 回复的 HP 上限，封顶 maxHp）
+    int farmRepairWoodPerTick = 1;       // Farm 每 tick 修复木耗（必须与铁成对）
+    int farmRepairIronPerTick = 1;       // Farm 每 tick 修复铁耗（必须与木成对）
+    int treeFarmRepairWoodPerTick = 2;   // TreeFarm 满档每 tick 修复木耗（半档为其 ceil(/2)，默认 1 木修 10 HP）
+    int houseRepairWoodPerTick = 1;      // House 固定每 tick 修复木耗（无论受损多少）
+
+    // ---- v6 Round 3：工匠“新建 vs 修复”动态打分权重（无硬阈值、无硬优先级）----
+    //   Repair       score = repairDamageWeight * damageSeverity + repairProximityWeight * proximity
+    //   Construction score = buildUrgencyWeight * (buildBaseUrgency + buildProgressBonus * progressRatio)
+    //                        + buildProximityWeight * proximity
+    //   proximity = 1 / (1 + T_trip / builderTaskDistanceRefTicks)
+    // damageSeverity = (maxHp - hp) / max(1, maxHp)，progressRatio = buildProgress / max(1, buildNeeded)。
+    // 任何 0 < hp < maxHp 的受损度都会线性进入 Repair 分（无最小受损门槛）；分数完全由本组权重决定。
+    double repairDamageWeight = 1.0;        // 受损度对修复分的主导权重
+    double repairProximityWeight = 0.25;    // 修复目标可达性（更近的往返）加成
+    double buildUrgencyWeight = 1.0;        // 新建紧迫度整体缩放（与修复分同量纲竞争）
+    double buildBaseUrgency = 0.50;         // 新建工地的基础紧迫度（有 UnderConstruction 即存在）
+    double buildProgressBonus = 0.30;       // 已推进施工进度的追加紧迫度（0..1 进度线性）
+    double buildProximityWeight = 0.25;     // 新建工地可达性加成
+    int builderTaskDistanceRefTicks = 40;    // 往返耗时归一化参考（proximity=1/(1+T_trip/ref)）
 };
+
+// ---------------------------------------------------------------------------
+// v6 Round 4：统一攻击模块（CombatConfig）与怪物（MonsterConfig）
+// ----------------------------------------------------------------------------
+// 【一个数只出现一次】CombatConfig 是伤害表与统一攻击间隔的唯一基准：
+//   士兵 20 / 怪物 20 / 猎人 20 / 其余工人 4（士兵的 20%）/ 平民 0 / 王国造物 0；
+//   所有攻击（猎人打动物、猎人/工人打怪物、怪物打居民/造物）一律 5 tick 一次。
+// ResidentConfig::hunterAttack / hunterAttackIntervalTicks 与 MonsterConfig 的
+// 攻击字段都直接引用 CombatConfig 的默认值，保证不出现双口径。
+// 冷却语义唯一实现在 include/combat.h 的 tickAttackCooldown / triggerAttackCooldown。
+// ---------------------------------------------------------------------------
+struct CombatConfig {
+    int attackIntervalTicks = 5;   // 全员统一攻击间隔：相邻两次伤害严格间隔 5 tick
+    int soldierAttack = 20;        // 士兵每次近战伤害（§1.2 / §5.2）
+    int monsterAttack = 20;        // 怪物每刀伤害
+    int hunterAttack = 20;         // 猎人每刀伤害（打动物与打怪物统一）
+    int workerAttack = 4;          // 其余工人（伐木工/矿工/工匠/农民）：士兵 20 的 20%
+    int civilianAttack = 0;        // 平民不可攻击
+    int workerDetectRadius = 1;    // 工人主动迎击感知半径 1（3x3 九宫格）
+};
+
+struct MonsterConfig {
+    bool enabled = true;           // 生产默认开启；--no-monsters 仅用于隔离纯经济回归/调试
+    int maxHp = 75;                // 怪物最大生命值（士兵 150 的一半）
+    int attack = CombatConfig{}.monsterAttack;              // 怪物每刀伤害 20（与统一伤害表同源）
+    int attackIntervalTicks = CombatConfig{}.attackIntervalTicks;  // 统一 5 tick/次
+    int chaseMoveIntervalTicks = 4;   // 追击：平地 4 tick/格，水里 2 倍 = 8
+    int wanderMoveIntervalTicks = 8;  // 游走：平地 8 tick/格，水里 2 倍 = 16
+    int detectRadius = 1;             // 3x3 九宫格
+    int spawnIntervalTicks = 100;     // 每 100 tick 刷 1 只（第 100 tick 首刷，tick 0 不刷；不设上限）
+};
+
+// 水里移动/攻击间隔的 2 倍代价（居民与怪物共用同一常量，避免散落魔法数字）。
+inline constexpr int kWaterMoveIntervalMultiplier = 2;
+// 统一攻击间隔（冷却触发顺序严格为 5 tick/次）的唯一编译期常量。
+inline constexpr int kUnifiedAttackIntervalTicks = CombatConfig{}.attackIntervalTicks;
 
 // ---------------------------------------------------------------------------
 // 居民参数
@@ -131,8 +212,9 @@ struct BuildingConfig {
 // hp / satiety / armor 是 α 项以后要用的状态量，现在挂常量、不参与决策。
 // 角色（ResidentRole）决定攻击力与背负上限：
 //   伐木工：attack=0, 背 1 木材；砍伐耗时来自 ResourceInfo(Tree)=6。
-//   猎人  ：attack=15（唯一有攻击力），攻速 2 tick/刀，背 6 块肉（匹配牛掉 6 肉）。
-//   矿工  ：attack=0, 背 3 铁矿，读条 10 tick/趟。
+//   v6 Round 4 统一伤害表：猎人 attack=20（打动物/打怪物统一），攻速 5 tick/刀；
+//   其余工人 attack=4（士兵 20 的 20%），平民 0，士兵预留 20；数值唯一来源见 CombatConfig。
+//   矿工  ：背 3 铁矿，读条 10 tick/趟。
 // 地形移动基础间隔 moveIntervalTicks=2：平地 2 tick/格，水里代价 2 -> 4 tick/格。
 // ---------------------------------------------------------------------------
 struct ResidentConfig {
@@ -140,11 +222,20 @@ struct ResidentConfig {
     int maxSatiety = 100;
     int maxArmor = 0;
 
+    // ---- v6 Round 6：士兵本体（§1.2~§1.5，全部集中配置）----
+    // 士兵最大生命值 150（普通居民 maxHp=100）；所有存活状态下饱食消耗点恒为 6
+    // （工作状态 satietyDrainWork=3 的 2 倍 -> 每 satietyCostPerPoint/soldierSatietyDrain=6 tick 掉 1 点）；
+    // 随身粮袋容量 100 点等效饱食度；5x5 侦查 = 切比雪夫半径 2。
+    int soldierMaxHp = 150;
+    int soldierSatietyDrain = 6;
+    int soldierFoodPouchCap = 100;
+    int soldierDetectRadius = 2;
+
     int moveIntervalTicks = 2;  // 在普通地面走一格的基础间隔（tick）
     int carryCapacity = 1;      // 伐木工一次能背的木材数
 
-    int hunterAttack = 15;             // 猎人每刀伤害（牛30->2刀，羊20->2刀，鸡10->1刀）
-    int hunterAttackIntervalTicks = 2; // 猎人攻击间隔（tick）
+    int hunterAttack = CombatConfig{}.hunterAttack;                           // v6 R4：20（与统一伤害表同源；原 15）
+    int hunterAttackIntervalTicks = CombatConfig{}.attackIntervalTicks;       // v6 R4：5（与统一攻击间隔同源；原 2）
     int hunterCarryCapacity = 6;       // 猎人负重上限 >= 牛一次掉落的 6 块肉
 
     int minerMineTicks = 10;    // 矿工在矿脉相邻格读条多少 tick 挖一次
@@ -157,6 +248,8 @@ struct ResidentConfig {
     int farmerSowTicks = 1;         // 农民单格播种读条 tick
     int farmerHarvestTicks = 1;     // 农民单格收获读条 tick
     int farmerCarryCapacity = 12;   // 农民单趟最多背 12 小麦（3 格收成）回据点交货
+    int farmerTreeHarvestTicks = 6; // 农民在树场单格砍成熟树读条 tick（与 ResourceInfo(Tree).harvestTicks 一致）
+    int farmerTreeCarryCapacity = 1;  // 农民在树场单趟背负木材上限（1 木；小麦仍用 farmerCarryCapacity）
 
     // ---- v4 生理三态（Healthy / Weakened / Starving）+ 饱食消耗 / 猎人特质 / 吃生肉 / Rest 回血 ----
     // 饱食度按“消耗点”累计：只有据点内 Idle 按 satietyDrainIdle(1) 累加（1×），
@@ -174,7 +267,7 @@ struct ResidentConfig {
     //     扣 starveDamageAmount 点血，扣至 hp<=0 即真正死亡并从世界移除（v5 全员平等死亡，
     //     含初始 4 元老，不再保留 minHpFloor 不死保底）；不可 Work、野外原地待命。
     //   * 无家可归（homeless_==true）：每 tick 固定扣 homelessDamagePerTick 点血，且禁食禁回血。
-    // 只有 Healthy && satiety_>0 && !homeless_ 可在据点 Rest 回血；吃粮使 satiety_>0 恢复 Healthy。
+    // 只有 Healthy && satiety_ > restExitSatiety && !homeless_ 可在据点 Rest 回血；吃粮使 satiety_>0 恢复 Healthy。
     int starveDamageIntervalTicks = 10; // Starving 后每隔多少 tick 扣血一次
     int starveDamageAmount = 1;         // 每次 Starving 饥饿扣血量
     int homelessDamagePerTick = 1;      // 无家可归时每 tick 固定扣血量（满血 100 最多撑 100 tick）
@@ -186,14 +279,23 @@ struct ResidentConfig {
     int meatSatietyRestore = 5;            // 基础职业每块生肉恢复的饱食度
     int hunterMeatSatietyMultiplier = 2;   // 猎人吃生肉的饱食恢复倍率（5 * 2 = 10）
     bool hunterImmuneToHungerWeakening = true;  // 猎人不进 Starving/不扣饥饿血；饿到 0 只进 Weakened
-    int eatTriggerSatiety = 95;            // 据点内允许申请吃生肉的上限（satiety <= 95）
+    int eatTriggerSatiety = 90;            // 据点内 Idle/Rest 可申请进食的上限（satiety <= 90；含等号，v6 全职业拉平）
     int eatCooldownTicks = 4;              // 吃生肉冷却（防单 tick 连吃）
 
     // Stage 2：据点内 Rest 回血与野外饥饿/受伤自主 Return 门控。
-    int restHealIntervalTicks = 10;  // Rest 在据点内且 Healthy && satiety>0 时每隔多少 tick 回一次血
-    int restHealAmount = 2;          // Rest 每次回血量（封顶 maxHp）
-    int restExitSatiety = 90;        // Rest 吃肉恢复的目标退出线（satiety>=90 且满血后退出）
+    int restHealIntervalTicks = 10;  // Rest 在据点内且 Healthy && satiety > restExitSatiety 时每隔多少 tick 回一次血
+    int restHealAmount = 10;         // Rest 每次回血量（v6 全职业拉平；封顶 maxHp）
+    int restExitSatiety = 90;        // Rest 进食/回血门槛（satiety < 90 为进食可 Rest；satiety > 90 为回血可 Rest）
     int hungryReturnThreshold = 50;  // 野外空手时饱食 <=50（或不满血）允许 Return 参与 α vs β 竞争
+
+    // 士兵每消耗 1 点随身粮/饱食所需的 tick 数（默认 satietyCostPerPoint/soldierSatietyDrain = 36/6 = 6）。
+    // 补粮/返航阈值公式统一引用本函数，避免在逻辑层散落魔法数字 6。
+    [[nodiscard]] int soldierTicksPerFoodPoint() const {
+        const int drain = soldierSatietyDrain > 0 ? soldierSatietyDrain : 1;
+        const int cost = satietyCostPerPoint > 0 ? satietyCostPerPoint : 1;
+        const int ticks = cost / drain;
+        return ticks > 0 ? ticks : 1;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -225,6 +327,15 @@ struct DecisionConfig {
 // ---------------------------------------------------------------------------
 struct GroupConfig {
     int harvestPressureThreshold = 1;
+
+    // ---- v6 Round 6：士兵群体层双重调度（§6.3）----
+    // 地图固定划分为 alertZoneCols x alertZoneRows 个区域（默认 5x5=25；50x50 每区 10x10）。
+    // 工人受伤权重 +1、战斗阵亡权重 +3；最高区权重达到 soldierAreaAlertThreshold 阈值时可单兵派 AreaAlert。
+    int alertZoneCols = 5;
+    int alertZoneRows = 5;
+    int workerInjuryHazardWeight = 1;
+    int workerDeathHazardWeight = 3;
+    int soldierAreaAlertThreshold = 3;
 };
 
 // ---------------------------------------------------------------------------
@@ -239,8 +350,8 @@ struct ProfessionCostConfig {
     int builderIronCost = 2;
     int farmerWoodCost = 2;      // 农民：一次性耗木 + 铁（sim_bench 标定铁 1，保障 400 人铁矿预算）
     int farmerIronCost = 1;
-    int soldierWoodCost = 0;     // 士兵：预留配置位
-    int soldierIronCost = 3;
+    int soldierWoodCost = 1;     // 士兵：一次性造价 1 木 + 1 铁（v6 §1.1 拍板）
+    int soldierIronCost = 1;
 };
 
 struct KingdomWeights {
@@ -262,7 +373,7 @@ struct KingdomWeights {
 struct KingdomConfig {
     int pressureMax = 100;
     int woodBatchSize = 5;   // 每批木材目标数 / 木压力参考缺口
-    int meatBatchSize = 6;   // 每批肉目标数 / 肉压力参考缺口
+    int meatBatchSize = 6;   // 每批肉目标数 / 食物压力参考缺口（手动肉类订单仍走这一批）
     int ironBatchSize = 9;   // 每批铁矿目标数 / 铁压力参考缺口
     int baseWidth = kDefaultBaseWidth;
     int baseHeight = kDefaultBaseHeight;
@@ -272,6 +383,19 @@ struct KingdomConfig {
     int minerCount = 1;       // 开局矿工数
     int builderCount = 1;     // 开局工匠数（默认 1，开局无工地时待命，有农场即开工）
     int farmerCount = 0;      // 开局农民数（默认 0）
+    // v6 Round 5：开局士兵数显式保留默认 0（§6.2：开局士兵数默认暂定 0；>0 时 startNewGame 按此生成）。
+    int soldierCount = 0;
+
+    // ---- v6 Round 5：王国战损信号窗口与防御压力（§6.1/§6.2，全部集中在此，逻辑层零魔法数字）----
+    // 近期窗口：死亡事件（饿死/无家可归死/战斗阵亡）与造物战斗受损/被毁记录在
+    // [tick - casualtyWindowTicks, tick] 内有效；超过窗口且无新战损即被裁剪、防御压力自动衰减回 0。
+    int casualtyWindowTicks = 300;             // 近期战损窗口长度（tick；300 tick 无新战损即衰减）
+    int defenseCombatDeathWeight = 35;         // 近期每 1 名战斗阵亡居民贡献的防御压力点
+    int defenseBuildingDestroyedWeight = 45;   // 近期每 1 座被怪物摧毁的造物贡献的防御压力点
+    int defenseBuildingDamageHpScale = 5;      // 近期造物累计受损每 5 HP 折 1 点压力（>0 至少 1 点）
+    int soldierTargetDivisor = 25;             // 动态目标士兵数 = ceil(defensePressure / divisor)
+    double soldierDefenseSaturation = 0.35;    // 有效防御瓶颈 bDef 随已有士兵数柔和衰减：1/(1+saturation*N)
+    int soldierReplacementCap = 4;             // 累计士兵阵亡折算的补员目标上限（防无上限狂招）
 
     // 已完工农场存在待播种/待收获格时，farmPressure 至少保持该基线（让农民主动耕作）；
     // 有统一粮食压力时取 max(该压力, 基线)。全在生长时压力归 0，农民回据点省粮。
@@ -293,6 +417,7 @@ struct KingdomConfig {
     int populationGrowthIntervalTicks = 100;  // 外生固定周期人口增长间隔（每 100 tick 必涨 1 人，挨饿照涨）
     int lv1MaxPopulationCap = 400;            // Lv1 10x10 理论满房人口上限（100 格 * 4）
     int maxFarmsCap = 18;                     // 防 OOM 工程硬上限（18 座农场足供 400 人口且不挤压造房木材）
+    int maxTreeFarmsCap = 18;                 // 树场工程总量上限（含规划/施工/完工/待建意向；避免无木连按 5 无限积压）
     double kingdomSwitchMargin = 1.15;        // 复用 decision.h 迟滞余量（对 Hold 基准的切换门槛）
     ProfessionCostConfig professionCosts;
     KingdomWeights weights;
@@ -314,6 +439,8 @@ struct GameConfig {
     ResourceConfig resource;
     BuildingConfig building;
     ResidentConfig resident;
+    CombatConfig combat;    // v6 Round 4：统一攻击间隔与伤害表（唯一基准）
+    MonsterConfig monster;  // v6 Round 4：怪物（生产默认 enabled=true）
     DecisionConfig decision;
     GroupConfig group;
     KingdomConfig kingdom;

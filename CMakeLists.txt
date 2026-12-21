@@ -36,6 +36,7 @@ add_executable(tank_kingdom
     src/kingdom.cpp
     src/group.cpp
     src/resident.cpp
+    src/monster.cpp
     src/fingerprint.cpp
     src/input.cpp
     src/renderer.cpp
@@ -70,6 +71,7 @@ add_executable(verify EXCLUDE_FROM_ALL
     src/kingdom.cpp
     src/group.cpp
     src/resident.cpp
+    src/monster.cpp
     src/fingerprint.cpp
     src/input.cpp
     src/renderer.cpp
@@ -109,6 +111,7 @@ add_executable(sim_bench EXCLUDE_FROM_ALL
     src/kingdom.cpp
     src/group.cpp
     src/resident.cpp
+    src/monster.cpp
     src/fingerprint.cpp
     src/terminal.cpp
 )

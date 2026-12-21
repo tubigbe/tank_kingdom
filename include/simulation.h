@@ -25,6 +25,7 @@
 #include "input.h"
 #include "kingdom.h"
 #include "map.h"
+#include "monster.h"
 #include "resident.h"
 #include "resource.h"
 #include "rng.h"
@@ -41,6 +42,9 @@ struct Game {
     tk::TargetClaimTable claims;
     tk::BuildingField buildings;          // 通用建筑场地（农场/工地进度/绑定/9 格作物）
     std::vector<tk::Resident> residents;  // 初始 4 元老 + 固定周期自然新增人口（默认 Civilian）
+    // ---- v6 Round 4：怪物独立层（敌对世界生态；每 100 tick 刷 1 只，不设上限）----
+    // 其 nextId_/spawnTimer_/全部怪物字段折进 fingerprintOf；默认生产开启（cfg.monster.enabled）。
+    tk::MonsterField monsters;
 
     // --- 三层控制器 ---
     tk::Kingdom kingdom;
@@ -71,6 +75,17 @@ struct Game {
     int wheatEatenTotal = 0;
     int farmsStartedTotal = 0;
     int farmsCompletedTotal = 0;
+    int treeFarmsStartedTotal = 0;    // v6 Round 2：树场累计开工（观测；不进指纹）
+    int treeFarmsCompletedTotal = 0;  // v6 Round 2：树场累计完工（观测；不进指纹）
+    int repairsAppliedTotal = 0;      // v6 Round 3：内核 ⑥ 累计落盘的修复 tick 数（观测；不进指纹）
+    int repairHpRestoredTotal = 0;    // v6 Round 3：内核 ⑥ 累计实际回复的 HP（观测；不进指纹）
+    int repairsCompletedTotal = 0;    // v6 Round 3：累计修至满血的造物次数（观测；不进指纹）
+    // ---- v6 Round 4：战斗只读观测累计（纯观测，不进指纹；第 5 轮才接入战损信号/右栏面板）----
+    int monstersSpawnedTotal = 0;             // 怪物成功刷新累计（不含夹具 spawnAt）
+    int monstersKilledTotal = 0;              // 被居民击杀的怪物累计（无掉落）
+    int combatResidentDeathsTotal = 0;        // 居民被怪物打死的累计（不计入饿死/无房死）
+    int buildingsDestroyedByMonstersTotal = 0;  // 被怪物拆毁的造物累计（Farm/TreeFarm/House）
+    int totalSoldierDeaths = 0;               // v6 Round 5：累计士兵阵亡数（每次 Soldier 死亡即累计；供王国补兵判断）
     int housesStartedTotal = 0;
     int housesCompletedTotal = 0;
     int cropsSowedTotal = 0;
@@ -119,7 +134,8 @@ void reportBaseResidentsAndRefresh(Game& game, const tk::GameConfig& cfg);
 // 组装内核 -> 王国的世界账本与三群体 O(1) 定长压缩摘要。
 tk::WorldEconomyFacts buildEconomyFacts(const Game& game, const tk::GameConfig& cfg);
 
-// 状态指纹：按固定顺序汇总所有层（含 KingdomGroup 三群体上报缓存）+ 内核账本 + Rng::draws。
+// 状态指纹：按固定顺序汇总所有层（含 KingdomGroup 三群体上报缓存、MonsterField 怪物层）
+//           + 内核账本 + Rng::draws。
 std::uint64_t fingerprintOf(const Game& game);
 std::string fingerprintHex(const Game& game);
 std::string shortFingerprint(const std::string& hex, int keep);

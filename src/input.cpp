@@ -6,7 +6,8 @@
 //   2         王国注入"缺肉"（肉类目标 + 一批）
 //   3         王国注入"缺铁矿"（铁矿目标 + 一批）
 //   4         手动规划一座 3x3 农场（据点外围最近合法空地）
-//   0 / S / s 停止手动催单（三目标降为当前库存，手动木/肉/铁压清零；自动木压、饥饿肉压、建造/农耕压力保留）
+//   5         手动规划一座 2x3 树场（据点外围最近合法空地，20 木待建意向）
+//   0 / S / s 停止手动催单（三目标降为当前库存，手动木/食物/铁压清零；自动木压、自动食物压、建造/农耕压力保留）
 //   [ / ]     减速 / 加速（[ 从 1x 可降到 0.5x）
 //   空格      暂停 / 继续
 //   r         重开
@@ -36,6 +37,7 @@ void applyKey(int ch, InputState& state) {
         case '2': state.demandMeat = true; break;
         case '3': state.demandIron = true; break;
         case '4': state.demandFarm = true; break;
+        case '5': state.demandTreeFarm = true; break;
         case '0': case 's': case 'S': state.demandStop = true; break;
         case '[': case '{': state.speedDown = true; break;
         case ']': case '}': state.speedUp = true; break;
